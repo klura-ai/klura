@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getKluraHome } from '../../paths';
 import {
   parseExactRecord,
   PublicContractError,
@@ -154,6 +155,7 @@ export type PlatformPackageExportResultV1 =
       package_source_path: string;
       registry_path: string;
       fixture_paths: string[];
+      verification_source?: 'saved_package_draft';
       export_tree: ExportTreeManifestV1;
       capabilities: CapabilityIdV1[];
       git_changed: false;
@@ -191,6 +193,8 @@ type VerifiedPlatformPackageDraftV1 = {
   kind: 'package_draft_verified';
   package_digest: Sha256DigestV1;
   export: () => PlatformPackageExportResultV1;
+  retainEvidence: () => void;
+  example: { status: number; body: JsonValueV1 };
 };
 
 type ExportAuditFailureV1 = Extract<PlatformPackageExportResultV1, { kind: 'export_audit_failed' }>;
@@ -265,6 +269,12 @@ async function preparePlatformPackage(
     if (issues.length > 0) return auditFailure(platform, packageId, issues);
     const built = buildPackageSource(platform, review, loadLocalStrategies);
     if ('issues' in built) return auditFailure(platform, packageId, built.issues);
+    const packageDigest = sha256Digest(built.compiled.bytes);
+    const evidenceKey = sha256Digest(
+      canonicalJson([1, platform, packageDigest, input.review] as JsonValueV1),
+    );
+    const evidenceDir = path.join(getKluraHome(), 'draft-package-evidence');
+    const evidencePath = path.join(evidenceDir, evidenceKey + '.json');
     if (draft) {
       const capability = built.compiled.package.capabilities[draft.capability as CapabilityIdV1];
       const safeMethod = (method: string): boolean => method === 'GET' || method === 'HEAD';
@@ -285,20 +295,47 @@ async function preparePlatformPackage(
         );
       }
     }
-    const fixtures = await runSmokeFixtures(
-      review,
-      built.compiled,
-      dependencies.smoke_call ?? smokeCall,
-      dependencies.smoke_run ?? smokeRun,
-      new SmokeRealmsV1(dependencies.smoke_session ?? smokeSession),
-    );
+    const retained =
+      !draft && process.env.KLURA_PUBLIC_READ_DRAFT_CONFIG
+        ? readDraftFixtures(evidencePath, evidenceKey)
+        : null;
+    const fixtures =
+      retained ??
+      (await runSmokeFixtures(
+        review,
+        built.compiled,
+        dependencies.smoke_call ?? smokeCall,
+        dependencies.smoke_run ?? smokeRun,
+        new SmokeRealmsV1(dependencies.smoke_session ?? smokeSession),
+      ));
     if (fixtures.issues.length > 0) {
       return auditFailure(platform, packageId, fixtures.issues);
     }
-    const packageDigest = sha256Digest(built.compiled.bytes);
+    const first = fixtures.files[0]?.value as
+      | { responses?: Array<{ response?: PublicHttpResponseV1 }> }
+      | undefined;
+    const response = first?.responses?.[0]?.response;
     return {
       kind: 'package_draft_verified',
       package_digest: packageDigest,
+      example: { status: response?.status ?? 200, body: response?.body ?? null },
+      retainEvidence: () => {
+        if (!draft) return;
+        fs.mkdirSync(evidenceDir, { recursive: true, mode: 0o700 });
+        const temporary = fs.mkdtempSync(path.join(evidenceDir, '.draft-'));
+        try {
+          const file = path.join(temporary, 'proof.json');
+          const payload = JSON.stringify(fixtures.files);
+          fs.writeFileSync(
+            file,
+            JSON.stringify({ key: evidenceKey, payload, digest: sha256Digest(payload) }),
+            { mode: 0o600 },
+          );
+          fs.renameSync(file, evidencePath);
+        } finally {
+          fs.rmSync(temporary, { recursive: true, force: true });
+        }
+      },
       export: () => {
         try {
           const target = path.join(
@@ -321,6 +358,7 @@ async function preparePlatformPackage(
             package_source_path: written.packageSourcePath,
             registry_path: written.registryPath,
             fixture_paths: written.fixturePaths,
+            ...(retained ? { verification_source: 'saved_package_draft' as const } : {}),
             export_tree: written.exportTree,
             capabilities: Object.keys(built.compiled.package.capabilities).sort(
               compareText,
@@ -336,6 +374,27 @@ async function preparePlatformPackage(
   } catch (error) {
     return platformExportError(platform, packageId, error);
   }
+}
+
+function readDraftFixtures(
+  file: string,
+  key: string,
+): { issues: []; files: Array<{ name: string; value: unknown }> } | null {
+  if (!fs.existsSync(file)) return null;
+  const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (
+    record.key !== key ||
+    typeof record.payload !== 'string' ||
+    sha256Digest(record.payload) !== record.digest
+  )
+    return null;
+  const files = JSON.parse(record.payload);
+  if (!Array.isArray(files) || files.length !== 1) return null;
+  for (const fixture of files) {
+    if (!/^[a-z0-9][a-z0-9-]*\.call\.json$/.test(fixture.name)) return null;
+    parsePublicPackageFixtureBytes(Buffer.from(JSON.stringify(fixture.value)), fixture.name);
+  }
+  return { issues: [], files };
 }
 
 function platformExportError(

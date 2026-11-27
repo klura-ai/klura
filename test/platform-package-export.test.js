@@ -427,6 +427,50 @@ test('a single public read draft is verified before saving and exported from tha
   assert.deepEqual(fs.readdirSync(tools), []);
 });
 
+test('standard export reuses persisted package draft evidence only for the exact review', async (t) => {
+  const repository = fs.mkdtempSync(path.join(os.tmpdir(), 'klura-retained-draft-'));
+  t.after(() => fs.rmSync(repository, { recursive: true, force: true }));
+  const tools = path.join(repository, 'tools');
+  fs.mkdirSync(tools);
+  const scope = { KLURA_HOME: path.join(repository, 'home'), KLURA_PUBLIC_READ_DRAFT_CONFIG: 'pilot' };
+  for (const [key, value] of Object.entries(scope)) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  const strategy = localStrategy();
+  const input = { platform: 'shop-example', tools_repository_path: repository, review: review() };
+  const smoke = async () => ({
+    result: { kind: 'outcome', outcome_id: 'success', outcome_class: 'success', case_id: 'success_case',
+      data: { id: 'desk' }, retry_after_ms: null, attempts: 2 },
+    responses: [{ strategy_id: 'product_script', response: collectionSmokeResponse() }],
+    diagnostics: [],
+  });
+  const prepared = await verifyPublicReadPackageDraft(input, { capability: 'get_product', strategy }, { smoke_call: smoke });
+  assert.equal(prepared.kind, 'package_draft_verified', JSON.stringify(prepared));
+  prepared.retainEvidence();
+  assert.deepEqual(fs.readdirSync(tools), []);
+  let calls = 0;
+  const options = {
+    load_platform_capabilities: () => ['get_product'],
+    load_strategies: () => [strategy],
+    smoke_call: async () => { calls++; return smoke(); },
+  };
+  const reused = await exportPlatformPackageToTools(input, options);
+  assert.equal(reused.kind, 'package_exported', JSON.stringify(reused));
+  assert.equal(reused.verification_source, 'saved_package_draft');
+  assert.equal(calls, 0);
+  fs.rmSync(reused.target_directory, { recursive: true });
+  input.review.catalog.description = 'Changed review.';
+  const fresh = await exportPlatformPackageToTools(input, options);
+  assert.equal(fresh.kind, 'package_exported', JSON.stringify(fresh));
+  assert.equal(fresh.verification_source, undefined);
+  assert.equal(calls, 1);
+});
+
 test('platform export writes one PR-ready tools directory and stops before git', async () => {
   const repository = fs.mkdtempSync(path.join(os.tmpdir(), 'klura-tools-export-'));
   fs.mkdirSync(path.join(repository, 'tools'));

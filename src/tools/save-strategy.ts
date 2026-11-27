@@ -50,6 +50,10 @@ import {
 import { enumerateStringParams, readCurrentUrl } from './_internals';
 import { collectScannedFields } from '../strategies/validate/helpers';
 import { assessReadCandidateEligibility } from '../strategies/read-candidate-eligibility';
+import {
+  reviewedReadDraftInput,
+  verifyReviewedReadDraft,
+} from '../factory/public-package/save-draft-verification';
 import { rejectAgentEmittedRuntimeMeta } from '../strategies/validate/notes';
 import type { LiteralClassification, ObservedSiblingItem } from '../gate/save-audit';
 import { collectUnsavedHotXhrEndpoints } from '../audit/drive/xhr-noise';
@@ -1358,15 +1362,22 @@ export async function saveStrategy(
     }
   }
 
+  const reviewedDraft = sessionId ? reviewedReadDraftInput(platform, capability) : undefined;
+  if (
+    reviewedDraft &&
+    (!readCandidateEligible ||
+      (sessionForAudit?.identity && sessionForAudit.identity !== 'default'))
+  ) {
+    throw new Error(
+      'invalid_strategy: package preflight requires a verified-safe public read and complete example inputs.',
+    );
+  }
   if (readCandidateEligible && readVerificationArgs) {
     const candidate = skills.stageValidatedStrategyCandidate(platform, capability, data, sessionId);
     candidateId = candidate.candidate_id;
-    const verified = await verifyStrategyCandidate(
-      candidate,
-      readVerificationArgs,
-      pool,
-      changelog,
-    );
+    const verified = reviewedDraft
+      ? await verifyReviewedReadDraft(reviewedDraft, candidate, changelog)
+      : await verifyStrategyCandidate(candidate, readVerificationArgs, pool, changelog);
     postSaveValidation = verified;
     active = verified.active;
     filePath = verified.path;

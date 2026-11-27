@@ -104,7 +104,9 @@ Both apply only to a strategy that reads. One that changes something on the site
 
 The save check runs the local strategy. Export verifies the compiled capability through the consumer runtime, which applies the package's own network rules and output contract. A strategy can pass local verification and still fail that package call. The CSV campaign schedules work and records results. Klura owns both verification paths.
 
-An internal prototype, `verifyPublicReadPackageDraft`, runs consumer verification on one unauthenticated public read draft before activation. It supports GET and HEAD without browser interaction. The successful result retains the exact compiled package and test fixtures in memory. Exporting that result writes those files without another consumer call. The prototype is covered by the export tests with a simulated site response. Normal save and export tools do not yet share this result across calls or restarts. Authenticated reads and writes are outside the prototype.
+The opt-in package draft pilot links `save_strategy` and export for one unauthenticated public read. Set `KLURA_PUBLIC_READ_DRAFT_CONFIG` to a local JSON file containing the normal export request (`platform`, `tools_repository_path`, and `review`). After the save audit, Klura keeps the draft inactive until the consumer runtime accepts it. The pilot supports GET and HEAD without browser interaction.
+
+Klura stores the test fixture under `$KLURA_HOME/draft-package-evidence`. Export with the same review and verified compiled capability returns `verification_source: "saved_package_draft"` and writes the retained fixture without another consumer call. The normal export audit still checks the active strategy. Authenticated reads and writes are outside the pilot.
 
 | Config field | Effect |
 | --- | --- |
