@@ -187,6 +187,14 @@ export interface PlatformPackageExportDependenciesV1 {
   ) => Promise<SmokeRunExecutionV1>;
 }
 
+type VerifiedPlatformPackageDraftV1 = {
+  kind: 'package_draft_verified';
+  package_digest: Sha256DigestV1;
+  export: () => PlatformPackageExportResultV1;
+};
+
+type ExportAuditFailureV1 = Extract<PlatformPackageExportResultV1, { kind: 'export_audit_failed' }>;
+
 /**
  * Builds one PR-ready tools-repository directory from reviewed local skills.
  * The export stops before git, signing, registry deployment, or activation.
@@ -195,6 +203,26 @@ export async function exportPlatformPackageToTools(
   value: unknown,
   dependencies: PlatformPackageExportDependenciesV1 = {},
 ): Promise<PlatformPackageExportResultV1> {
+  const prepared = await preparePlatformPackage(value, dependencies);
+  return prepared.kind === 'package_draft_verified' ? prepared.export() : prepared;
+}
+
+export function verifyPublicReadPackageDraft(
+  value: unknown,
+  draft: { capability: string; strategy: Strategy },
+  dependencies: PlatformPackageExportDependenciesV1 = {},
+): Promise<VerifiedPlatformPackageDraftV1 | ExportAuditFailureV1> {
+  return preparePlatformPackage(value, dependencies, {
+    capability: draft.capability,
+    strategy: structuredClone(draft.strategy),
+  });
+}
+
+async function preparePlatformPackage(
+  value: unknown,
+  dependencies: PlatformPackageExportDependenciesV1,
+  draft?: { capability: string; strategy: Strategy },
+): Promise<VerifiedPlatformPackageDraftV1 | ExportAuditFailureV1> {
   let platform = '';
   let packageId: string | null = null;
   try {
@@ -207,21 +235,56 @@ export async function exportPlatformPackageToTools(
     const repositoryPath = parseToolsRepositoryPath(input.tools_repository_path);
     const review = parseExportReview(input.review);
     packageId = review.package_id;
+    if (draft) {
+      const reviewed = review.capabilities[draft.capability];
+      if (
+        Object.keys(review.capabilities).length !== 1 ||
+        reviewed?.contract.visibility !== 'public' ||
+        reviewed.contract.authentication.mode !== 'none'
+      ) {
+        throw new PublicContractError(
+          'platform_export.review.capabilities',
+          'draft preflight requires one matching unauthenticated public read',
+        );
+      }
+    }
+    const loadCapabilities = draft
+      ? () => [draft.capability]
+      : (dependencies.load_platform_capabilities ?? defaultPlatformCapabilities);
+    const loadLocalStrategies = draft
+      ? () => [draft.strategy]
+      : (dependencies.load_strategies ?? loadStrategies);
     const issues = auditPlatformExport(
       platform,
       review,
       repositoryPath,
-      dependencies.load_platform_capabilities ?? defaultPlatformCapabilities,
-      dependencies.load_strategies ?? loadStrategies,
+      loadCapabilities,
+      loadLocalStrategies,
+      Boolean(draft),
     );
     if (issues.length > 0) return auditFailure(platform, packageId, issues);
-
-    const built = buildPackageSource(
-      platform,
-      review,
-      dependencies.load_strategies ?? loadStrategies,
-    );
+    const built = buildPackageSource(platform, review, loadLocalStrategies);
     if ('issues' in built) return auditFailure(platform, packageId, built.issues);
+    if (draft) {
+      const capability = built.compiled.package.capabilities[draft.capability as CapabilityIdV1];
+      const safeMethod = (method: string): boolean => method === 'GET' || method === 'HEAD';
+      if (
+        !capability ||
+        capability.browser_resources?.egress_rules.some(
+          (rule) => !rule.methods.every(safeMethod),
+        ) ||
+        capability.strategies.some((strategy) =>
+          strategy.kind === 'http_request'
+            ? !safeMethod(strategy.request.method)
+            : Boolean(strategy.interaction),
+        )
+      ) {
+        throw new PublicContractError(
+          'platform_export.review.capabilities',
+          'draft preflight only executes GET or HEAD without browser interaction',
+        );
+      }
+    }
     const fixtures = await runSmokeFixtures(
       review,
       built.compiled,
@@ -232,42 +295,62 @@ export async function exportPlatformPackageToTools(
     if (fixtures.issues.length > 0) {
       return auditFailure(platform, packageId, fixtures.issues);
     }
-    const written = writeToolsPackage(repositoryPath, review, built, fixtures.files);
+    const packageDigest = sha256Digest(built.compiled.bytes);
     return {
-      kind: 'package_exported',
-      platform,
-      package_id: review.package_id,
-      version: review.version,
-      package_digest: sha256Digest(built.compiled.bytes),
-      manifest_digest: built.compiled.manifest_digest,
-      target_directory: written.targetDirectory,
-      package_source_path: written.packageSourcePath,
-      registry_path: written.registryPath,
-      fixture_paths: written.fixturePaths,
-      export_tree: written.exportTree,
-      capabilities: Object.keys(built.compiled.package.capabilities).sort(
-        compareText,
-      ) as CapabilityIdV1[],
-      git_changed: false,
-      published: false,
+      kind: 'package_draft_verified',
+      package_digest: packageDigest,
+      export: () => {
+        try {
+          const target = path.join(
+            repositoryPath,
+            TOOLS_PACKAGE_LAYOUT_V1.packagesDirectoryName,
+            review.package_id,
+          );
+          if (fs.existsSync(target)) {
+            return auditFailure(platform, packageId, [existingTargetIssue(target)]);
+          }
+          const written = writeToolsPackage(repositoryPath, review, built, fixtures.files);
+          return {
+            kind: 'package_exported',
+            platform,
+            package_id: review.package_id,
+            version: review.version,
+            package_digest: packageDigest,
+            manifest_digest: built.compiled.manifest_digest,
+            target_directory: written.targetDirectory,
+            package_source_path: written.packageSourcePath,
+            registry_path: written.registryPath,
+            fixture_paths: written.fixturePaths,
+            export_tree: written.exportTree,
+            capabilities: Object.keys(built.compiled.package.capabilities).sort(
+              compareText,
+            ) as CapabilityIdV1[],
+            git_changed: false,
+            published: false,
+          };
+        } catch (error) {
+          return platformExportError(platform, packageId, error);
+        }
+      },
     };
   } catch (error) {
-    const issue =
-      error instanceof PublicContractError
-        ? {
-            code: PACKAGE_EXPORT_AUDIT_CODES.invalidExport,
-            path: error.field,
-            message: error.message,
-            remedy: 'Correct the reviewed contract at this exact path and retry the same export.',
-          }
-        : {
-            code: PACKAGE_EXPORT_AUDIT_CODES.invalidExport,
-            path: 'platform_export',
-            message: error instanceof Error ? error.message : String(error),
-            remedy: 'Correct the export input and retry; no tools-repository files were written.',
-          };
-    return auditFailure(platform, packageId, [issue]);
+    return platformExportError(platform, packageId, error);
   }
+}
+
+function platformExportError(
+  platform: string,
+  packageId: string | null,
+  error: unknown,
+): ExportAuditFailureV1 {
+  return auditFailure(platform, packageId, [
+    {
+      code: PACKAGE_EXPORT_AUDIT_CODES.invalidExport,
+      path: error instanceof PublicContractError ? error.field : 'platform_export',
+      message: error instanceof Error ? error.message : String(error),
+      remedy: 'Correct the export input and retry.',
+    },
+  ]);
 }
 
 function auditPlatformExport(
@@ -276,6 +359,7 @@ function auditPlatformExport(
   repositoryPath: string,
   loadCapabilities: (platform: string) => string[],
   loadLocalStrategies: (platform: string, capability: string) => Strategy[],
+  verifyingDraft = false,
 ): PackageExportAuditIssueV1[] {
   const issues: PackageExportAuditIssueV1[] = [];
   const saved = loadCapabilities(platform).sort(compareText);
@@ -316,6 +400,7 @@ function auditPlatformExport(
       });
       continue;
     }
+    if (verifyingDraft) continue;
     // The local `body.ok` convention is how a factory strategy, which carries
     // no outcome contract, signals semantic success. A package does carry one:
     // the reviewed outcomes classify the live smoke response below, and that is
@@ -350,15 +435,19 @@ function auditPlatformExport(
     review.package_id,
   );
   if (fs.existsSync(target)) {
-    issues.push({
-      code: PACKAGE_EXPORT_AUDIT_CODES.targetExists,
-      path: target,
-      message: 'The target package directory already exists.',
-      remedy:
-        'Export a new package ID or use the version-update workflow; create-only export never overwrites reviewed source.',
-    });
+    issues.push(existingTargetIssue(target));
   }
   return issues;
+}
+
+function existingTargetIssue(target: string): PackageExportAuditIssueV1 {
+  return {
+    code: PACKAGE_EXPORT_AUDIT_CODES.targetExists,
+    path: target,
+    message: 'The target package directory already exists.',
+    remedy:
+      'Export a new package ID or use the version-update workflow; create-only export never overwrites reviewed source.',
+  };
 }
 
 function auditFixtureCoverage(review: ParsedExportReviewV1): PackageExportAuditIssueV1[] {
@@ -893,7 +982,7 @@ function auditFailure(
   platform: string,
   packageId: string | null,
   issues: PackageExportAuditIssueV1[],
-): PlatformPackageExportResultV1 {
+): ExportAuditFailureV1 {
   return {
     kind: 'export_audit_failed',
     platform,

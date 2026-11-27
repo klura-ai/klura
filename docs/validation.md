@@ -102,7 +102,9 @@ A strategy that works here is not yet one a public package can carry. The public
 
 Both apply only to a strategy that reads. One that changes something on the site is never packaged and is saved as it always was. An oversized listing on the `fetch` tier passes when cutting it to whole rows makes it fit, since the package signs that cut; a page program's result is bounded before any cut and has to arrive inside the bound.
 
-What this does not cover is the part only the package's own browser can answer — whether the page loads there, whether the site serves it at all. That stays with the export's live call.
+The save check runs the local strategy. Export verifies the compiled capability through the consumer runtime, which applies the package's own network rules and output contract. A strategy can pass local verification and still fail that package call. The CSV campaign schedules work and records results. Klura owns both verification paths.
+
+An internal prototype, `verifyPublicReadPackageDraft`, runs consumer verification on one unauthenticated public read draft before activation. It supports GET and HEAD without browser interaction. The successful result retains the exact compiled package and test fixtures in memory. Exporting that result writes those files without another consumer call. The prototype is covered by the export tests with a simulated site response. Normal save and export tools do not yet share this result across calls or restarts. Authenticated reads and writes are outside the prototype.
 
 | Config field | Effect |
 | --- | --- |

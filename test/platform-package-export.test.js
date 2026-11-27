@@ -8,7 +8,9 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const {
   exportPlatformPackageToTools,
+  verifyPublicReadPackageDraft,
 } = require('../dist/factory/public-package/platform-export.js');
+const { PublicCallerV1 } = require('../dist/consumer/call.js');
 const {
   createPostSaveVerificationProof,
 } = require('../dist/strategies/post-save-verification-proof.js');
@@ -369,6 +371,61 @@ function collectionSmokeCall() {
     diagnostics: [],
   });
 }
+
+test('a single public read draft is verified before saving and exported from that proof', async (t) => {
+  const repository = fs.mkdtempSync(path.join(os.tmpdir(), 'klura-package-preflight-'));
+  t.after(() => fs.rmSync(repository, { recursive: true, force: true }));
+  const tools = path.join(repository, 'tools');
+  fs.mkdirSync(tools);
+  const strategy = localStrategy();
+  delete strategy.runtime_meta;
+  const input = { platform: 'shop-example', tools_repository_path: repository, review: review() };
+  const draft = { capability: 'get_product', strategy };
+  let siteCalls = 0;
+  let item = { id: 'desk' };
+  const options = { smoke_call: async (capability, sample) => {
+    const responses = [];
+    const caller = new PublicCallerV1(undefined, undefined, undefined, undefined, async (_, compiled) => {
+      siteCalls++;
+      assert.equal(compiled.strategy_id, 'product_script');
+      const response = {
+        status: 200, headers: {}, media_type: 'application/json', body_kind: 'json_object',
+        body: { ok: true, item }, target_requests: 2,
+      };
+      responses.push({ strategy_id: compiled.strategy_id, response });
+      return response;
+    });
+    return { result: await caller.call(capability, sample), responses, diagnostics: [] };
+  } };
+  const prepared = await verifyPublicReadPackageDraft(input, draft, options);
+  assert.equal(prepared.kind, 'package_draft_verified', JSON.stringify(prepared));
+  assert.equal(siteCalls, 1);
+  assert.deepEqual(fs.readdirSync(tools), []);
+  assert.equal(strategy.runtime_meta, undefined);
+  strategy.prerequisites[0].expression = 'return "changed after verification";';
+  const exported = prepared.export();
+  assert.equal(exported.kind, 'package_exported', JSON.stringify(exported));
+  assert.equal(exported.package_digest, prepared.package_digest);
+  assert.equal(siteCalls, 1);
+  const source = JSON.parse(fs.readFileSync(exported.package_source_path, 'utf8'));
+  assert.match(source.package.capabilities.get_product.strategies[0].program.source, /fetch/);
+  const fixture = JSON.parse(fs.readFileSync(exported.fixture_paths[0], 'utf8'));
+  assert.deepEqual(fixture.expected.result.data, { id: 'desk' });
+  assert.equal(exported.published, false);
+  const repeated = prepared.export();
+  assert.equal(repeated.kind, 'export_audit_failed');
+  assert.equal(repeated.issues[0].code, 'target_exists');
+  assert.equal(siteCalls, 1);
+
+  fs.rmSync(exported.target_directory, { recursive: true });
+  item = {};
+  strategy.prerequisites[0].expression = localStrategy().prerequisites[0].expression;
+  const rejected = await verifyPublicReadPackageDraft(input, draft, options);
+  assert.equal(rejected.kind, 'export_audit_failed');
+  assert.equal(rejected.issues[0].code, 'smoke_failed');
+  assert.equal(siteCalls, 2);
+  assert.deepEqual(fs.readdirSync(tools), []);
+});
 
 test('platform export writes one PR-ready tools directory and stops before git', async () => {
   const repository = fs.mkdtempSync(path.join(os.tmpdir(), 'klura-tools-export-'));
