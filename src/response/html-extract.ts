@@ -13,6 +13,7 @@ import * as cheerio from 'cheerio';
 import type { Cheerio, CheerioAPI } from 'cheerio';
 import type { Element } from 'domhandler';
 import { extractRawByPath } from './json-path';
+import { readHtmlLeafValue } from './html-leaf-value';
 
 interface HtmlExtractSpec {
   selector: string;
@@ -122,16 +123,13 @@ function extractEntry(
   } else if (spec.multiple) {
     const values: string[] = [];
     matches.each((_, el) => {
-      const value = spec.attr ? $(el).attr(spec.attr) : $(el).text().trim();
-      values.push(value ?? '');
+      values.push(readHtmlLeafValue($(el), spec.attr));
     });
     out = values;
   } else if (matches.length === 0) {
     out = '';
   } else {
-    const first = matches.first();
-    const value = spec.attr ? first.attr(spec.attr) : first.text().trim();
-    out = value ?? '';
+    out = readHtmlLeafValue(matches.first(), spec.attr);
   }
   return out;
 }
@@ -188,8 +186,7 @@ function extractRowFields(
       // should declare the array at the top level).
       const parts: string[] = [];
       matches.each((_, el) => {
-        const v = fieldSpec.attr ? $(el).attr(fieldSpec.attr) : $(el).text().trim();
-        parts.push(v ?? '');
+        parts.push(readHtmlLeafValue($(el), fieldSpec.attr));
       });
       out[fieldName] = parts.join(',');
       continue;
@@ -198,9 +195,7 @@ function extractRowFields(
       out[fieldName] = '';
       continue;
     }
-    const first = matches.first();
-    const value = fieldSpec.attr ? first.attr(fieldSpec.attr) : first.text().trim();
-    out[fieldName] = value ?? '';
+    out[fieldName] = readHtmlLeafValue(matches.first(), fieldSpec.attr);
   }
   return out;
 }

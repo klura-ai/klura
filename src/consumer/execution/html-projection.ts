@@ -7,6 +7,7 @@ import type {
   HtmlProjectionV1,
 } from '../../public/contracts/html-projection';
 import type { JsonValueV1 } from '../../public/contracts/json';
+import { readHtmlLeafValue } from '../../response/html-leaf-value';
 
 type Scope = Cheerio<Element> | ReturnType<CheerioAPI['root']>;
 
@@ -65,7 +66,7 @@ function extractLeaf(
 ): string | string[] {
   const values: string[] = [];
   matches.each((_, element) => {
-    values.push(readValue($(element), attr));
+    values.push(readHtmlLeafValue($(element), attr));
   });
   const value: string | string[] = multiple ? values : (values[0] ?? '');
   return value;
@@ -98,19 +99,14 @@ function extractRow(
     if (leaf.multiple) {
       const parts: string[] = [];
       matches.each((_, element) => {
-        parts.push(readValue($(element), leaf.attr));
+        parts.push(readHtmlLeafValue($(element), leaf.attr));
       });
       out[name] = parts.join(',');
       continue;
     }
-    out[name] = matches.length === 0 ? '' : readValue(matches.first(), leaf.attr);
+    out[name] = matches.length === 0 ? '' : readHtmlLeafValue(matches.first(), leaf.attr);
   }
   return out;
-}
-
-function readValue(element: Cheerio<Element>, attr: string | null): string {
-  const value = attr === null ? element.text().trim() : element.attr(attr);
-  return value ?? '';
 }
 
 /** Decodes a document body using the charset its content type declares. */

@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const { projectHtml, decodeHtmlBody } = require('../dist/consumer/execution/html-projection.js');
+const { extractFromHtml } = require('../dist/response/html-extract.js');
 const { parseHtmlProjection } = require('../dist/public/contracts/html-projection.js');
 const { parsePublicHtmlResponse } = require('../dist/consumer/execution/node-http.js');
 const { PublicContractError } = require('../dist/public/contracts/common.js');
@@ -17,6 +18,32 @@ const PAGE = `<!doctype html><html><body>
   <a class="social" href="https://example.test/a">A</a>
   <a class="social" href="https://example.test/b">B</a>
 </body></html>`;
+
+test('strategy and package extractors agree on text aliases and real attributes', () => {
+  const html = '<h1>PEP 20 – <em>The Zen of Python</em></h1>' +
+    '<p text="explicit">Other text</p><p text="">Empty attribute</p>';
+  const fields = {
+    title: { selector: 'h1', attr: 'text' },
+    domTitle: { selector: 'h1', attr: 'textContent' },
+    missing: { selector: 'h1', attr: 'href' },
+    paragraphs: { selector: 'p', attr: 'text', multiple: true },
+  };
+  const projection = parseHtmlProjection({
+    kind: 'html',
+    extract: Object.fromEntries(Object.entries(fields).map(([name, field]) => [
+      name, { multiple: false, fields: null, ...field },
+    ])),
+  }, 'projection');
+  const expected = {
+    title: 'PEP 20 – The Zen of Python',
+    domTitle: 'PEP 20 – The Zen of Python',
+    missing: '',
+    paragraphs: ['explicit', ''],
+  };
+
+  assert.deepEqual(extractFromHtml(html, fields), expected);
+  assert.deepEqual(projectHtml(html, projection), expected);
+});
 
 test('an html projection reads leaves, rows, and attributes with fixed shapes', () => {
   const projection = parseHtmlProjection(
