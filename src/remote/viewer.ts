@@ -386,22 +386,53 @@ function applyKbdInputType(state){
 // dispatches as mouse or touch based on session.hasTouch. Mouse events are only
 // bound on non-touch clients to avoid synthetic mouse events that iOS fires
 // after a touchend (which would double-dispatch).
-let pointerDown=false;
 if(!hasVirtualKbd){
-  canvas.addEventListener('mousedown',e=>{pointerDown=true;send('pointer_down',norm(e))});
-  canvas.addEventListener('mouseup',e=>{pointerDown=false;send('pointer_up',norm(e))});
-  // Buffer latest position and flush on rAF — ~60hz cap, only when moved. Free
-  // hover included (not just drag) so the server has real waypoints for
-  // Catmull-Rom interpolation even before a click.
-  let _pendingMove=null;
-  let _lastMove={x:-1,y:-1};
-  canvas.addEventListener('mousemove',e=>{_pendingMove=norm(e)});
-  (function _flushMove(){requestAnimationFrame(_flushMove);if(!_pendingMove)return;const p=_pendingMove;_pendingMove=null;if(p.x===_lastMove.x&&p.y===_lastMove.y)return;_lastMove=p;send('pointer_move',p)})();
+  let pressedPointer=null;
+  let pendingMove=null;
+  let lastPosition={x:-1,y:-1};
+  function flushMove(){
+    if(!pendingMove)return;
+    const position=pendingMove;
+    pendingMove=null;
+    if(position.x===lastPosition.x&&position.y===lastPosition.y)return;
+    lastPosition=position;
+    send('pointer_move',position);
+  }
+  // Capture the pointer so a release over the toolbar or outside the picture
+  // also releases the mouse in the driven browser.
+  canvas.addEventListener('pointerdown',e=>{
+    if(!e.isPrimary||e.button!==0||pressedPointer!==null)return;
+    canvas.setPointerCapture(e.pointerId);
+    flushMove();
+    pressedPointer=e.pointerId;
+    lastPosition=norm(e);
+    send('pointer_down',lastPosition);
+  });
+  canvas.addEventListener('pointermove',e=>{
+    if(e.isPrimary&&(pressedPointer===null||pressedPointer===e.pointerId))pendingMove=norm(e);
+  });
+  function releasePointer(position){
+    if(pressedPointer===null)return;
+    flushMove();
+    pressedPointer=null;
+    lastPosition=position||lastPosition;
+    send('pointer_up',lastPosition);
+  }
+  canvas.addEventListener('pointerup',e=>{
+    if(e.pointerId===pressedPointer&&e.button===0)releasePointer(norm(e));
+  });
+  canvas.addEventListener('lostpointercapture',e=>{
+    if(e.pointerId===pressedPointer)releasePointer();
+  });
+  window.addEventListener('blur',()=>releasePointer());
+  // Coalesce movement between frames, but flush before changing button state
+  // so an earlier hover cannot be delivered as a drag.
+  (function tick(){requestAnimationFrame(tick);flushMove()})();
   canvas.addEventListener('wheel',e=>{e.preventDefault();send('scroll',{...norm(e),deltaX:e.deltaX,deltaY:e.deltaY})},{passive:false});
 }else{
   canvas.addEventListener('touchstart',e=>{
     e.preventDefault();
-    const t=e.touches[0];pointerDown=true;
+    const t=e.touches[0];
     send('pointer_down',normTouch(t));
     // Synchronously in this gesture: if the server tells us an editable is
     // focused, focus the hidden input now so iOS pops its keyboard. This is the
@@ -418,7 +449,6 @@ if(!hasVirtualKbd){
   },{passive:false});
   canvas.addEventListener('touchend',e=>{
     e.preventDefault();
-    pointerDown=false;
     // touchend carries no touches[], use changedTouches for final position
     const t=e.changedTouches&&e.changedTouches[0];
     if(t)send('pointer_up',normTouch(t));
@@ -704,7 +734,13 @@ export async function startViewer(
   sessionId: string,
   driver: BrowserDriver,
   session: Session,
-  opts: { fps?: number; quality?: number; prompt?: string; enableShortUrl?: boolean } = {},
+  opts: {
+    fps?: number;
+    quality?: number;
+    prompt?: string;
+    enableShortUrl?: boolean;
+    allowNetwork?: boolean;
+  } = {},
 ): Promise<{
   token: string;
   integrity: string;
@@ -951,306 +987,271 @@ export async function startViewer(
       viewer.captureInterval = startCaptureInterval(driver, session, ws, quality, viewer, fps);
     }
 
-    // Ring buffer of the last 4 normalised pointer positions for Catmull-Rom
-    // interpolation. Each entry is [normX, normY] as received from the client.
-    const moveHistory: [number, number][] = [];
-
-    // Viewer input messages must run strictly in arrival order. A single
-    // click is a stream — pointer_move* then pointer_down then pointer_up —
-    // and each pointer_move expands to up to 8 sequential mouseMove calls
-    // (Catmull-Rom). Playwright's `page.mouse` is one shared stateful object,
-    // so overlapping handlers interleave: an interpolated move drags the
-    // cursor off-target between mouse.down() and mouse.up() and the click
-    // never lands. The promise chain serialises handlers — each message
-    // drains fully before the next starts.
+    // Never let several pending movements delay a click. Keep only the
+    // latest unsent movement within a run of movements, while presses,
+    // releases, page switches and other input keep their original order.
     let inputQueue: Promise<void> = Promise.resolve();
+    let pendingMove: { event: InputEvent } | undefined;
 
-    // Handle input events from viewer
-    ws.on('message', (data: Buffer) => {
-      // eslint-disable-next-line sonarjs/cognitive-complexity
-      const handleInputMessage = async (): Promise<void> => {
-        try {
-          const event = JSON.parse(data.toString()) as InputEvent;
-
-          // First message must be capabilities — validate that the connecting
-          // client matches the session's device profile. The daemon has exactly
-          // one device profile shared by every session. The case worth blocking
-          // on is a layout mismatch: the page was laid out for a narrow viewport
-          // but the client is on a wide screen (or vice versa), which the user
-          // can't fix post-hoc without reloading under a different profile.
-          // Input modality (mouse vs touch) is NOT flagged — dispatch keys on
-          // the session's isMobile and adapts either way, so a mouse client on a
-          // touch-capable desktop session (the common case) works fine.
-          if (event.type === 'capabilities') {
-            const profile = getDeviceProfile();
-            const clientWidth = event.screenWidth ?? 0;
-            const profileIsMobileSize = profile.viewport.width < 500;
-            const clientIsMobileSize = clientWidth > 0 && clientWidth < 500;
-            const layoutMismatch = clientWidth > 0 && profileIsMobileSize !== clientIsMobileSize;
-            if (layoutMismatch) {
-              const clientClass = clientIsMobileSize ? 'mobile device' : 'desktop';
-              const suggested = clientIsMobileSize ? 'iphone-15' : 'desktop';
-              console.error(
-                `[viewer] Layout mismatch warning for session ${sessionId}: ` +
-                  `session=${profile.viewport.width}w, client=${clientWidth}w`,
-              );
-              try {
-                ws.send(
-                  JSON.stringify({
-                    type: 'warning',
-                    message:
-                      `You're connecting from a ${clientClass} but this daemon spawned the browser at ` +
-                      `${profile.viewport.width}×${profile.viewport.height} (${profile.name ?? 'desktop'}). ` +
-                      `Input will work either way, but the page was laid out for the daemon's viewport — ` +
-                      `some elements may be harder to interact with. To fix this for future sessions, run ` +
-                      `\`klura device set --preset ${suggested}\` (or run a dedicated daemon for ${clientClass} ` +
-                      `use via a separate KLURA_HOME). See docs/identities-and-device.md for details. ` +
-                      `Continue anyway?`,
-                  }),
-                );
-              } catch {
-                /* closed */
-              }
-              return; // wait for 'proceed' message
-            }
-            startViewerSession();
-            return;
-          }
-
-          // User accepted the device mismatch warning
-          if (event.type === 'proceed') {
-            if (!validated) {
-              console.error(`[viewer] User accepted device mismatch for session ${sessionId}`);
-              startViewerSession();
-            }
-            return;
-          }
-
-          // User clicked "Done" in the viewer — write flag file so the LLM's
-          // polling loop can wake up without needing a chat message. Done is
-          // ALWAYS processed, even before the device-capabilities handshake
-          // resolves. A user who clicks Done on an unvalidated session is
-          // saying "I'm finished, move on regardless" — waiting for `validated`
-          // could silently drop the message if the capabilities exchange hasn't
-          // completed yet (happens on fast captcha solves where the user clicks
-          // Done within the first 1–2 seconds of opening the viewer). This
-          // branch must stay above the `!validated` guard below.
-          if (event.type === 'done') {
-            fs.writeFileSync(`/tmp/klura-remote-done-${viewer.sessionId}`, '');
-            return;
-          }
-
-          // Drop other input types until validated — keystrokes, mouse clicks,
-          // viewport resizes all require a validated session because they could
-          // otherwise be replayed to the wrong page or accepted from an
-          // unverified client. Done is the one exception above.
-          if (!validated) return;
-
-          // Client viewport changed (initial connect or window resize). Resize
-          // the headless browser's viewport to match so the screenshot pipeline
-          // stays coherent. Drivers that can't resize on the fly fall back to a
-          // no-op (default impl on BrowserDriver), which leaves the page at its
-          // original viewport.
-          if (event.type === 'viewport') {
-            const w = Math.round(event.width ?? 0);
-            const h = Math.round(event.height ?? 0);
-            if (w > 0 && h > 0) {
-              try {
-                await driver.setViewport(session, w, h);
-              } catch (err) {
-                console.warn(`[viewer] setViewport ${w}x${h} failed: ${String(err)}`);
-              }
-            }
-            return;
-          }
-
-          // Client picked a different sub-page from the tab strip. Switch
-          // the active handle so the next screencast tick streams that
-          // page; rebind onFocusChange so the mobile-keyboard-shadow
-          // input stays in sync with whichever page is on screen.
-          if (event.type === 'switch_page') {
-            const target = typeof event.id === 'string' ? event.id : 'main';
-            const list = session.subPages ?? [];
-            const valid =
-              target === 'main' ||
-              // eslint-disable-next-line sonarjs/no-nested-functions
-              list.some((p) => p.id === target && p.closedAt === undefined);
-            if (!valid) {
-              try {
-                ws.send(
-                  JSON.stringify({
-                    type: 'warning',
-                    message: `Cannot switch to page ${JSON.stringify(target)} — handle is unknown or already closed.`,
-                  }),
-                );
-              } catch {
-                /* closed */
-              }
-              return;
-            }
-            viewer.activePage = target;
-            // Drop the old focus subscription (it was bound to the prior
-            // page) and rebind on the new one.
-            if (viewer.unsubscribeFocus) {
-              try {
-                viewer.unsubscribeFocus();
-              } catch {
-                /* ignore */
-              }
-              viewer.unsubscribeFocus = null;
-            }
+    // eslint-disable-next-line sonarjs/cognitive-complexity
+    const handleInput = async (event: InputEvent): Promise<void> => {
+      try {
+        // First message must be capabilities — validate that the connecting
+        // client matches the session's device profile. The daemon has exactly
+        // one device profile shared by every session. The case worth blocking
+        // on is a layout mismatch: the page was laid out for a narrow viewport
+        // but the client is on a wide screen (or vice versa), which the user
+        // can't fix post-hoc without reloading under a different profile.
+        // Input modality (mouse vs touch) is NOT flagged — dispatch keys on
+        // the session's isMobile and adapts either way, so a mouse client on a
+        // touch-capable desktop session (the common case) works fine.
+        if (event.type === 'capabilities') {
+          const profile = getDeviceProfile();
+          const clientWidth = event.screenWidth ?? 0;
+          const profileIsMobileSize = profile.viewport.width < 500;
+          const clientIsMobileSize = clientWidth > 0 && clientWidth < 500;
+          const layoutMismatch = clientWidth > 0 && profileIsMobileSize !== clientIsMobileSize;
+          if (layoutMismatch) {
+            const clientClass = clientIsMobileSize ? 'mobile device' : 'desktop';
+            const suggested = clientIsMobileSize ? 'iphone-15' : 'desktop';
+            console.error(
+              `[viewer] Layout mismatch warning for session ${sessionId}: ` +
+                `session=${profile.viewport.width}w, client=${clientWidth}w`,
+            );
             try {
-              const unsub = await driver.onFocusChange(
-                session,
-                // eslint-disable-next-line sonarjs/no-nested-functions
-                (state: FocusState | null) => {
-                  if (ws.readyState === WebSocket.OPEN) {
-                    try {
-                      ws.send(JSON.stringify({ type: 'focus', state }));
-                    } catch {
-                      /* closed */
-                    }
-                  }
-                },
-                target === 'main' ? undefined : { page: target },
+              ws.send(
+                JSON.stringify({
+                  type: 'warning',
+                  message:
+                    `You're connecting from a ${clientClass} but this daemon spawned the browser at ` +
+                    `${profile.viewport.width}×${profile.viewport.height} (${profile.name ?? 'desktop'}). ` +
+                    `Input will work either way, but the page was laid out for the daemon's viewport — ` +
+                    `some elements may be harder to interact with. To fix this for future sessions, run ` +
+                    `\`klura device set --preset ${suggested}\` (or run a dedicated daemon for ${clientClass} ` +
+                    `use via a separate KLURA_HOME). See docs/identities-and-device.md for details. ` +
+                    `Continue anyway?`,
+                }),
               );
-              viewer.unsubscribeFocus = unsub;
-            } catch (err) {
-              console.warn(`[viewer] onFocusChange rebind failed: ${String(err)}`);
+            } catch {
+              /* closed */
             }
-            // Echo the new active handle back so the client's tab strip
-            // highlights the right tab even if multiple tabs were clicked
-            // in quick succession.
-            sendSubPagesSnapshot(ws, viewer, session.subPages ?? []);
+            return; // wait for 'proceed' message
+          }
+          startViewerSession();
+          return;
+        }
+
+        // User accepted the device mismatch warning
+        if (event.type === 'proceed') {
+          if (!validated) {
+            console.error(`[viewer] User accepted device mismatch for session ${sessionId}`);
+            startViewerSession();
+          }
+          return;
+        }
+
+        // User clicked "Done" in the viewer — write flag file so the LLM's
+        // polling loop can wake up without needing a chat message. Done is
+        // ALWAYS processed, even before the device-capabilities handshake
+        // resolves. A user who clicks Done on an unvalidated session is
+        // saying "I'm finished, move on regardless" — waiting for `validated`
+        // could silently drop the message if the capabilities exchange hasn't
+        // completed yet (happens on fast captcha solves where the user clicks
+        // Done within the first 1–2 seconds of opening the viewer). This
+        // branch must stay above the `!validated` guard below.
+        if (event.type === 'done') {
+          fs.writeFileSync(`/tmp/klura-remote-done-${viewer.sessionId}`, '');
+          return;
+        }
+
+        // Drop other input types until validated — keystrokes, mouse clicks,
+        // viewport resizes all require a validated session because they could
+        // otherwise be replayed to the wrong page or accepted from an
+        // unverified client. Done is the one exception above.
+        if (!validated) return;
+
+        // Client viewport changed (initial connect or window resize). Resize
+        // the headless browser's viewport to match so the screenshot pipeline
+        // stays coherent. Drivers that can't resize on the fly fall back to a
+        // no-op (default impl on BrowserDriver), which leaves the page at its
+        // original viewport.
+        if (event.type === 'viewport') {
+          const w = Math.round(event.width ?? 0);
+          const h = Math.round(event.height ?? 0);
+          if (w > 0 && h > 0) {
+            try {
+              await driver.setViewport(session, w, h);
+            } catch (err) {
+              console.warn(`[viewer] setViewport ${w}x${h} failed: ${String(err)}`);
+            }
+          }
+          return;
+        }
+
+        // Client picked a different sub-page from the tab strip. Switch
+        // the active handle so the next screencast tick streams that
+        // page; rebind onFocusChange so the mobile-keyboard-shadow
+        // input stays in sync with whichever page is on screen.
+        if (event.type === 'switch_page') {
+          const target = typeof event.id === 'string' ? event.id : 'main';
+          const list = session.subPages ?? [];
+          const valid =
+            target === 'main' || list.some((p) => p.id === target && p.closedAt === undefined);
+          if (!valid) {
+            try {
+              ws.send(
+                JSON.stringify({
+                  type: 'warning',
+                  message: `Cannot switch to page ${JSON.stringify(target)} — handle is unknown or already closed.`,
+                }),
+              );
+            } catch {
+              /* closed */
+            }
             return;
           }
-
-          const vp = driver.viewportSize(session);
-          const x = (event.x ?? 0) * vp.width;
-          const y = (event.y ?? 0) * vp.height;
-          // Page-handle threading for input dispatch — every action call
-          // routes through the active sub-page handle. `undefined` for
-          // main keeps the historical argv shape on the common path.
-          const pageOpts = viewer.activePage === 'main' ? undefined : { page: viewer.activePage };
-
-          // Touch dispatch routes through a session-scoped CDP client today
-          // and only addresses the main page; force mouse dispatch when the
-          // active handle is a sub-page so popup interactions still land.
-          const useTouch = touchMode && viewer.activePage === 'main';
-          switch (event.type) {
-            // Unified pointer protocol — translate to mouse or touch based on
-            // the server context's advertised touch support.
-            case 'pointer_down':
-            case 'mousedown':
-              if (useTouch) {
-                await driver.touchStart(session, x, y);
-                touchActive = true;
-              } else await driver.mouseDown(session, x, y, pageOpts);
-              break;
-            case 'pointer_move': {
-              // Catmull-Rom interpolation: buffer real waypoints and
-              // reconstruct the physically plausible curve the human's hand
-              // actually travelled. No randomness — every interpolated point is
-              // fully determined by real human positions. Steps are
-              // distance-proportional so fast sweeping movement and slow
-              // deliberate movement both feel natural.
-              moveHistory.push([event.x ?? 0, event.y ?? 0]);
-              if (moveHistory.length > 4) moveHistory.shift();
-              if (useTouch) {
-                // Drop hover moves: CDP rejects a touchMove with no touch down.
-                if (touchActive) await driver.touchMove(session, x, y);
-              } else if (moveHistory.length < 2) {
-                await driver.mouseMove(session, x, y, undefined, pageOpts);
-              } else {
-                // Build the 4 control points (duplicate endpoints when < 4
-                // available)
-                const h = moveHistory;
-                const n = h.length;
-                const fallback: [number, number] = h[0] ?? [0, 0];
-                const p0: [number, number] = n >= 4 ? (h[n - 4] ?? fallback) : fallback;
-                const p1: [number, number] = n >= 3 ? (h[n - 3] ?? fallback) : fallback;
-                const p2: [number, number] = n >= 2 ? (h[n - 2] ?? fallback) : fallback;
-                const p3: [number, number] = h[n - 1] ?? fallback;
-                // Catmull-Rom: interpolate between p1 and p2
-                const STEPS = 8;
-                for (let i = 1; i <= STEPS; i++) {
-                  const t = i / STEPS;
-                  const t2 = t * t,
-                    t3 = t2 * t;
-                  const cx =
-                    0.5 *
-                    (2 * p1[0] +
-                      (-p0[0] + p2[0]) * t +
-                      (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 +
-                      (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3);
-                  const cy =
-                    0.5 *
-                    (2 * p1[1] +
-                      (-p0[1] + p2[1]) * t +
-                      (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 +
-                      (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3);
-                  await driver.mouseMove(
-                    session,
-                    cx * vp.width,
-                    cy * vp.height,
-                    undefined,
-                    pageOpts,
-                  );
-                }
-              }
-              break;
+          viewer.activePage = target;
+          // Drop the old focus subscription (it was bound to the prior
+          // page) and rebind on the new one.
+          if (viewer.unsubscribeFocus) {
+            try {
+              viewer.unsubscribeFocus();
+            } catch {
+              /* ignore */
             }
-            case 'pointer_up':
-            case 'mouseup':
-              if (useTouch) {
-                await driver.touchEnd(session, x, y);
-                touchActive = false;
-              } else await driver.mouseUp(session, x, y, pageOpts);
-              break;
-            case 'tap':
-            case 'click':
-              if (useTouch) await driver.touchTap(session, x, y);
-              else await driver.mouseClick(session, x, y, pageOpts);
-              break;
-
-            // Legacy names — kept so older viewer HTML caches don't break
-            // during a soft reload. Same modality-aware dispatch.
-            case 'mousemove':
-              if (useTouch) {
-                if (touchActive) await driver.touchMove(session, x, y);
-              } else await driver.mouseMove(session, x, y, undefined, pageOpts);
-              break;
-
-            case 'keypress':
-              if (event.key) {
-                // Build Playwright modifier string: "Meta+Shift+a",
-                // "Control+c", etc.
-                const mods: string[] = [];
-                if (event.meta) mods.push('Meta');
-                if (event.ctrl) mods.push('Control');
-                if (event.shift) mods.push('Shift');
-                if (event.alt) mods.push('Alt');
-                // Don't include bare modifier keys as the final key
-                const bareModifiers = ['Meta', 'Control', 'Shift', 'Alt'];
-                if (bareModifiers.includes(event.key)) break;
-                const combo = mods.length > 0 ? mods.join('+') + '+' + event.key : event.key;
-                await driver.keyPress(session, combo, pageOpts);
-              }
-              break;
-            case 'typetext':
-              if (event.text) await driver.typeText(session, event.text, pageOpts);
-              break;
-            case 'scroll':
-              await driver.scroll(session, x, y, event.deltaX ?? 0, event.deltaY ?? 0, pageOpts);
-              break;
+            viewer.unsubscribeFocus = null;
           }
-        } catch {
-          // Input failed, ignore
+          try {
+            const unsub = await driver.onFocusChange(
+              session,
+              (state: FocusState | null) => {
+                if (ws.readyState === WebSocket.OPEN) {
+                  try {
+                    ws.send(JSON.stringify({ type: 'focus', state }));
+                  } catch {
+                    /* closed */
+                  }
+                }
+              },
+              target === 'main' ? undefined : { page: target },
+            );
+            viewer.unsubscribeFocus = unsub;
+          } catch (err) {
+            console.warn(`[viewer] onFocusChange rebind failed: ${String(err)}`);
+          }
+          // Echo the new active handle back so the client's tab strip
+          // highlights the right tab even if multiple tabs were clicked
+          // in quick succession.
+          sendSubPagesSnapshot(ws, viewer, session.subPages ?? []);
+          return;
         }
-      };
-      inputQueue = inputQueue.then(handleInputMessage).catch(() => {
-        // A handler error must not break the chain for later messages.
-      });
+
+        // Page-handle threading for input dispatch — every action call
+        // routes through the active sub-page handle. `undefined` for
+        // main keeps the historical argv shape on the common path.
+        const pageOpts = viewer.activePage === 'main' ? undefined : { page: viewer.activePage };
+        const vp =
+          event.x === undefined && event.y === undefined
+            ? { width: 0, height: 0 }
+            : await driver.viewportSize(session, pageOpts);
+        const x = (event.x ?? 0) * vp.width;
+        const y = (event.y ?? 0) * vp.height;
+
+        // Touch dispatch routes through a session-scoped CDP client today
+        // and only addresses the main page; force mouse dispatch when the
+        // active handle is a sub-page so popup interactions still land.
+        const useTouch = touchMode && viewer.activePage === 'main';
+        switch (event.type) {
+          // Unified pointer protocol — translate to mouse or touch based on
+          // the server context's advertised touch support.
+          case 'pointer_down':
+          case 'mousedown':
+            if (useTouch) {
+              await driver.touchStart(session, x, y);
+              touchActive = true;
+            } else await driver.mouseDown(session, x, y, pageOpts);
+            break;
+          case 'pointer_up':
+          case 'mouseup':
+            if (useTouch) {
+              await driver.touchEnd(session, x, y);
+              touchActive = false;
+            } else await driver.mouseUp(session, x, y, pageOpts);
+            break;
+          case 'tap':
+          case 'click':
+            if (useTouch) await driver.touchTap(session, x, y);
+            else await driver.mouseClick(session, x, y, pageOpts);
+            break;
+
+          // Legacy names — kept so older viewer HTML caches don't break
+          // during a soft reload. Same modality-aware dispatch.
+          case 'pointer_move':
+          case 'mousemove':
+            if (useTouch) {
+              if (touchActive) await driver.touchMove(session, x, y);
+            } else await driver.mouseMove(session, x, y, undefined, pageOpts);
+            break;
+
+          case 'keypress':
+            if (event.key) {
+              // Build Playwright modifier string: "Meta+Shift+a",
+              // "Control+c", etc.
+              const mods: string[] = [];
+              if (event.meta) mods.push('Meta');
+              if (event.ctrl) mods.push('Control');
+              if (event.shift) mods.push('Shift');
+              if (event.alt) mods.push('Alt');
+              // Don't include bare modifier keys as the final key
+              const bareModifiers = ['Meta', 'Control', 'Shift', 'Alt'];
+              if (bareModifiers.includes(event.key)) break;
+              const combo = mods.length > 0 ? mods.join('+') + '+' + event.key : event.key;
+              await driver.keyPress(session, combo, pageOpts);
+            }
+            break;
+          case 'typetext':
+            if (event.text) await driver.typeText(session, event.text, pageOpts);
+            break;
+          case 'scroll':
+            await driver.scroll(session, x, y, event.deltaX ?? 0, event.deltaY ?? 0, pageOpts);
+            break;
+        }
+      } catch {
+        // Input failed, ignore.
+      }
+    };
+
+    ws.on('message', (data: Buffer) => {
+      let event: InputEvent;
+      try {
+        const message: unknown = JSON.parse(data.toString());
+        if (
+          !message ||
+          typeof message !== 'object' ||
+          !('type' in message) ||
+          typeof message.type !== 'string'
+        )
+          return;
+        event = message as InputEvent;
+      } catch {
+        return;
+      }
+      if (event.type === 'pointer_move' || event.type === 'mousemove') {
+        if (pendingMove) {
+          pendingMove.event = event;
+          return;
+        }
+        const move = { event };
+        pendingMove = move;
+        inputQueue = inputQueue.then(async () => {
+          if (pendingMove === move) pendingMove = undefined;
+          await handleInput(move.event);
+        });
+        return;
+      }
+
+      pendingMove = undefined;
+      inputQueue = inputQueue.then(() => handleInput(event));
     });
 
     ws.on('close', () => {
@@ -1268,9 +1269,13 @@ export async function startViewer(
     });
   });
 
-  // Listen on random port
-  await new Promise<void>((resolve) => {
-    server.listen(0, () => {
+  // Only direct network exposure requires a wildcard socket. Local clients and
+  // cloudflared both connect from this machine.
+  const loopback = '127.0.0.1';
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen({ port: 0, host: opts.allowNetwork ? undefined : loopback }, () => {
+      server.removeListener('error', reject);
       resolve();
     });
   });
@@ -1284,7 +1289,7 @@ export async function startViewer(
   return {
     token,
     integrity,
-    localUrl: `http://localhost:${viewer.port}?token=${token}&v=${integrity}`,
+    localUrl: `http://${loopback}:${viewer.port}?token=${token}&v=${integrity}`,
     port: viewer.port,
     shortToken: shortLinkContainer?.state.token ?? null,
     refreshShortToken: () => {

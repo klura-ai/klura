@@ -86,9 +86,9 @@ async function ensureCloudflared(): Promise<string> {
 
 import type { Tunnel } from './interface';
 
-export async function openTunnel(localPort: number): Promise<Tunnel> {
+export async function openTunnel(localPort: number, localHost = 'localhost'): Promise<Tunnel> {
   const bin = await ensureCloudflared();
-  const proc: ChildProcess = spawn(bin, ['tunnel', '--url', `http://localhost:${localPort}`], {
+  const proc: ChildProcess = spawn(bin, ['tunnel', '--url', `http://${localHost}:${localPort}`], {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 

@@ -157,29 +157,35 @@ export async function startRemoteSession(
     /* nothing to clear */
   }
 
+  const directUrl = cfg.mode === 'direct' ? cfg.publicUrl?.trim() : undefined;
   const viewer = await startViewer(sessionId, driver, session, {
     prompt: cfg.prompt,
     enableShortUrl: cfg.short_url,
+    allowNetwork: Boolean(directUrl),
   });
 
   let viewerUrl = viewer.localUrl;
-  let baseHost = `http://localhost:${viewer.port}`;
+  const localAddress = new URL(viewer.localUrl);
+  let baseHost = localAddress.origin;
   let tunnel: Tunnel | null = null;
   let exposure: ViewerExposure = 'local';
 
-  if (cfg.mode === 'direct' && cfg.publicUrl) {
-    baseHost = `${cfg.publicUrl.replace(/\/$/, '')}:${viewer.port}`;
+  if (directUrl) {
+    baseHost = `${directUrl.replace(/\/$/, '')}:${viewer.port}`;
     viewerUrl = `${baseHost}/?token=${viewer.token}&v=${viewer.integrity}`;
     exposure = 'public';
   } else if (cfg.mode === 'auto' || cfg.mode === 'cloudflared') {
     try {
-      tunnel = await openTunnel(viewer.port);
+      tunnel = await openTunnel(viewer.port, localAddress.hostname);
       baseHost = tunnel.url.replace(/\/$/, '');
       viewerUrl = `${baseHost}/?token=${viewer.token}&v=${viewer.integrity}`;
       exposure = 'public';
       console.error(`[remote] Tunnel open: ${tunnel.url}`);
     } catch (err) {
-      if (cfg.mode === 'cloudflared') throw err;
+      if (cfg.mode === 'cloudflared') {
+        await stopViewer(sessionId);
+        throw err;
+      }
       console.warn(`[remote] Tunnel failed, using localhost: ${String(err)}`);
     }
   }

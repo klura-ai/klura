@@ -17,6 +17,7 @@ process.env.KLURA_HOME = tmpHome;
 
 const { startViewer, stopViewer } = await import('../dist/remote/viewer.js');
 const { startRemoteSession, stopRemoteSession } = await import('../dist/remote/index.js');
+const { default: cloudflared } = await import('../dist/tunnel/cloudflared.js');
 
 // Minimal BrowserDriver stub. The HTTP routes we test never touch the driver
 // — driver methods are only invoked from the WebSocket connection handler.
@@ -190,6 +191,64 @@ test('GET /health returns 200 ok regardless of short-URL state', async () => {
   } finally {
     await stopViewer(sid);
   }
+});
+
+test('standalone viewer binds to the loopback address in its link', async (t) => {
+  const createServer = t.mock.method(http, 'createServer');
+  const sid = 'sess_default_binding';
+  const viewer = await startViewer(sid, stubDriver, stubSession(sid));
+  t.after(() => stopViewer(sid));
+  assert.equal(createServer.mock.calls[0].result.address().address, '127.0.0.1');
+  assert.equal(new URL(viewer.localUrl).hostname, '127.0.0.1');
+  assert.equal((await fetchJson(new URL('/health', viewer.localUrl))).status, 200);
+});
+
+for (const [name, config, exposure] of [
+  ['local', { mode: 'local', publicUrl: 'http://viewer.example' }, 'local'],
+  ['direct without a public URL', { mode: 'direct' }, 'local'],
+  ['automatic tunnel fallback', { mode: 'auto' }, 'local'],
+  ['cloudflared tunnel', { mode: 'cloudflared' }, 'public'],
+  ['direct with a public URL', { mode: 'direct', publicUrl: 'http://viewer.example' }, 'public'],
+]) {
+  test(`viewer socket binding for ${name}`, async (t) => {
+    const createServer = t.mock.method(http, 'createServer');
+    const openTunnel = t.mock.method(cloudflared, 'openTunnel', async () => {
+      if (config.mode === 'auto') throw new Error('test tunnel unavailable');
+      return { url: 'https://tunnel.example', kill() {} };
+    });
+    const sid = `sess_bind_${name.replaceAll(' ', '_')}`;
+    const remote = await startRemoteSession(sid, stubDriver, stubSession(sid), {
+      ...config, auto_open: 'never', short_url: true,
+    });
+    t.after(() => stopRemoteSession(sid));
+    const socket = createServer.mock.calls[0].result.address();
+    if (config.mode === 'direct' && config.publicUrl) {
+      assert.ok(['0.0.0.0', '::'].includes(socket.address));
+      assert.equal(new URL(remote.viewerUrl).origin, `${config.publicUrl}:${socket.port}`);
+    } else {
+      assert.equal(socket.address, '127.0.0.1');
+    }
+    if (config.mode === 'auto' || config.mode === 'cloudflared') {
+      assert.deepEqual(openTunnel.mock.calls[0].arguments, [socket.port, socket.address]);
+    }
+    assert.equal(remote.exposure, exposure);
+    if (exposure === 'local') {
+      assert.equal(new URL(remote.viewerUrl).hostname, socket.address);
+      assert.equal((await fetchJson(remote.shortUrl)).status, 302);
+    }
+  });
+}
+
+test('required tunnel failure closes its local listener', async (t) => {
+  const createServer = t.mock.method(http, 'createServer');
+  t.mock.method(cloudflared, 'openTunnel', async () => { throw new Error('test tunnel failed'); });
+  const sid = 'sess_failed_tunnel';
+  t.after(() => stopViewer(sid));
+  await assert.rejects(
+    startRemoteSession(sid, stubDriver, stubSession(sid), { mode: 'cloudflared', auto_open: 'never' }),
+    /test tunnel failed/,
+  );
+  assert.equal(createServer.mock.calls[0].result.listening, false);
 });
 
 // --- startRemoteSession refresh-flag invariant ---
