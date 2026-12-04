@@ -50,6 +50,7 @@ class ReviewedPageProgramExecutionError extends Error {
   constructor(
     public readonly code: ReviewedPageProgramFailureCodeV1,
     message: string,
+    public readonly requiredKey?: string,
   ) {
     super(message);
     this.name = 'ReviewedPageProgramExecutionError';
@@ -115,6 +116,7 @@ function preparePageScriptRequest(
     options.input,
     options.bindings,
     capability.navigation_origins,
+    { allowSpaRoute: true },
   );
   return { argumentsValue, url };
 }
@@ -123,6 +125,7 @@ export async function executeBrowserPageScriptStrategy(
   capability: PublicReadCapabilityV1,
   strategy: PublicBrowserPageScriptStrategyV1,
   options: PublicBrowserExecutionOptionsV1,
+  browserMode: { headless?: boolean; stopOnRefusedDocument?: boolean } = {},
 ): Promise<PublicHttpResponseV1> {
   preparePageScriptRequest(capability, strategy, options);
   const resources = capability.browser_resources as NonNullable<
@@ -150,10 +153,14 @@ export async function executeBrowserPageScriptStrategy(
       connect_timeout_ms: Math.min(options.timeout_ms, 60_000),
       resolve_host: options.resolve_host,
     });
-    const launched = await launchPublicBrowser(proxy);
+    const launched = await launchPublicBrowser(proxy, browserMode);
     browser = launched.browser;
     const context = await browser.newContext(
-      createPublicBrowserContextOptions(options.storage_state, launched.user_agent),
+      createPublicBrowserContextOptions(
+        options.storage_state,
+        launched.user_agent,
+        strategy.site_javascript,
+      ),
     );
     const pageProgramRunner = await installReviewedPageProgramRunner(context);
     await context.routeWebSocket('**/*', (webSocket) => webSocket.close());
@@ -177,6 +184,8 @@ export async function executeBrowserPageScriptStrategy(
         capability,
         strategy,
         { ...options, signal },
+        deadlineState,
+        browserMode.stopOnRefusedDocument,
       );
       pageGuard.assertHealthy();
       return { ...response, browser_identity: launched.identity };
@@ -185,6 +194,12 @@ export async function executeBrowserPageScriptStrategy(
       await context.close();
     }
   } catch (error) {
+    if (
+      error instanceof PublicHttpExecutionError &&
+      error.diagnostic?.kind === 'deadline_expired'
+    ) {
+      throw error;
+    }
     const targetRequests = boundary?.target_requests() ?? 0;
     if (deadlineState.timed_out) {
       throw deadlineExpired(
@@ -225,15 +240,19 @@ export async function executeBrowserPageScriptStrategyInBoundedPage(
   capability: PublicReadCapabilityV1,
   strategy: PublicBrowserPageScriptStrategyV1,
   options: PublicBrowserExecutionOptionsV1,
+  sharedDeadlineState?: { timed_out: boolean },
+  stopOnRefusedDocument = false,
 ): Promise<PublicHttpResponseV1> {
   const { argumentsValue, url } = preparePageScriptRequest(capability, strategy, options);
   const deadline = new AbortController();
-  const deadlineState = { timed_out: false };
+  const deadlineState = sharedDeadlineState ?? { timed_out: false };
   let stage: PublicExecutionStageV1 = 'navigation';
-  const timer = setTimeout(() => {
-    deadlineState.timed_out = true;
-    deadline.abort();
-  }, options.timeout_ms);
+  const timer = sharedDeadlineState
+    ? undefined
+    : setTimeout(() => {
+        deadlineState.timed_out = true;
+        deadline.abort();
+      }, options.timeout_ms);
   const signal = options.signal
     ? AbortSignal.any([options.signal, deadline.signal])
     : deadline.signal;
@@ -258,6 +277,19 @@ export async function executeBrowserPageScriptStrategyInBoundedPage(
         'browser navigation did not produce a document response',
         boundary.target_requests(),
       );
+    }
+    if (stopOnRefusedDocument) {
+      const status = response.status();
+      if (status === 403 || status === 429) {
+        const requests = boundary.target_requests();
+        throw new PublicHttpExecutionError(
+          'request_blocked',
+          `The site returned HTTP ${status} for the main document.`,
+          requests,
+          null,
+          { kind: 'navigation_refused', status, target_requests: requests },
+        );
+      }
     }
     stage = 'wait';
     await waitForBrowserStrategy(page, boundary, strategy.wait, signal, options.timeout_ms);
@@ -367,6 +399,7 @@ export async function executeBrowserPageScriptStrategyInBoundedPage(
         error.code !== 'response_too_large'
           ? {
               kind: 'page_program_rejected',
+              ...(error.requiredKey === undefined ? {} : { required_key: error.requiredKey }),
               target_requests: targetRequests,
               denied_resources: boundary.denied_resources(),
             }
@@ -422,6 +455,7 @@ export async function executeReviewedPageProgram(
             | {
                 kind: 'failure';
                 code: 'output_too_large' | 'result_contract_mismatch' | 'execution_failed';
+                required_key_index?: number;
               }
           >
         >
@@ -448,9 +482,20 @@ export async function executeReviewedPageProgram(
       );
     }
     if (envelope.code === 'result_contract_mismatch') {
+      const index = envelope.required_key_index;
+      const key =
+        typeof index === 'number' &&
+        Number.isSafeInteger(index) &&
+        index >= 0 &&
+        index < resultShape.required_keys.length
+          ? resultShape.required_keys[index]
+          : undefined;
       throw new ReviewedPageProgramExecutionError(
         'response_contract_mismatch',
-        'page program result violates its signed result contract',
+        key === undefined
+          ? 'page program result violates its signed result contract'
+          : 'page program result lacks a required non-null field: ' + JSON.stringify(key),
+        key,
       );
     }
     if (envelope.code === 'execution_failed') {
@@ -555,6 +600,7 @@ function installReviewedPageProgramRunnerInPage(runnerName: string): void {
     | {
         kind: 'failure';
         code: 'output_too_large' | 'result_contract_mismatch' | 'execution_failed';
+        required_key_index?: number;
       }
   > => {
     const encoder = new TextEncoderCtor();
@@ -679,7 +725,11 @@ function installReviewedPageProgramRunnerInPage(runnerName: string): void {
         if (arrayIsArray(output)) {
           return failResultContract();
         }
-        for (const key of resultShape.required_keys) {
+        for (let i = 0; i < resultShape.required_keys.length; i++) {
+          const key = resultShape.required_keys[i];
+          if (typeof key !== 'string') {
+            return failResultContract();
+          }
           const descriptor = objectGetOwnPropertyDescriptor(output, key);
           if (
             !descriptor ||
@@ -688,7 +738,7 @@ function installReviewedPageProgramRunnerInPage(runnerName: string): void {
             descriptor.value === undefined ||
             descriptor.value === null
           ) {
-            return failResultContract();
+            return { kind: 'failure', code: 'result_contract_mismatch', required_key_index: i };
           }
         }
       }

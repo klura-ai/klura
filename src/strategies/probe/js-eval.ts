@@ -69,6 +69,9 @@ function haveSameOrigin(a: string | null | undefined, b: string | null | undefin
 }
 
 export interface JsEvalPrereq {
+  document_url_input?: string;
+  url_path_encoding?: 'segment' | 'lowercase_segment';
+  url_query_encoding?: 'component';
   name: string;
   kind: 'js-eval';
   url: string;
@@ -113,6 +116,13 @@ export function extractJsEvalPrereqs(data: Record<string, unknown>): JsEvalPrere
       name: p.name,
       kind: 'js-eval',
       url: p.url,
+      ...(typeof p.document_url_input === 'string'
+        ? { document_url_input: p.document_url_input }
+        : {}),
+      ...(p.url_path_encoding === 'segment' || p.url_path_encoding === 'lowercase_segment'
+        ? { url_path_encoding: p.url_path_encoding }
+        : {}),
+      ...(p.url_query_encoding === 'component' ? { url_query_encoding: p.url_query_encoding } : {}),
       expression: p.expression,
       binds: p.binds,
       return_shape: shape,
@@ -289,9 +299,11 @@ export async function probeOneJsEvalPrereq(
           { cause: err },
         );
       }
+      const argsHint = missingArgsTemplateHint(prereq, msg);
       throw new Error(
         `invalid_strategy: prerequisite "${prereq.name}" (js-eval) failed save-time probe — ` +
           `evaluating the expression on ${prereq.url} threw: ${msg}. ` +
+          argsHint +
           `The expression was: ${JSON.stringify(prereq.expression)}. ` +
           `The LLM likely referenced a global that doesn't exist, called into an object ` +
           `that the page hasn't initialized yet, or wrote an expression that throws. ` +
@@ -333,4 +345,31 @@ export async function probeOneJsEvalPrereq(
     }
     throw err;
   }
+}
+
+// `args` exists only for a per-call prerequisite. Name the missing field
+// instead of the generic "referenced a global" guess.
+export function missingArgsTemplateHint(
+  prereq: { args_template?: unknown; expression: string },
+  msg: string,
+): string {
+  if (
+    prereq.args_template ||
+    !/\bargs\b/.test(prereq.expression) ||
+    !/undefined|not defined/.test(msg)
+  )
+    return '';
+  const name = argNameIn(prereq.expression) ?? 'name';
+  return (
+    'The expression reads `args`, which the runtime sets only when the prerequisite declares args_template ' +
+    `(for example args_template: {${JSON.stringify(name)}: "{{${name}}}"}). Add args_template, or read the value from the page instead. `
+  );
+}
+
+/** The first `args.<name>` the expression reads, for a concrete remedy. */
+function argNameIn(expression: string): string | undefined {
+  return (
+    /\bargs\.([A-Za-z_]\w*)/.exec(expression)?.[1] ??
+    /\bargs\[['"]([A-Za-z_]\w*)['"]\]/.exec(expression)?.[1]
+  );
 }

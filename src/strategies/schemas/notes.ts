@@ -24,6 +24,12 @@ export const paramDocSchema = z
       ),
     source: z.string().max(PARAM_FIELD_MAX, 'is too long').optional(),
     example: paramExampleSchema.optional(),
+    query_default: z
+      .union([z.string().max(PARAM_EXAMPLE_MAX), z.number(), z.boolean()])
+      .optional()
+      .describe(
+        'GET fetch only: for an optional endpoint query key={{key}}, send this value when the caller omits it or supplies null or an empty string. Leave the key out of top-level params.',
+      ),
     optional: z
       .boolean()
       .optional()

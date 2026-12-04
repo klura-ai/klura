@@ -86,6 +86,28 @@ export function validateNotesParamsShape(data: Record<string, unknown>): void {
       `invalid_strategy: notes.params has ${issueLabel} — fix all before retrying:\n${bullets}\n\nExpected shape: notes.params is ${expectedShape}`,
     );
   }
+  const overrides = data.params;
+  if ((data.strategy !== 'fetch' && data.strategy !== 'page-script') || !isPlainObject(overrides))
+    return;
+  const copiedDocs = Object.entries(parsed.data).flatMap(([name, doc]) => {
+    const override = overrides[name];
+    return typeof doc === 'object' &&
+      typeof doc.description === 'string' &&
+      doc.kind !== 'object' &&
+      doc.kind !== 'array' &&
+      isPlainObject(override) &&
+      override.description === doc.description &&
+      override.kind === doc.kind
+      ? [name]
+      : [];
+  });
+  if (copiedDocs.length > 0) {
+    throw new Error(
+      `invalid_strategy: top-level params copies caller documentation for ${copiedDocs.join(', ')}. ` +
+        'These objects replace the supplied values during URL interpolation. ' +
+        'Keep the descriptions and examples in notes.params and remove the copied top-level entries.',
+    );
+  }
 }
 
 // baseUrl / endpoint go through the fetcher as a plain URL. Reject scheme-based
@@ -187,18 +209,4 @@ function topLevelRedirectHint(unknownKeys: string[]): string {
   }
   const list = matches.map((k) => `\`${k}\``).join(', ');
   return `\nNote: ${list} are top-level arguments on save_strategy itself, not notes fields. Move them out of \`notes\` to the save_strategy call's body.`;
-}
-
-// `runtime_meta` is runtime-owned — agents must not emit it. Run this on
-// the raw save_strategy payload before any runtime stamping. Empty objects
-// pass (no-op) so round-trip flows that re-submit an unmodified agent
-// draft don't trip on a stale empty container.
-export function rejectAgentEmittedRuntimeMeta(data: Record<string, unknown>): void {
-  const meta = data.runtime_meta;
-  if (meta === undefined || meta === null) return;
-  if (!isPlainObject(meta) || Object.keys(meta).length > 0) {
-    throw new Error(
-      `invalid_strategy: \`runtime_meta\` is runtime-owned — the agent must not emit it. The runtime stamps fields like discovered_from_url / probe_warnings / save_warnings / tier_demote_reason on save and a later session reads them via list_platform_skills / get_strategy. Drop \`runtime_meta\` from your save_strategy payload.`,
-    );
-  }
 }

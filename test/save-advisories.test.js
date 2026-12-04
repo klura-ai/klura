@@ -40,6 +40,26 @@ test('detectEntityPinnedPrereqUrls: ignores caller values that only match the ho
   assert.deepEqual(detectEntityPinnedPrereqUrls(strategy, 'sess-hostname'), []);
 });
 
+test('detectEntityPinnedPrereqUrls: an exact absolute URL only pins an entity if it has a route', () => {
+  const origin = 'https://example.com';
+  const warningsFor = (url) => {
+    setDeclaredArgsProvider(() => ({ product_url: url }));
+    const strategy = { strategy: 'page-script', origin,
+      prerequisites: [{ name: 'page', kind: 'js-eval', url, expression: 'document.title' }] };
+    return detectEntityPinnedPrereqUrls(strategy, 'sess-product');
+  };
+  assert.deepEqual(warningsFor(origin), []);
+  assert.deepEqual(warningsFor(`${origin}/`), []);
+  for (const suffix of ['/product/item', '/?sku=1234', '/#item']) {
+    const [warning] = warningsFor(origin + suffix);
+    assert.equal(warning.kind, 'entity_pinned_infra_prereq');
+    if (!suffix.includes('#')) {
+      assert.match(warning.hint, /document_url_input: "product_url"/);
+      assert.doesNotMatch(warning.hint, /use the site root/);
+    }
+  }
+});
+
 test('detectEntityPinnedPrereqUrls: flags an exact caller value in a path segment', () => {
   setDeclaredArgsProvider(() => ({ recipient: 'alice' }));
   const strategy = {
@@ -134,6 +154,9 @@ test('detectSessionScopedIdExtraction: no warning when the expression also reads
       },
     ],
   };
+  assert.deepEqual(detectSessionScopedIdExtraction(strategy), []);
+  const prereq = strategy.prerequisites[0];
+  prereq.expression = prereq.expression.replace('args.place_url', 'args["place_url"]');
   assert.deepEqual(detectSessionScopedIdExtraction(strategy), []);
 });
 

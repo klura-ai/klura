@@ -3,6 +3,10 @@ import {
   parseExactRecord,
   parseHttpsOrigin,
   parseRuntimeRange,
+  comparePackageVersions,
+  parsePackageVersion,
+  type PackageVersionV1,
+  type RuntimeRangeV1,
   sha256Digest,
   PublicContractError,
   type CapabilityIdV1,
@@ -229,6 +233,77 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
+// A reader must be able to parse the signed expression even on a call that
+// omits every optional input.
+const pageQueryRuntime = parsePackageVersion('0.7.8-rc.9', 'runtime.version');
+const pageArgumentRuntime = parsePackageVersion('0.7.9', 'runtime.version');
+
+function browserFeatureMinimum(
+  pkg: PublicToolPackageV1,
+): { version: PackageVersionV1; feature: string } | undefined {
+  let hasQuery = false;
+  for (const capability of Object.values(pkg.capabilities)) {
+    for (const strategy of capability.strategies) {
+      if (strategy.kind !== 'browser_page_script') continue;
+      if (strategy.site_javascript === 'disabled')
+        return {
+          version: parsePackageVersion('0.7.9', 'runtime.version'),
+          feature: 'static document readers',
+        };
+      const args = strategy.program.arguments;
+      if (args.op === 'object' && args.omit_missing)
+        return { version: pageArgumentRuntime, feature: 'optional page argument fields' };
+      hasQuery ||= strategy.query_segments !== undefined;
+    }
+  }
+  return hasQuery ? { version: pageQueryRuntime, feature: 'browser query segments' } : undefined;
+}
+
+export function browserFeatureExportRange(
+  pkg: PublicToolPackageV1,
+  range: RuntimeRangeV1,
+): RuntimeRangeV1 {
+  const minimum = browserFeatureMinimum(pkg);
+  if (!minimum || comparePackageVersions(range.minimum_inclusive, minimum.version) >= 0)
+    return range;
+  if (comparePackageVersions(range.maximum_exclusive, minimum.version) <= 0)
+    throw new PublicContractError(
+      'catalog.runtime_range',
+      'the reviewed range excludes all runtimes supporting ' + minimum.feature,
+    );
+  return { ...range, minimum_inclusive: minimum.version };
+}
+
+/** A reader must understand all signed navigation constraints before installing
+ * the package. Earlier parsers reject the canonical document constraint. */
+export function assertPackageRuntimeRange(pkg: PublicToolPackageV1, range: RuntimeRangeV1): void {
+  const usesDocumentInput = Object.values(pkg.capabilities).some((capability) =>
+    capability.strategies.some(
+      (strategy) => strategy.kind === 'browser_page_script' && strategy.canonical_document_url,
+    ),
+  );
+  if (
+    usesDocumentInput &&
+    comparePackageVersions(
+      range.minimum_inclusive,
+      parsePackageVersion('0.7.8', 'runtime.version'),
+    ) < 0
+  )
+    throw new PublicContractError(
+      'catalog.runtime_range.minimum_inclusive',
+      'a canonical caller document URL requires Klura 0.7.8 or later',
+    );
+  const minimum = browserFeatureMinimum(pkg);
+  if (
+    minimum &&
+    browserFeatureExportRange(pkg, range).minimum_inclusive !== range.minimum_inclusive
+  )
+    throw new PublicContractError(
+      'catalog.runtime_range.minimum_inclusive',
+      minimum.feature + ' require Klura ' + minimum.version + ' or later',
+    );
+}
+
 /** Compiles one static-registry entry from explicit catalog data and package source. */
 export function compileRegistryReleaseEntry(value: unknown): CompiledRegistryReleaseEntryV1 {
   const input = parseExactRecord(value, 'registry_release', [
@@ -247,6 +322,11 @@ export function compileRegistryReleaseEntry(value: unknown): CompiledRegistryRel
     catalogRecord.state,
     'registry_release.catalog.state',
   );
+  const range = parseRuntimeRange(
+    catalogRecord.runtime_range,
+    'registry_release.catalog.runtime_range',
+  );
+  assertPackageRuntimeRange(compiled.package, range);
   const packageDigest = sha256Digest(compiled.bytes);
   const registryVersion: RegistryPackageVersionV1 = {
     version: compiled.package.version,
@@ -255,10 +335,7 @@ export function compileRegistryReleaseEntry(value: unknown): CompiledRegistryRel
     package_bytes: compiled.bytes.byteLength,
     package_digest: packageDigest,
     manifest_digest: compiled.manifest_digest,
-    runtime_range: parseRuntimeRange(
-      catalogRecord.runtime_range,
-      'registry_release.catalog.runtime_range',
-    ),
+    runtime_range: range,
     capabilities: Object.fromEntries(
       Object.entries(compiled.package.capabilities)
         .filter(([, capability]) => capability.visibility === 'public')
@@ -266,6 +343,7 @@ export function compileRegistryReleaseEntry(value: unknown): CompiledRegistryRel
         .map(([capabilityId, capability]) => [
           capabilityId,
           {
+            ...(capability.effect === 'write' ? { effect: 'write' as const } : {}),
             description: capability.description,
             run_supported: capability.collection !== null,
             transports: getPublicCapabilityTransports(capability),

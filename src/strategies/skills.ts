@@ -74,6 +74,8 @@ export interface ParamDoc {
   // Optional caller input. Whole-value object/header/query placeholders are
   // omitted structurally when the caller leaves the value absent.
   optional?: boolean;
+  /** Wire value for a missing optional GET query input. */
+  query_default?: string | number | boolean;
 }
 
 // Strict allowlist of top-level keys under `notes`. Free-text containers became
@@ -165,8 +167,8 @@ export const SCHEMA_VERSION = 1;
 
 /**
  * Runtime-stamped metadata, owned end-to-end by the runtime. Agents read
- * these via `list_platform_skills` / `get_strategy` but must never emit
- * them on `save_strategy` — see `rejectAgentEmittedRuntimeMeta`.
+ * these via `list_platform_skills` / `get_strategy` and may round-trip them.
+ * The save boundary discards the submitted block before auditing.
  */
 export interface RuntimeMeta {
   /**
@@ -206,6 +208,7 @@ export interface RuntimeMeta {
   post_save_verification?: PostSaveVerificationProofV1;
   /** Verification evidence retained on an inactive strategy candidate. */
   candidate_verification?: {
+    failure_stage?: import('../execution/types').ExecuteResult['failure_stage'];
     classification:
       | 'explicit_success'
       | 'explicit_failure'

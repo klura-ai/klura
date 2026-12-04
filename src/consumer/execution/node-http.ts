@@ -9,6 +9,7 @@ import { validateJsonSchema } from '../../public/contracts/json-schema';
 import type { PublicHttpStrategyV1, PublicReadCapabilityV1 } from '../../public/contracts/package';
 import {
   evaluateValueExpression,
+  resolveJsonPointer,
   type ValueExpressionContextV1,
 } from '../../public/contracts/value-expression';
 import type { HtmlProjectionV1 } from '../../public/contracts/html-projection';
@@ -111,6 +112,7 @@ export type PublicExecutionStageV1 =
   | 'request';
 
 export type PublicExecutionDiagnosticV1 =
+  | { kind: 'navigation_refused'; status: 403 | 429; target_requests: number }
   | {
       kind: 'egress_rejected';
       phase: 'navigation' | 'resource' | 'interaction' | 'runtime_request' | 'page_script';
@@ -162,6 +164,8 @@ export type PublicExecutionDiagnosticV1 =
        *  loading, so `denied_resources` names what the page had asked for and
        *  been refused before the program read it. */
       kind: 'page_program_rejected';
+      /** A field from the signed shape that was absent, null or not a data property. */
+      required_key?: string;
       target_requests: number;
       denied_resources: PublicDeniedResourceV1[];
     };
@@ -362,6 +366,24 @@ export function buildPublicHttpRequest(
   }
   assertTargetUrl(url);
   for (const [name, expression] of Object.entries(strategy.request.query)) {
+    if (expression.op === 'optional_input') {
+      if (!hasJsonPointer(context.input, expression.pointer)) continue;
+      const optionalValue = resolveJsonPointer(
+        context.input,
+        expression.pointer,
+        `request.query.${name}`,
+      );
+      if (optionalValue === null || optionalValue === '') continue;
+      url.searchParams.set(
+        name,
+        evaluateAsString(
+          { op: 'to_string', value: { op: 'input', pointer: expression.pointer } },
+          context,
+          `request.query.${name}`,
+        ),
+      );
+      continue;
+    }
     url.searchParams.set(name, evaluateAsString(expression, context, `request.query.${name}`));
   }
   const headers: Record<string, string> = {};
@@ -376,6 +398,22 @@ export function buildPublicHttpRequest(
     body,
     response_limit: strategy.request.response_body_limit_bytes,
   };
+}
+
+function hasJsonPointer(value: JsonValueV1, pointer: string): boolean {
+  if (pointer.length === 0) return true;
+  let current: JsonValueV1 = value;
+  for (const encodedToken of pointer.slice(1).split('/')) {
+    const token = encodedToken.replace(/~1/g, '/').replace(/~0/g, '~');
+    if (Array.isArray(current)) {
+      if (!/^(?:0|[1-9]\d*)$/.test(token) || current[Number(token)] === undefined) return false;
+      current = current[Number(token)] as JsonValueV1;
+      continue;
+    }
+    if (!current || typeof current !== 'object' || !Object.hasOwn(current, token)) return false;
+    current = (current as Record<string, JsonValueV1>)[token] as JsonValueV1;
+  }
+  return true;
 }
 
 function encodeBody(
@@ -545,6 +583,15 @@ export function projectPublicResponse(
   response: ReceivedResponseV1,
 ): Omit<PublicHttpResponseV1, 'target_requests'> {
   const selected = 'kind' in projection ? projection : httpProjectionOf(projection);
+  if (selected.kind === 'status') {
+    return {
+      status: response.status,
+      headers: response.headers,
+      media_type: normalizeMediaType(response.headers['content-type']),
+      body_kind: 'json_object',
+      body: { status: response.status },
+    };
+  }
   if (selected.kind === 'html') return parsePublicHtmlResponse(response, selected);
   return parsePublicJsonResponse(response);
 }
@@ -587,7 +634,19 @@ export function parsePublicJsonResponse(
 ): Omit<PublicHttpResponseV1, 'target_requests'> {
   const mediaType = normalizeMediaType(response.headers['content-type']);
   if (mediaType !== 'application/json' && !mediaType?.endsWith('+json')) {
-    throw new PublicHttpExecutionError('response_invalid_json', 'response is not declared as JSON');
+    // Say what arrived: a refused or challenged request (403/429/503, often an
+    // HTML page) is the site's answer to this run, not a defect in the read.
+    const received = `status ${response.status}, ${mediaType ?? 'no content type'}`;
+    const refused =
+      [401, 403, 429, 503].includes(response.status) ||
+      response.headers['cf-mitigated'] !== undefined;
+    throw new PublicHttpExecutionError(
+      'response_invalid_json',
+      `response is not declared as JSON (${received})` +
+        (refused
+          ? '; the site refused or challenged this request, which says nothing about the read itself'
+          : ''),
+    );
   }
   let body: JsonValueV1;
   try {
@@ -787,7 +846,7 @@ function asError(error: unknown): Error {
 
 export interface PreparedRequestV1 {
   url: URL;
-  method: 'GET' | 'POST';
+  method: PublicHttpStrategyV1['request']['method'];
   headers: Record<string, string>;
   body: Buffer | null;
   response_limit: number;

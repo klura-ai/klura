@@ -15,10 +15,13 @@ import {
   parseJsonPointer,
   parseStableContractId,
   PublicContractError,
+  type JsonPointerV1,
 } from '../../public/contracts/common';
-import { parseJsonSchema } from '../../public/contracts/json-schema';
+import { parseJsonSchema, type JsonSchemaV1 } from '../../public/contracts/json-schema';
 import type { PublicHttpStrategyV1 } from '../../public/contracts/package';
+import type { HttpQueryValueExpressionV1 } from '../../public/contracts/http-query-expression';
 import type { ValueExpressionV1 } from '../../public/contracts/value-expression';
+import { literalPathDefaults, prepareQueryDefaults } from '../../execution/query-defaults';
 
 /**
  * Public source for one http_request strategy.
@@ -45,10 +48,15 @@ export function compileTemplateExpression(
   template: string,
   inputProperties: ReadonlySet<string>,
   field: string,
+  encodeEndpointQueryInputs = false,
+  pathDefaults?: ReadonlyMap<string, string>,
 ): ValueExpressionV1 {
   const parts: ValueExpressionV1[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
+  const queryStart = encodeEndpointQueryInputs ? template.indexOf('?') : -1;
+  const fragmentStart = template.indexOf('#');
+  const firstDelimiter = template.search(/[?#]/);
   PLACEHOLDER_RE.lastIndex = 0;
 
   while ((match = PLACEHOLDER_RE.exec(template)) !== null) {
@@ -76,7 +84,26 @@ export function compileTemplateExpression(
           `[${[...inputProperties].join(', ') || 'none declared'}]`,
       );
     }
-    parts.push({ op: 'input', pointer: parseJsonPointer(`/${name}`, field) });
+    const inPath = pathDefaults && (firstDelimiter < 0 || match.index < firstDelimiter);
+    const fallback = inPath ? pathDefaults.get(name) : undefined;
+    const input = {
+      op: 'input',
+      pointer: inputPointer(name, field),
+      ...(fallback === undefined ? {} : { default_string: fallback }),
+    } as const;
+    // A sibling query value must stay data, including when it contains the
+    // name of one of the seeded defaults (for example, q="a&page_size=1").
+    if (inPath) {
+      parts.push({ op: 'encode_path', value: { op: 'to_string', value: input } });
+    } else if (
+      queryStart >= 0 &&
+      match.index > queryStart &&
+      (fragmentStart < 0 || match.index < fragmentStart)
+    ) {
+      parts.push({ op: 'url_encode', value: { op: 'to_string', value: input } });
+    } else {
+      parts.push(input);
+    }
     lastIndex = match.index + match[0].length;
   }
 
@@ -139,6 +166,116 @@ function compileMap(
   return out;
 }
 
+function compileQueryMap(
+  value: unknown,
+  inputProperties: ReadonlySet<string>,
+  optionalInputs: ReadonlySet<string>,
+  field: string,
+): Record<string, HttpQueryValueExpressionV1> {
+  if (value === undefined || value === null) return {};
+  const record = parseBoundedRecord(value, field, 64);
+  const out: Record<string, HttpQueryValueExpressionV1> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    if (typeof entry === 'number' || typeof entry === 'boolean' || entry === null) {
+      out[key] = { op: 'literal', value: String(entry) };
+      continue;
+    }
+    if (typeof entry !== 'string') {
+      throw new PublicContractError(
+        `${field}.${key}`,
+        'must be a string, number, boolean or null in the public http profile',
+      );
+    }
+    const name = exactPlaceholderName(entry);
+    if (name && optionalInputs.has(name)) {
+      if (!inputProperties.has(name)) {
+        throw new PublicContractError(`${field}.${key}`, `references undeclared input "${name}"`);
+      }
+      out[key] = { op: 'optional_input', pointer: inputPointer(name, `${field}.${key}`) };
+      continue;
+    }
+    out[key] = compileTemplateExpression(entry, inputProperties, `${field}.${key}`);
+  }
+  return out;
+}
+
+function separateOptionalEndpointQuery(
+  endpoint: string,
+  optionalInputs: ReadonlySet<string>,
+  localQuery: Readonly<Record<string, HttpQueryValueExpressionV1>>,
+): { endpoint: string; query: Record<string, HttpQueryValueExpressionV1> } {
+  const fragmentIndex = endpoint.indexOf('#');
+  const beforeFragment = fragmentIndex < 0 ? endpoint : endpoint.slice(0, fragmentIndex);
+  const fragment = fragmentIndex < 0 ? '' : endpoint.slice(fragmentIndex);
+  const queryIndex = beforeFragment.indexOf('?');
+  if (queryIndex < 0) return { endpoint, query: {} };
+
+  const path = beforeFragment.slice(0, queryIndex);
+  const segments = beforeFragment.slice(queryIndex + 1).split('&');
+  const retained: string[] = [];
+  const query: Record<string, HttpQueryValueExpressionV1> = {};
+  for (const segment of segments) {
+    const equals = segment.indexOf('=');
+    if (equals < 0) {
+      retained.push(segment);
+      continue;
+    }
+    const rawValue = segment.slice(equals + 1);
+    const name = exactPlaceholderName(rawValue);
+    if (!name || !optionalInputs.has(name)) {
+      retained.push(segment);
+      continue;
+    }
+
+    let key: string;
+    try {
+      key = decodeURIComponent(segment.slice(0, equals).replace(/\+/g, ' '));
+    } catch {
+      throw new PublicContractError(
+        'http_export.local_strategy.endpoint',
+        'contains an invalid encoded query key',
+      );
+    }
+    if (Object.hasOwn(localQuery, key) && name === key && localQuery[key]?.op === 'literal') {
+      throw new PublicContractError(
+        `http_export.local_strategy.endpoint query.${key}`,
+        `local params.${key} overrides the caller's optional input in the saved request. ` +
+          'Remove the override from the strategy and verify the request with a different input before exporting.',
+      );
+    }
+    if (Object.hasOwn(localQuery, key) || Object.hasOwn(query, key)) {
+      throw new PublicContractError(
+        `http_export.local_strategy.endpoint query.${key}`,
+        'collides with another query parameter; the optional parameter cannot be moved safely',
+      );
+    }
+    query[key] = {
+      op: 'optional_input',
+      pointer: inputPointer(name, 'http_export.local_strategy.endpoint'),
+    };
+  }
+
+  const remaining = retained.length > 0 ? `?${retained.join('&')}` : '';
+  return { endpoint: `${path}${remaining}${fragment}`, query };
+}
+
+function inputRequiredProperties(inputSchema: unknown): ReadonlySet<string> {
+  const record = inputSchema as { required?: unknown } | null;
+  if (!record || !Array.isArray(record.required)) return new Set<string>();
+  return new Set(record.required.filter((name): name is string => typeof name === 'string'));
+}
+
+function exactPlaceholderName(value: string): string | null {
+  if (!value.startsWith('{{') || !value.endsWith('}}')) return null;
+  const name = value.slice(2, -2).trim();
+  return name.length > 0 && !name.includes('{') && !name.includes('}') ? name : null;
+}
+
+function inputPointer(name: string, field: string): JsonPointerV1 {
+  const escaped = name.replace(/~/g, '~0').replace(/\//g, '~1');
+  return parseJsonPointer(`/${escaped}`, field);
+}
+
 /** Top-level property names of the reviewed input schema. */
 function inputPropertyNames(inputSchema: unknown): ReadonlySet<string> {
   const record = inputSchema as { properties?: Record<string, unknown> } | null;
@@ -147,13 +284,107 @@ function inputPropertyNames(inputSchema: unknown): ReadonlySet<string> {
   return new Set(Object.keys(properties));
 }
 
+/** A fixed GraphQL query whose variable map is exactly the closed caller
+ * object can reuse that object. JSON serialization then preserves both types
+ * and absent optional keys. Never forward extra caller input as variables. */
+function wholeInputGraphqlBody(body: unknown, schema: JsonSchemaV1): ValueExpressionV1 | null {
+  if (
+    !body ||
+    typeof body !== 'object' ||
+    Array.isArray(body) ||
+    schema.type !== 'object' ||
+    schema.nullable ||
+    schema.additionalProperties !== false
+  )
+    return null;
+  const record = body as Record<string, unknown>;
+  const variables = record.variables;
+  if (
+    Object.keys(record).length !== 2 ||
+    typeof record.query !== 'string' ||
+    !/^\s*query\b/.test(record.query) ||
+    record.query.includes('{{') ||
+    !variables ||
+    typeof variables !== 'object' ||
+    Array.isArray(variables)
+  )
+    return null;
+  const entries = Object.entries(variables);
+  if (
+    entries.length === 0 ||
+    entries.length !== Object.keys(schema.properties).length ||
+    !entries.every(
+      ([key, value]) => Object.hasOwn(schema.properties, key) && value === `{{${key}}}`,
+    )
+  )
+    return null;
+  // The local fetch tier prunes empty strings, nulls and empty collections
+  // from optional variables. A whole-object read is equivalent for the
+  // optional scalar types below, where those values cannot occur.
+  for (const [key, property] of Object.entries(schema.properties)) {
+    if (
+      !schema.required.includes(key) &&
+      ((property.type !== 'number' && property.type !== 'integer' && property.type !== 'boolean') ||
+        property.nullable)
+    )
+      return null;
+  }
+  return {
+    op: 'object',
+    fields: {
+      query: { op: 'literal', value: record.query },
+      variables: {
+        op: 'input',
+        pointer: parseJsonPointer('', 'http_export.local_strategy.body.variables'),
+      },
+    },
+  };
+}
+
+/** Preserve JSON types and escaping before serializing a structured fetch body.
+ * A whole optional object member can disappear. An array position cannot. */
+function compileJsonBody(
+  value: unknown,
+  properties: ReadonlySet<string>,
+  omittedInputs: ReadonlySet<string>,
+  field: string,
+): ValueExpressionV1 {
+  if (value === null || typeof value === 'number' || typeof value === 'boolean') {
+    return { op: 'literal', value };
+  }
+  if (typeof value === 'string') {
+    return compileTemplateExpression(value, properties, field);
+  }
+  if (Array.isArray(value)) {
+    return {
+      op: 'array',
+      items: value.map((item, index) =>
+        compileJsonBody(item, properties, omittedInputs, `${field}[${index}]`),
+      ),
+    };
+  }
+  const members = parseBoundedRecord(value, field, 64);
+  const omit: string[] = [];
+  const fields = Object.fromEntries(
+    Object.entries(members).map(([key, item]) => {
+      const name = typeof item === 'string' ? exactPlaceholderName(item) : null;
+      if (name && item === `{{${name}}}` && omittedInputs.has(name)) omit.push(key);
+      return [key, compileJsonBody(item, properties, omittedInputs, `${field}.${key}`)];
+    }),
+  );
+  return { op: 'object', fields, ...(omit.length ? { omit_missing: omit } : {}) };
+}
+
 /**
  * Exports the strict local read-only subset of the `fetch` tier: a static
  * request whose only dynamic parts are caller arguments declared in the
  * reviewed input schema. Public network and outcome policy remain explicit
  * package-source fields reviewed by the maintainer.
  */
-export function exportReviewedLocalFetchStrategySource(value: unknown): PublicHttpStrategySourceV1 {
+export function exportReviewedLocalFetchStrategySource(
+  value: unknown,
+  effect: 'read' | 'write' = 'read',
+): PublicHttpStrategySourceV1 {
   const input = parseExactRecord(value, 'http_export', [
     'local_strategy',
     'input_schema',
@@ -164,15 +395,26 @@ export function exportReviewedLocalFetchStrategySource(value: unknown): PublicHt
   ]);
   const inputSchema = parseJsonSchema(input.input_schema, 'http_export.input_schema');
   const properties = inputPropertyNames(inputSchema);
+  const requiredProperties = inputRequiredProperties(inputSchema);
+  const optionalInputs = new Set([...properties].filter((name) => !requiredProperties.has(name)));
   const local = parseBoundedRecord(input.local_strategy, 'http_export.local_strategy', 40);
 
   if (local.strategy !== 'fetch') {
     throw new PublicContractError('http_export.local_strategy.strategy', 'must be fetch');
   }
-  if (local.method !== 'GET' && local.method !== 'POST') {
+  if (
+    local.method !== 'GET' &&
+    local.method !== 'POST' &&
+    !(
+      effect === 'write' &&
+      (local.method === 'PUT' || local.method === 'PATCH' || local.method === 'DELETE')
+    )
+  ) {
     throw new PublicContractError(
       'http_export.local_strategy.method',
-      'must be GET or POST in the public http profile',
+      effect === 'read'
+        ? 'must be GET or POST in the read HTTP profile'
+        : 'unsupported action method',
     );
   }
   if (typeof local.baseUrl !== 'string' || local.baseUrl.length === 0) {
@@ -216,15 +458,75 @@ export function exportReviewedLocalFetchStrategySource(value: unknown): PublicHt
     );
   }
 
-  const endpointTemplate = typeof local.endpoint === 'string' ? local.endpoint : '';
+  const defaults = prepareQueryDefaults(local);
+  const localQuery = compileQueryMap(
+    local.params,
+    properties,
+    optionalInputs,
+    'http_export.local_strategy.params',
+  );
+  const pathDefaults = literalPathDefaults(local);
+  for (const name of pathDefaults.keys()) {
+    if (
+      inputSchema.type !== 'object' ||
+      inputSchema.properties[name]?.type !== 'string' ||
+      !optionalInputs.has(name)
+    ) {
+      throw new PublicContractError(
+        `http_export.local_strategy.params.${name}`,
+        'a literal path default needs an optional string input',
+      );
+    }
+    Reflect.deleteProperty(localQuery, name);
+  }
+  const endpointParts = separateOptionalEndpointQuery(
+    defaults.endpoint,
+    optionalInputs,
+    localQuery,
+  );
+  const query = { ...localQuery, ...endpointParts.query };
+  for (const name of defaults.inputs) {
+    if (!optionalInputs.has(name)) {
+      throw new PublicContractError(
+        `http_export.local_strategy.notes.params.${name}.query_default`,
+        'must name an optional input in the reviewed schema',
+      );
+    }
+    query[name] = {
+      op: 'optional_input',
+      pointer: inputPointer(name, 'http_export.local_strategy.endpoint'),
+    };
+  }
   let bodyTemplate: string | null = null;
   if (local.body !== undefined && local.body !== null) {
     bodyTemplate = typeof local.body === 'string' ? local.body : JSON.stringify(local.body);
   }
-  const body =
-    bodyTemplate === null
-      ? null
-      : compileTemplateExpression(bodyTemplate, properties, 'http_export.local_strategy.body');
+  const field = 'http_export.local_strategy.body';
+  let body: ValueExpressionV1 | null = null;
+  if (bodyTemplate !== null) {
+    const structured =
+      effect === 'read' &&
+      local.method === 'POST' &&
+      !!local.body &&
+      typeof local.body === 'object' &&
+      (!local.contentType || local.contentType === 'json') &&
+      !Object.entries((local.headers ?? {}) as object).some(
+        ([key, value]) =>
+          key.toLowerCase() === 'content-type' &&
+          !/^(?:application\/(?:json|[\w.+-]+\+json))(?:\s*;|$)/i.test(String(value)),
+      );
+    if (structured && bodyTemplate.includes('{{')) {
+      const notes = local.notes as { params?: Record<string, { optional?: boolean }> } | undefined;
+      const omitted = new Set(
+        [...optionalInputs].filter((name) => notes?.params?.[name]?.optional === true),
+      );
+      body =
+        wholeInputGraphqlBody(local.body, inputSchema) ??
+        compileJsonBody(local.body, properties, omitted, field);
+    } else {
+      body = compileTemplateExpression(bodyTemplate, properties, field);
+    }
+  }
   if (local.method === 'GET' && body !== null) {
     throw new PublicContractError(
       'http_export.local_strategy.body',
@@ -240,20 +542,25 @@ export function exportReviewedLocalFetchStrategySource(value: unknown): PublicHt
       method: local.method,
       base_url: local.baseUrl,
       endpoint: compileTemplateExpression(
-        endpointTemplate,
+        endpointParts.endpoint,
         properties,
         'http_export.local_strategy.endpoint',
+        defaults.inputs.length > 0 || pathDefaults.size > 0,
+        pathDefaults.size ? pathDefaults : undefined,
       ),
       headers: compileMap(
         lowercaseFieldNames(local.headers),
         properties,
         'http_export.local_strategy.headers',
       ),
-      query: compileMap(local.params, properties, 'http_export.local_strategy.params'),
+      query,
       body,
       response_body_limit_bytes: input.response_body_limit_bytes,
     },
-    projection: compileResponseProjection(local.response),
+    projection:
+      effect === 'write' && (local.response === undefined || local.response === null)
+        ? { kind: 'status' }
+        : compileResponseProjection(local.response),
     prerequisites: [],
     replay: input.replay,
   };

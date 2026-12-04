@@ -76,6 +76,7 @@ export interface ReviewBrowserNavigationStrategyProjectionV1 {
 
 export interface ReviewBrowserPageScriptStrategyProjectionV1 {
   kind: PublicBrowserPageScriptStrategyV1['kind'];
+  site_javascript?: PublicBrowserPageScriptStrategyV1['site_javascript'];
   strategy_id: PublicBrowserPageScriptStrategyV1['strategy_id'];
   url: PublicBrowserPageScriptStrategyV1['url'];
   wait: PublicBrowserPageScriptStrategyV1['wait'];
@@ -159,6 +160,7 @@ export function projectStrategyForReview(
     case 'browser_page_script':
       return {
         kind: strategy.kind,
+        ...(strategy.site_javascript ? { site_javascript: strategy.site_javascript } : {}),
         strategy_id: strategy.strategy_id,
         url: strategy.url,
         wait: strategy.wait,

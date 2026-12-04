@@ -343,13 +343,24 @@ function collectPrereqUses(prereqs: unknown, out: PlaceholderUse[]): void {
     switch (prereq.kind) {
       case 'page-extract':
       case 'js-eval':
-        collectTemplateUses(
-          prereq.url,
-          `${pathBase}.url`,
-          RUNTIME_ONLY_PLACEHOLDER_CONTEXT,
-          out,
-          'url',
-        );
+        if (prereq.kind === 'js-eval' && typeof prereq.document_url_input === 'string') {
+          // The executor checks the caller's whole address against this
+          // literal route. Route tokens such as :slug are matcher types.
+          out.push({
+            path: `${pathBase}.document_url_input`,
+            ref: prereq.document_url_input,
+            context: RUNTIME_ONLY_PLACEHOLDER_CONTEXT,
+            optionalOmittable: false,
+          });
+        } else {
+          collectTemplateUses(
+            prereq.url,
+            `${pathBase}.url`,
+            RUNTIME_ONLY_PLACEHOLDER_CONTEXT,
+            out,
+            'url',
+          );
+        }
         if (prereq.kind === 'js-eval') {
           collectTemplateUses(
             prereq.args_template,

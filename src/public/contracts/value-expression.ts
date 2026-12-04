@@ -1,3 +1,4 @@
+import { encodeLowercasePathSegment, encodePathSegments } from '../../utils/url-segment';
 import { createHmac } from 'node:crypto';
 import {
   parseBoundedRecord,
@@ -22,13 +23,15 @@ export const VALUE_EXPRESSION_LIMITS_V1 = {
 
 export type ValueExpressionV1 =
   | { op: 'literal'; value: string | number | boolean | null }
-  | { op: 'input'; pointer: JsonPointerV1 }
+  | { op: 'input'; pointer: JsonPointerV1; default_string?: string }
   | { op: 'binding'; name: string }
-  | { op: 'object'; fields: Record<string, ValueExpressionV1> }
+  | { op: 'object'; fields: Record<string, ValueExpressionV1>; omit_missing?: string[] }
   | { op: 'array'; items: ValueExpressionV1[] }
   | { op: 'concat'; values: ValueExpressionV1[] }
   | { op: 'to_string'; value: ValueExpressionV1 }
+  | { op: 'lowercase_path_segment'; value: ValueExpressionV1 }
   | { op: 'url_encode'; value: ValueExpressionV1 }
+  | { op: 'encode_path'; value: ValueExpressionV1 }
   | { op: 'json_encode'; value: ValueExpressionV1 }
   | { op: 'base64'; value: ValueExpressionV1 }
   | { op: 'sha256'; value: ValueExpressionV1 }
@@ -39,6 +42,7 @@ export type ValueExpressionV1 =
       encoding: 'hex' | 'base64url';
     };
 
+/** A query value that is set only when its optional caller input is present. */
 export class ValueExpressionError extends PublicContractError {
   constructor(field: string, message: string) {
     super(field, message);
@@ -51,11 +55,19 @@ export interface ValueExpressionContextV1 {
   bindings: Readonly<Record<string, JsonValueV1>>;
 }
 
+interface ExpressionOptions {
+  body?: ReadonlySet<string>;
+  endpoint?: ReadonlySet<string>;
+  /** Optional scalar input pointers admitted only at the root of a page argument object. */
+  pageArguments?: ReadonlySet<string>;
+}
+
 export function parseValueExpression(
   value: unknown,
   field = 'value_expression',
+  options?: ExpressionOptions,
 ): ValueExpressionV1 {
-  return parseExpression(value, field, { nodes: 0 }, 0);
+  return parseExpression(value, field, { nodes: 0, options }, 0);
 }
 
 export function evaluateValueExpression(
@@ -117,7 +129,7 @@ export function resolveJsonPointer(
 function parseExpression(
   value: unknown,
   field: string,
-  state: { nodes: number },
+  state: { nodes: number; options?: ExpressionOptions },
   depth: number,
 ): ValueExpressionV1 {
   if (depth > VALUE_EXPRESSION_LIMITS_V1.maximumDepth) {
@@ -158,28 +170,74 @@ function parseExpression(
       return { op, value: literal };
     }
     case 'input': {
-      const record = parseExactRecord(value, field, ['op', 'pointer']);
-      return { op, pointer: parseJsonPointer(record.pointer, `${field}.pointer`) };
+      const fallback = Object.hasOwn(candidate, 'default_string');
+      const record = parseExactRecord(
+        value,
+        field,
+        fallback && state.options?.endpoint
+          ? ['op', 'pointer', 'default_string']
+          : ['op', 'pointer'],
+      );
+      const pointer = parseJsonPointer(record.pointer, `${field}.pointer`);
+      if (!fallback) return { op, pointer };
+      if (!state.options?.endpoint?.has(pointer))
+        throw new ValueExpressionError(
+          field,
+          'a path default needs a declared optional string input',
+        );
+      return {
+        op,
+        pointer,
+        default_string: parseString(record.default_string, `${field}.default_string`, 4096),
+      };
     }
     case 'binding': {
       const record = parseExactRecord(value, field, ['op', 'name']);
       return { op, name: parseStableContractId(record.name, `${field}.name`) };
     }
     case 'object': {
-      const record = parseExactRecord(value, field, ['op', 'fields']);
+      const omit = Object.hasOwn(candidate, 'omit_missing');
+      const optionalPointers =
+        state.options?.body ?? (depth === 0 ? state.options?.pageArguments : undefined);
+      const record = parseExactRecord(
+        value,
+        field,
+        omit && optionalPointers ? ['op', 'fields', 'omit_missing'] : ['op', 'fields'],
+      );
       const fieldsRecord = parseBoundedRecord(
         record.fields,
         `${field}.fields`,
         VALUE_EXPRESSION_LIMITS_V1.maximumObjectFields,
       );
-      const fields: Record<string, ValueExpressionV1> = {};
+      const entries: [string, ValueExpressionV1][] = [];
       for (const [name, nested] of Object.entries(fieldsRecord)) {
         parseString(name, `${field}.fields key`, 128);
         if (name.length === 0)
           throw new ValueExpressionError(`${field}.fields`, 'must not contain an empty key');
-        fields[name] = parseExpression(nested, `${field}.fields.${name}`, state, depth + 1);
+        entries.push([name, parseExpression(nested, `${field}.fields.${name}`, state, depth + 1)]);
       }
-      return { op, fields };
+      const fields = Object.fromEntries(entries);
+      if (!omit) return { op, fields };
+      const names = record.omit_missing;
+      if (
+        !Array.isArray(names) ||
+        !names.length ||
+        names.length > entries.length ||
+        new Set(names).size !== names.length ||
+        !names.every(
+          (name): name is string =>
+            typeof name === 'string' &&
+            Object.hasOwn(fields, name) &&
+            fields[name]?.op === 'input' &&
+            optionalPointers?.has(fields[name].pointer) === true,
+        )
+      ) {
+        throw new ValueExpressionError(
+          `${field}.omit_missing`,
+          'must name distinct fields reading declared optional inputs',
+        );
+      }
+      return { op, fields, omit_missing: names };
     }
     case 'array': {
       const record = parseExactRecord(value, field, ['op', 'items']);
@@ -217,8 +275,21 @@ function parseExpression(
         ),
       };
     }
+    case 'encode_path':
+      if (!state.options?.endpoint)
+        throw new ValueExpressionError(field, 'encode_path requires an HTTP endpoint');
+      return {
+        op,
+        value: parseExpression(
+          parseExactRecord(value, field, ['op', 'value']).value,
+          field,
+          state,
+          depth + 1,
+        ),
+      };
     case 'to_string':
     case 'url_encode':
+    case 'lowercase_path_segment':
     case 'json_encode':
     case 'base64':
     case 'sha256': {
@@ -252,6 +323,20 @@ function evaluateExpression(
     case 'literal':
       return expression.value;
     case 'input':
+      if (
+        expression.default_string !== undefined &&
+        context.input &&
+        typeof context.input === 'object' &&
+        !Array.isArray(context.input)
+      ) {
+        const key = expression.pointer.slice(1).replace(/~1/g, '/').replace(/~0/g, '~');
+        if (
+          !Object.hasOwn(context.input, key) ||
+          context.input[key] === null ||
+          context.input[key] === ''
+        )
+          return expression.default_string;
+      }
       return resolveJsonPointer(context.input, expression.pointer, `${field}.pointer`);
     case 'binding': {
       const binding = context.bindings[expression.name];
@@ -264,11 +349,19 @@ function evaluateExpression(
       return binding;
     }
     case 'object': {
-      const result: Record<string, JsonValueV1> = {};
+      const entries: [string, JsonValueV1][] = [];
       for (const [name, nested] of Object.entries(expression.fields)) {
-        result[name] = evaluateExpression(nested, context, `${field}.fields.${name}`);
+        if (nested.op === 'input' && expression.omit_missing?.includes(name)) {
+          const input = context.input;
+          const key = nested.pointer.slice(1).replace(/~1/g, '/').replace(/~0/g, '~');
+          if (!input || typeof input !== 'object' || Array.isArray(input)) {
+            throw new ValueExpressionError(field, 'an optional field requires an object input');
+          }
+          if (!Object.hasOwn(input, key) || input[key] === null || input[key] === '') continue;
+        }
+        entries.push([name, evaluateExpression(nested, context, `${field}.fields.${name}`)]);
       }
-      return result;
+      return Object.fromEntries(entries);
     }
     case 'array':
       return expression.items.map((nested, index) =>
@@ -287,6 +380,14 @@ function evaluateExpression(
       return asScalarString(
         evaluateExpression(expression.value, context, `${field}.value`),
         `${field}.value`,
+      );
+    case 'encode_path':
+      return encodePathSegments(
+        asExpressionString(evaluateExpression(expression.value, context, field), field),
+      );
+    case 'lowercase_path_segment':
+      return encodeLowercasePathSegment(
+        asExpressionString(evaluateExpression(expression.value, context, field), field),
       );
     case 'url_encode':
       return encodeURIComponent(

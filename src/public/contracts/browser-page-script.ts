@@ -47,10 +47,38 @@ export interface PublicBrowserPageScriptResultShapeV1 {
   required_keys: string[];
 }
 
+export type PageQuerySegmentV1 =
+  | { value: ValueExpressionV1 }
+  | { key: string; optional_input: string };
+
+function parsePageQuerySegments(value: unknown, field: string): PageQuerySegmentV1[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 64)
+    throw new PublicContractError(field, 'must contain one to 64 query segments');
+  return value.map((segment: unknown, i) => {
+    const at = `${field}[${i}]`;
+    if (segment && typeof segment === 'object' && Object.hasOwn(segment, 'value')) {
+      const record = parseExactRecord(segment, at, ['value']);
+      return { value: parseValueExpression(record.value, at + '.value') };
+    }
+    const record = parseExactRecord(segment, at, ['key', 'optional_input']);
+    const key = parseString(record.key, at + '.key', 128);
+    const param = parseString(record.optional_input, at + '.optional_input', 128);
+    if (!key || /[=&#{}\s]/.test(key) || !/^[A-Za-z_]\w*$/.test(param))
+      throw new PublicContractError(
+        at,
+        'requires a literal query key and a top-level caller parameter',
+      );
+    return { key, optional_input: param };
+  });
+}
+
 export interface PublicBrowserPageScriptStrategyV1 {
   kind: 'browser_page_script';
   strategy_id: StableContractIdV1;
   url: ValueExpressionV1;
+  canonical_document_url?: true;
+  site_javascript?: 'disabled';
+  query_segments?: PageQuerySegmentV1[];
   wait: BrowserWaitV1;
   interaction: BrowserInteractionProgramV1 | null;
   program: PublicBrowserPageScriptProgramV1;
@@ -61,11 +89,21 @@ export interface PublicBrowserPageScriptStrategyV1 {
 export function parseBrowserPageScriptStrategy(
   value: unknown,
   field: string,
+  inputSchema?: JsonSchemaV1,
 ): PublicBrowserPageScriptStrategyV1 {
   const record = parseExactRecord(value, field, [
     'kind',
     'strategy_id',
     'url',
+    ...(value && typeof value === 'object' && Object.hasOwn(value, 'canonical_document_url')
+      ? ['canonical_document_url']
+      : []),
+    ...(value && typeof value === 'object' && Object.hasOwn(value, 'site_javascript')
+      ? ['site_javascript']
+      : []),
+    ...(value && typeof value === 'object' && Object.hasOwn(value, 'query_segments')
+      ? ['query_segments']
+      : []),
     'wait',
     'interaction',
     'program',
@@ -84,16 +122,42 @@ export function parseBrowserPageScriptStrategy(
   if (record.replay !== 'safe_read' && record.replay !== 'indeterminate') {
     throw new PublicContractError(`${field}.replay`, 'must be safe_read or indeterminate');
   }
+  if (
+    Object.hasOwn(record, 'site_javascript') &&
+    (record.site_javascript !== 'disabled' || record.interaction !== null)
+  ) {
+    throw new PublicContractError(
+      field + '.site_javascript',
+      'requires disabled and a reader without interaction',
+    );
+  }
+  const url = parseValueExpression(record.url, `${field}.url`);
+  if (
+    Object.hasOwn(record, 'canonical_document_url') &&
+    (record.canonical_document_url !== true ||
+      url.op !== 'input' ||
+      record.query_segments !== undefined)
+  ) {
+    throw new PublicContractError(
+      `${field}.canonical_document_url`,
+      'requires an entire URL from a named input',
+    );
+  }
   return {
     kind: 'browser_page_script',
     strategy_id: parseStableContractId(record.strategy_id, `${field}.strategy_id`),
-    url: parseValueExpression(record.url, `${field}.url`),
+    url,
+    ...(record.site_javascript === 'disabled' ? { site_javascript: 'disabled' as const } : {}),
+    ...(record.canonical_document_url === true ? { canonical_document_url: true as const } : {}),
+    ...(Object.hasOwn(record, 'query_segments')
+      ? { query_segments: parsePageQuerySegments(record.query_segments, field + '.query_segments') }
+      : {}),
     wait: parseBrowserWait(record.wait, `${field}.wait`),
     interaction:
       record.interaction === null
         ? null
         : parseBrowserInteractionProgram(record.interaction, `${field}.interaction`),
-    program: parseBrowserPageScriptProgram(record.program, `${field}.program`),
+    program: parseBrowserPageScriptProgram(record.program, `${field}.program`, inputSchema),
     prerequisites: [],
     replay: record.replay,
   };
@@ -106,6 +170,27 @@ export function validateBrowserPageScriptStrategy(
   inputSchema: JsonSchemaV1,
   field: string,
 ): void {
+  for (const segment of strategy.query_segments ?? []) {
+    if ('value' in segment) {
+      validatePageScriptArgumentExpression(segment.value, inputSchema, field + '.query_segments');
+    } else {
+      const name = segment.optional_input;
+      const type =
+        inputSchema.type === 'object' && Object.hasOwn(inputSchema.properties, name)
+          ? inputSchema.properties[name]?.type
+          : undefined;
+      if (
+        inputSchema.type !== 'object' ||
+        inputSchema.required.includes(name) ||
+        !type ||
+        !['string', 'number', 'integer', 'boolean'].includes(type)
+      )
+        throw new PublicContractError(
+          field + '.query_segments',
+          'needs a declared optional scalar input: ' + name,
+        );
+    }
+  }
   validatePageScriptArgumentExpression(
     strategy.program.arguments,
     inputSchema,
@@ -228,7 +313,10 @@ function validatePageScriptArgumentExpression(
   }
   if (expression.op === 'object') {
     for (const [key, value] of Object.entries(expression.fields)) {
-      validatePageScriptArgumentExpression(value, inputSchema, `${field}.fields.${key}`);
+      // The parser has checked each omitted field against the optional scalar
+      // pointers of this capability. Other expressions still require a value.
+      if (!expression.omit_missing?.includes(key))
+        validatePageScriptArgumentExpression(value, inputSchema, `${field}.fields.${key}`);
     }
     return;
   }
@@ -308,6 +396,7 @@ function resolveGuaranteedInputSchema(
 function parseBrowserPageScriptProgram(
   value: unknown,
   field: string,
+  inputSchema?: JsonSchemaV1,
 ): PublicBrowserPageScriptProgramV1 {
   const record = parseExactRecord(value, field, [
     'source',
@@ -328,10 +417,22 @@ function parseBrowserPageScriptProgram(
       'does not match the exact reviewed source bytes',
     );
   }
+  const optionalPointers =
+    inputSchema?.type === 'object'
+      ? Object.entries(inputSchema.properties)
+          .filter(
+            ([name, property]) =>
+              !inputSchema.required.includes(name) &&
+              ['string', 'number', 'integer', 'boolean'].includes(property.type),
+          )
+          .map(([name]) => '/' + name.replaceAll('~', '~0').replaceAll('/', '~1'))
+      : [];
   return {
     source,
     source_digest: sourceDigest,
-    arguments: parseValueExpression(record.arguments, `${field}.arguments`),
+    arguments: parseValueExpression(record.arguments, `${field}.arguments`, {
+      pageArguments: new Set(optionalPointers),
+    }),
     result_shape: parseBrowserPageScriptResultShape(record.result_shape, `${field}.result_shape`),
     expect: parseBrowserActionExpectation(record.expect, `${field}.expect`),
     request_body_limits: parseBrowserPageScriptRequestBodyLimits(

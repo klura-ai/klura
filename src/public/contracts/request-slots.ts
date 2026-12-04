@@ -1,11 +1,12 @@
 import { PublicContractError } from './common';
 import type { JsonSchemaV1 } from './json-schema';
+import type { HttpQueryValueExpressionV1 } from './http-query-expression';
 import type { ValueExpressionV1 } from './value-expression';
 
 export interface HttpRequestStringSlotsV1 {
   endpoint: ValueExpressionV1;
   headers: Record<string, ValueExpressionV1>;
-  query: Record<string, ValueExpressionV1>;
+  query: Record<string, HttpQueryValueExpressionV1>;
 }
 
 /** Rejects an endpoint, query, or header expression that can never evaluate to
@@ -28,11 +29,33 @@ export function assertHttpRequestStringSlots(
 }
 
 function assertStringSlotExpression(
-  expression: ValueExpressionV1,
+  expression: HttpQueryValueExpressionV1,
   inputSchema: JsonSchemaV1,
   field: string,
 ): void {
   switch (expression.op) {
+    case 'optional_input': {
+      const property = topLevelInputProperty(expression.pointer);
+      if (
+        property === null ||
+        inputSchema.type !== 'object' ||
+        inputSchema.properties[property] === undefined ||
+        inputSchema.required.includes(property)
+      ) {
+        throw new PublicContractError(
+          field,
+          `optional input ${expression.pointer} must name a declared, non-required top-level property`,
+        );
+      }
+      const declared = inputSchema.properties[property].type;
+      if (!['string', 'number', 'integer', 'boolean'].includes(declared)) {
+        throw new PublicContractError(
+          field,
+          `optional input ${expression.pointer} is declared ${declared} but this query slot requires a scalar`,
+        );
+      }
+      return;
+    }
     case 'literal':
       if (typeof expression.value !== 'string') {
         throw new PublicContractError(
@@ -62,6 +85,8 @@ function assertStringSlotExpression(
         assertStringSlotExpression(nested, inputSchema, `${field}.values[${index}]`);
       });
       return;
+    case 'encode_path':
+    case 'lowercase_path_segment':
     case 'url_encode':
     case 'base64':
     case 'sha256':
@@ -81,10 +106,14 @@ function assertStringSlotExpression(
 /** The declared type of a top-level input property, or null when the schema
  *  does not pin one (nested pointers, permissive objects, unknown keys). */
 function declaredInputType(schema: JsonSchemaV1, pointer: string): JsonSchemaV1['type'] | null {
-  if (schema.type !== 'object') return null;
-  const tokens = pointer.split('/').slice(1);
-  if (tokens.length !== 1 || tokens[0] === undefined) return null;
-  const key = tokens[0].replace(/~1/g, '/').replace(/~0/g, '~');
+  const key = topLevelInputProperty(pointer);
+  if (schema.type !== 'object' || key === null) return null;
   const property = schema.properties[key];
   return property === undefined ? null : property.type;
+}
+
+function topLevelInputProperty(pointer: string): string | null {
+  const tokens = pointer.split('/').slice(1);
+  if (tokens.length !== 1 || tokens[0] === undefined) return null;
+  return tokens[0].replace(/~1/g, '/').replace(/~0/g, '~');
 }

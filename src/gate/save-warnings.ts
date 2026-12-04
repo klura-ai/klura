@@ -183,7 +183,7 @@ export function detectSessionScopedIdExtraction(data: Strategy): SaveWarning[] {
   for (const { path, body } of expressions) {
     // `args` is the runtime's caller-input binding inside expression bodies;
     // a body that reads it has a caller-supplied source in play.
-    if (/\bargs\s*\./.test(body)) continue;
+    if (/\bargs\s*(?:\.|\[\s*["'][A-Za-z_][\w-]*["']\s*\])/.test(body)) continue;
     const stateRead = SESSION_STATE_READS.find((s) => body.includes(s));
     if (!stateRead) continue;
     const extractShape = ID_EXTRACTION_SHAPES.find((shape) => body.includes(shape));
@@ -207,8 +207,7 @@ export function detectSessionScopedIdExtraction(data: Strategy): SaveWarning[] {
  * name AND no `{kind: "capability"}` prereq binds to it, the strategy is
  * over-specialized: the next caller has no way to produce the id from what
  * they'd actually type. The fix is to save a lookup-sibling capability and
- * chain it via a capability prereq — the
- * `runtime/REFERENCE.md#capability-parameters` pattern.
+ * chain it via a capability prereq.
  *
  * Emits `kind: "unresolved_name_to_id_gap"`. Advisory — the acked- warnings
  * gate in skills.ts decides whether to block the save.
@@ -309,10 +308,18 @@ export function detectEntityPinnedPrereqUrls(data: Strategy, sessionId?: string)
           `${JSON.stringify(value)} from the caller's declared arg "${name}". ` +
           `This pins the prereq to the discovery-session entity.`,
         hint:
-          `If the prereq is infra (guest-token cookie, main-bundle JS parse, CSRF ` +
-          `token) use the site root instead — any page loads the same infra. If it's ` +
-          `genuinely an entity-scoped lookup, template the entity literal via a ` +
-          `{{placeholder}} fed from args.`,
+          obj.strategy === 'page-script' &&
+          pr.kind === 'js-eval' &&
+          url === value &&
+          url.startsWith('https://') &&
+          !url.includes('#')
+            ? `If this read accepts the caller's whole document URL, use document_url_input: ${JSON.stringify(name)} ` +
+              'and a literal HTTPS route scoped to the observed documents. Read the page opened by that prerequisite. ' +
+              'Use the document_navigation from triage when available.'
+            : `If the prereq is infra (guest-token cookie, main-bundle JS parse, CSRF ` +
+              `token) use the site root instead — any page loads the same infra. If it's ` +
+              `genuinely an entity-scoped lookup, template the entity literal via a ` +
+              `{{placeholder}} fed from args.`,
       });
       // One warning per prereq is enough — don't double-flag if multiple args
       // happen to appear in the same url.
@@ -329,14 +336,13 @@ export function detectEntityPinnedPrereqUrls(data: Strategy, sessionId?: string)
  * that happen to occur in a URL as evidence.
  */
 function urlContainsEntityComponent(url: string, value: string): boolean {
-  if (url === value) return true;
-
   let parsed: URL;
   try {
     parsed = new URL(url);
   } catch {
-    return false;
+    return url === value;
   }
+  if (url === value) return parsed.pathname !== '/' || Boolean(parsed.search || parsed.hash);
 
   const components = [
     ...parsed.pathname.split('/').filter(Boolean),
@@ -485,11 +491,11 @@ export function detectLookupEmbeddedInPrereq(data: Strategy, capability?: string
       message:
         `${location} fetches ${pathish} — this looks like a name→id lookup embedded in ${capSlug} itself. ` +
         `The documented pattern is to save the lookup as its own capability (e.g. lookup_${entityGuess}_by_<key>) ` +
-        `and declare a {kind: "capability", capability: "lookup_${entityGuess}_by_<key>", vars: {"${entityGuess}_id": "<dot.path>"}} ` +
-        `prereq on this strategy. Inline lookups don't compose — future capabilities that need the same ` +
+        `and declare a named capability prerequisite with args for its inputs and vars for the observed result path. ` +
+        `Inline lookups don't compose — future capabilities that need the same ` +
         `search have to re-write the same expression. See klura://reference#capability-prereq.`,
       hint:
-        `Save GET ${url} as its own capability first (lookup_${entityGuess}_by_<key>), then reference it ` +
+        `Save the observed lookup at ${pathish} as its own capability first (lookup_${entityGuess}_by_<key>), then reference it ` +
         `as a capability: prereq here. There is no ack path for this warning — even when this is the only ` +
         `known caller today, factoring the lookup as a sibling capability is the structural shape klura ` +
         `composes around (\`{kind: "capability"}\` prereqs read it back at warm execute).`,

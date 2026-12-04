@@ -1,3 +1,4 @@
+import { documentScope } from '../../execution/document-url';
 // Zod schemas for every prereq kind. Replaces the prior PREREQ_SHAPE_HINTS
 // table + per-kind validate() callbacks with one declaration per kind that
 // both validates and renders. The validator (validatePrereqShape in
@@ -65,6 +66,19 @@ const jsEvalSchema = z
     name: z.string().min(1).describe('unique id, referenced in resume-pointers'),
     kind: z.literal('js-eval'),
     url: z.string().min(1).describe('page the expression runs inside; prereq navigates here first'),
+    document_url_input: z
+      .string()
+      .regex(/^[A-Za-z]\w{0,63}$/)
+      .optional()
+      .describe('Caller document URL constrained by the literal HTTPS route in url.'),
+    url_path_encoding: z
+      .enum(['segment', 'lowercase_segment'])
+      .optional()
+      .describe('Keep each caller input in the navigation path within a single URL segment.'),
+    url_query_encoding: z
+      .literal('component')
+      .optional()
+      .describe('Apply local query-argument escaping to the exported package URL.'),
     expression: z
       .string()
       .min(1)
@@ -130,6 +144,16 @@ const jsEvalSchema = z
   })
   .strict()
   .superRefine((val, ctx) => {
+    if (val.document_url_input !== undefined) {
+      refineKluraValidator((value) => documentScope(value), 'url')(val.url, ctx);
+      if (val.frame || val.refresh || val.url_path_encoding || val.url_query_encoding) {
+        ctx.addIssue({
+          code: 'custom',
+          message:
+            'A caller document URL requires a main-frame, per-call read with a literal route.',
+        });
+      }
+    }
     // args_template + refresh.enabled is incoherent (per-call args vs cached
     // background mint). Reject with the same diagnostic the prior validator
     // produced.
@@ -321,8 +345,7 @@ export function getPrereqSchema(kind: string): z.ZodType | null {
   return (prereqSchemas as Record<string, z.ZodType>)[kind] ?? null;
 }
 
-/** REFERENCE.md section per kind. Kinds without a dedicated section point at
- *  the generic prereq walkthrough. */
+/** Generated help section for each prerequisite kind. */
 const PREREQ_REFERENCE_SLUGS: Record<PrereqKind, RefLink> = {
   'js-eval': REF_LINKS.jsEval,
   'page-extract': REF_LINKS.capabilityPrereq,

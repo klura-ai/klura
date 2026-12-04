@@ -325,7 +325,7 @@ test('a fetch that declares no response format stays unprobed', async () => {
 
 // ---- URL template resolution ----
 
-test('probe resolves {{template}} placeholders from notes.params.example', async () => {
+test('probe resolves {{template}} placeholders from scalar notes.params examples', async () => {
   const driver = mockDriver({
     fetchBody: '<html><h1>User Orders</h1><ul><li>X</li></ul></html>',
   });
@@ -336,8 +336,14 @@ test('probe resolves {{template}} placeholders from notes.params.example', async
       strategy: 'fetch',
       method: 'GET',
       baseUrl: 'https://example.com',
-      endpoint: '/users/{{userId}}/orders',
-      notes: { params: { userId: { description: 'user id', example: 'alice' } } },
+      endpoint: '/users/{{userId}}/orders?limit={{limit}}&archive={{archive}}',
+      notes: {
+        params: {
+          userId: { description: 'user id', example: 'alice' },
+          limit: { description: 'order limit', example: 5 },
+          archive: { description: 'include archived orders', example: false },
+        },
+      },
       response: {
         format: 'html',
         extract: {
@@ -351,7 +357,7 @@ test('probe resolves {{template}} placeholders from notes.params.example', async
   });
 
   const fetched = driver.calls.find((c) => c.kind === 'fetchInBrowser');
-  assert.strictEqual(fetched.url, 'https://example.com/users/alice/orders');
+  assert.strictEqual(fetched.url, 'https://example.com/users/alice/orders?limit=5&archive=false');
 });
 
 test('probe rejects when a template placeholder has no example', async () => {

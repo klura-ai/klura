@@ -81,7 +81,11 @@ export async function launchPublicBrowser(
   proxy: PinnedEgressProxyV1,
   options: { headless?: boolean } = {},
 ): Promise<PublicBrowserLaunchV1> {
-  const headless = options.headless ?? true;
+  const isolatedDisplay =
+    process.platform === 'linux' &&
+    process.env.KLURA_APIFY_TEST_RUN === '1' &&
+    process.env.KLURA_APIFY_ISOLATED_HEADFUL === '1';
+  const headless = options.headless ?? !isolatedDisplay;
   const launch = {
     headless: false,
     chromiumSandbox: true,
@@ -111,9 +115,11 @@ export async function launchPublicBrowser(
 export function createPublicBrowserContextOptions(
   storageState: JsonValueV1 | undefined,
   userAgent?: string,
+  siteJavascript?: 'disabled',
 ): BrowserContextOptions {
   return {
     ...(userAgent === undefined ? {} : { userAgent }),
+    ...(siteJavascript === 'disabled' ? { javaScriptEnabled: false } : {}),
     viewport: { ...PUBLIC_BROWSER_PROFILE_V1.viewport },
     deviceScaleFactor: PUBLIC_BROWSER_PROFILE_V1.device_scale_factor,
     locale: PUBLIC_BROWSER_PROFILE_V1.locale,

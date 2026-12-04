@@ -4,8 +4,8 @@
 // scrape run, resume) can execute it.
 //
 // The envelope shape is validated here so a malformed call is rejected with a
-// Zod-derived synopsis. The two reviewed leaves — `contract` and `page_script`
-// — are validated only for their exact key set: their values belong to the
+// Zod-derived synopsis. The reviewed contract and its selected strategy block
+// are validated only for their exact key set: their values belong to the
 // public contract parsers, and a Zod mirror of those contracts would be a
 // second source of truth that drifts the moment a public field changes. A
 // rejection from that depth names the exact failing field path, which is a
@@ -13,6 +13,7 @@
 import { z } from 'zod';
 import {
   CAPABILITY_CONTRACT_KEYS,
+  HTTP_REVIEW_KEYS,
   PAGE_SCRIPT_REVIEW_KEYS,
 } from '../factory/public-package/capability-review';
 import {
@@ -28,7 +29,8 @@ import { REF_LINKS, TOOL_NAMES, refUrl } from '../vocab';
 // constants, so a new reviewed field reaches the agent-facing rejection with
 // no edit here.
 const CONTRACT_SYNOPSIS = `exactly these keys: ${CAPABILITY_CONTRACT_KEYS.join(', ')} (collection is null, or exactly these keys: ${COLLECTION_CONTRACT_KEYS.join(', ')})`;
-const PAGE_SCRIPT_SYNOPSIS = `exactly these keys: ${PAGE_SCRIPT_REVIEW_KEYS.join(', ')}`;
+const HTTP_SYNOPSIS = `exactly these keys: ${HTTP_REVIEW_KEYS.join(', ')}`;
+const PAGE_SCRIPT_SYNOPSIS = `required keys: ${PAGE_SCRIPT_REVIEW_KEYS.join(', ')}; optional site_javascript: disabled`;
 
 function reviewedLeaf(keys: readonly string[], synopsis: string): z.ZodType {
   return z
@@ -60,12 +62,25 @@ const installLocalPackageSchema = z
         z
           .object({
             contract: reviewedLeaf(CAPABILITY_CONTRACT_KEYS, CONTRACT_SYNOPSIS),
-            page_script: reviewedLeaf(PAGE_SCRIPT_REVIEW_KEYS, PAGE_SCRIPT_SYNOPSIS),
+            page_script: z
+              .custom<Record<string, unknown>>(
+                (value) =>
+                  hasExactKeys(value, PAGE_SCRIPT_REVIEW_KEYS) ||
+                  (hasExactKeys(value, [...PAGE_SCRIPT_REVIEW_KEYS, 'site_javascript']) &&
+                    (value as Record<string, unknown>).site_javascript === 'disabled'),
+                { error: () => PAGE_SCRIPT_SYNOPSIS },
+              )
+              .describe(PAGE_SCRIPT_SYNOPSIS)
+              .optional(),
+            http: reviewedLeaf(HTTP_REVIEW_KEYS, HTTP_SYNOPSIS).optional(),
           })
-          .strict(),
+          .strict()
+          .refine((review) => (review.page_script === undefined) !== (review.http === undefined), {
+            message: 'must declare exactly one reviewed strategy block: page_script or http',
+          }),
       )
       .describe(
-        `one entry per reviewed capability: { contract: { ${CONTRACT_SYNOPSIS} }, page_script: { ${PAGE_SCRIPT_SYNOPSIS} } }`,
+        `one entry per capability with contract (${CONTRACT_SYNOPSIS}) and exactly one strategy: page_script (${PAGE_SCRIPT_SYNOPSIS}) or http (${HTTP_SYNOPSIS})`,
       ),
   })
   .strict();
@@ -90,7 +105,11 @@ export const TOOL_DEF: ToolDef = {
       platform: { type: 'string' },
       version: { type: 'string' },
       authentication_contracts: { type: 'object' },
-      capabilities: { type: 'object' },
+      capabilities: {
+        type: 'object',
+        description:
+          'Each capability requires contract and exactly one reviewed strategy block: page_script or http.',
+      },
     },
     required: ['platform', 'version', 'authentication_contracts', 'capabilities'],
     additionalProperties: false,

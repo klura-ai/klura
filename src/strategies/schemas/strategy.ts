@@ -18,7 +18,9 @@ const commonStrategyFields = {
   contentType: optionalSlot(z.enum(['json', 'form'])),
   headers: optionalSlot(stringRecord).describe('{ header: value }'),
   body: optionalSlot(objectValue).describe('JSON/template request body'),
-  params: optionalSlot(objectValue).describe('template defaults / static params'),
+  params: optionalSlot(objectValue).describe(
+    'static template values; on HTTP URLs these override same-name caller values. Document caller inputs under notes.params',
+  ),
   prerequisites: prereqList,
   notes: optionalSlot(objectValue).describe('agent-owned metadata; see notes catalog below'),
   generated: optionalSlot(objectValue).describe('{ name: { code } | { instruction } }'),
@@ -200,7 +202,7 @@ export const strategySchema = z.union([fetchSchema, pageScriptSchema, recordedPa
 
 export type { StrategyTier };
 
-/** REFERENCE.md section for each tier's full schema documentation. */
+/** Generated help section for each strategy tier. */
 export const TIER_REFERENCE_SLUGS: Record<StrategyTier, RefLink> = {
   fetch: REF_LINKS.fetchSchema,
   'page-script': REF_LINKS.pageScriptSchema,

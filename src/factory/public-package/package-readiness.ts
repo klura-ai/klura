@@ -16,7 +16,12 @@
 import { PublicContractError } from '../../public/contracts/common';
 import type { Strategy } from '../../strategies/skills';
 import { exportReviewedLocalFetchStrategySource } from './http-export';
-import { exportReviewedLocalPageScriptStrategySource } from './page-script-export';
+import {
+  exportReviewedLocalPageScriptStrategySource,
+  forwardsDeclaredArguments,
+  optionalPageArgument,
+  optionalPageQuery,
+} from './page-script-export';
 import {
   boundedListing,
   encodedBytes,
@@ -54,15 +59,35 @@ function firstPrerequisite(strategy: Strategy): Record<string, unknown> | null {
 /**
  * Inputs a page script's own templates read. A template slot with nothing to
  * fill it has no public meaning, so a param the author marked optional is
- * required of a package caller whenever the page URL or the argument template
- * names it.
+ * required if its path or argument template names it. A whole optional query
+ * value disappears from the requested URL when absent.
  */
-function templatedInputs(strategy: Strategy): Set<string> {
+export function requiredTemplateInputs(strategy: Strategy): Set<string> {
   const names = new Set<string>();
   if (strategy.strategy !== 'page-script') return names;
   const prerequisite = firstPrerequisite(strategy);
   if (!prerequisite) return names;
-  const text = JSON.stringify([prerequisite.url ?? '', prerequisite.args_template ?? {}]);
+  if (typeof prerequisite.document_url_input === 'string')
+    names.add(prerequisite.document_url_input);
+  const template = prerequisite.args_template ?? {};
+  const takesCallerObject = forwardsDeclaredArguments(template, Object.keys(paramsOf(strategy)));
+  const url = typeof prerequisite.url === 'string' ? prerequisite.url : '';
+  const optional = new Set(
+    Object.entries(paramsOf(strategy))
+      .filter(([, spec]) => spec?.optional === true)
+      .map(([key]) => key),
+  );
+  const query = optionalPageQuery(url, optional);
+  const requiredUrlParts = query
+    ? [query.path, ...query.segments.filter((s) => !s.param).map((s) => s.text)]
+    : url;
+  let requiredArguments: unknown = template;
+  if (takesCallerObject) requiredArguments = {};
+  else if (typeof template === 'object' && !Array.isArray(template))
+    requiredArguments = Object.fromEntries(
+      Object.entries(template).filter(([, value]) => !optionalPageArgument(value, optional)),
+    );
+  const text = JSON.stringify([requiredUrlParts, requiredArguments]);
   for (const match of text.matchAll(PLACEHOLDER)) {
     if (match[1]) names.add(match[1]);
   }
@@ -74,8 +99,22 @@ function templatedInputs(strategy: Strategy): Set<string> {
  * params. The example is the ground truth for the type: it is the value the
  * capability was verified with.
  */
+/** The examples saved with the reusable contract can differ from an exploratory
+ * start_session call. Keep one complete tuple and preserve each JSON type. */
+export function savedReadExample(strategy: Strategy): Record<string, unknown> | undefined {
+  const params = Object.entries(paramsOf(strategy));
+  if (!params.some(([, spec]) => spec?.example !== undefined)) return undefined;
+  if (params.some(([, spec]) => spec?.optional !== true && spec?.example === undefined))
+    return undefined;
+  return Object.fromEntries(
+    params
+      .filter(([, spec]) => spec?.example !== undefined)
+      .map(([name, spec]) => [name, spec?.example]),
+  );
+}
+
 export function inputSchemaFromParams(strategy: Strategy): Record<string, unknown> {
-  const templated = templatedInputs(strategy);
+  const templated = requiredTemplateInputs(strategy);
   const properties: Record<string, unknown> = {};
   const required: string[] = [];
   for (const [name, spec] of Object.entries(paramsOf(strategy))) {

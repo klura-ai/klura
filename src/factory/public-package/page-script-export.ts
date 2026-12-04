@@ -24,6 +24,59 @@ export type PublicBrowserPageScriptStrategySourceV1 = Omit<
   };
 };
 
+/** A closed, identity-mapped argument object can cross the existing public
+ * input boundary intact. Every caller field must be explicitly named by the
+ * page program's template; never forward unrelated caller inputs to a page. */
+export function forwardsDeclaredArguments(
+  template: unknown,
+  properties: readonly string[],
+): boolean {
+  if (!template || typeof template !== 'object' || Array.isArray(template)) return false;
+  const fields = template as Record<string, unknown>;
+  return (
+    Object.keys(fields).length === properties.length &&
+    properties.every(
+      (key) =>
+        Object.hasOwn(fields, key) && fields[key] === `{{${key}}}` && /^[A-Za-z_]\w*$/.test(key),
+    )
+  );
+}
+
+/** Only an exact, top-level placeholder can be omitted from the page arguments. */
+export function optionalPageArgument(
+  value: unknown,
+  optional: ReadonlySet<string>,
+): string | undefined {
+  const name = typeof value === 'string' ? /^\{\{([A-Za-z_]\w*)\}\}$/.exec(value)?.[1] : undefined;
+  return name !== undefined && optional.has(name) ? name : undefined;
+}
+
+/** Only a whole query value can disappear when the local caller omits it.
+ * Preserve query order and literal segments for the signed browser request. */
+type PageQuerySegment =
+  | { text: string; key?: never; param?: never }
+  | { text: string; key: string; param: string };
+
+export function optionalPageQuery(
+  template: string,
+  optional: ReadonlySet<string>,
+): { path: string; segments: PageQuerySegment[] } | undefined {
+  const queryStart = template.indexOf('?');
+  if (queryStart < 0 || template.includes('#')) return undefined;
+  const path = template.slice(0, queryStart);
+  const segments = template
+    .slice(queryStart + 1)
+    .split('&')
+    .filter(Boolean)
+    .map((text): PageQuerySegment => {
+      const [, key, param] = /^([^=&#{}\s]{1,128})=\{\{([A-Za-z_]\w*)\}\}$/.exec(text) ?? [];
+      return key !== undefined && param !== undefined && optional.has(param)
+        ? { text, key, param }
+        : { text };
+    });
+  return segments.some((segment) => segment.param) ? { path, segments } : undefined;
+}
+
 /**
  * Exports the strict local read-only subset whose only result-producing work is
  * one page-bound js-eval prerequisite. Public network and outcome policy remain
@@ -44,6 +97,9 @@ export function exportReviewedLocalPageScriptStrategySource(
     'request_body_limits',
     'replay',
     ...(declaresResultKind ? ['result_kind'] : []),
+    ...(value && typeof value === 'object' && Object.hasOwn(value, 'site_javascript')
+      ? ['site_javascript']
+      : []),
   ]);
   if (declaresResultKind && input.result_kind !== 'object' && input.result_kind !== 'array') {
     throw new PublicContractError('page_script_export.result_kind', 'must be object or array');
@@ -204,6 +260,29 @@ export function exportReviewedLocalPageScriptStrategySource(
     'page_script_export.local_strategy.prerequisites[0].url',
     8_192,
   );
+  const pathEncoding = prerequisite.url_path_encoding;
+  if (
+    pathEncoding !== undefined &&
+    pathEncoding !== 'segment' &&
+    pathEncoding !== 'lowercase_segment'
+  )
+    throw new PublicContractError(
+      'page_script_export.local_strategy.prerequisites[0].url_path_encoding',
+      'must be segment or lowercase_segment when declared',
+    );
+  const queryEncoding = prerequisite.url_query_encoding;
+  if (queryEncoding !== undefined && queryEncoding !== 'component') {
+    throw new PublicContractError(
+      'page_script_export.local_strategy.prerequisites[0].url_query_encoding',
+      'must be component when declared',
+    );
+  }
+  if (queryEncoding && urlTemplate.includes('#')) {
+    throw new PublicContractError(
+      'page_script_export.local_strategy.prerequisites[0].url',
+      'cannot include a fragment when query encoding is declared',
+    );
+  }
   const expression = parseNonEmptyLocalString(
     prerequisite.expression,
     'page_script_export.local_strategy.prerequisites[0].expression',
@@ -217,27 +296,87 @@ export function exportReviewedLocalPageScriptStrategySource(
     64,
   );
   const state = { nodes: 0 };
-  const argumentExpression = compileTemplateValue(
-    argumentTemplate,
-    'page_script_export.local_strategy.prerequisites[0].args_template',
-    inputSchema,
-    state,
-    0,
+  const optional =
+    inputSchema.type === 'object'
+      ? Object.keys(inputSchema.properties).filter((key) => !inputSchema.required.includes(key))
+      : [];
+  const forwardArguments =
+    optional.length > 0 &&
+    inputSchema.type === 'object' &&
+    inputSchema.additionalProperties === false &&
+    forwardsDeclaredArguments(argumentTemplate, Object.keys(inputSchema.properties));
+  const localNotes = local.notes as { params?: Record<string, { optional?: boolean }> } | undefined;
+  const declaredOptional = new Set(
+    optional.filter((name) => localNotes?.params?.[name]?.optional === true),
   );
+  const argumentExpression: ValueExpressionV1 = forwardArguments
+    ? { op: 'input', pointer: parseJsonPointer('', 'page_script_export.arguments') }
+    : compileTemplateValue(
+        argumentTemplate,
+        'page_script_export.local_strategy.prerequisites[0].args_template',
+        inputSchema,
+        state,
+        0,
+        declaredOptional,
+      );
   const evaluated = needsBlockBodyWrap(expression)
     ? `async (args) => { ${expression} }`
     : `async (args) => await (${expression})`;
-  const source =
+  const adapted =
     returnKind === 'string' ? `async (args) => JSON.parse(await (${evaluated})(args))` : evaluated;
+  // resolveBody drops exact optional placeholders whose value is absent,
+  // null or the empty string. The script can apply its own defaults.
+  const source = forwardArguments
+    ? `async (args) => { for (const k of ${JSON.stringify(optional)}) { if (args[k] === '' || args[k] === null) delete args[k]; } return (${adapted})(args); }`
+    : adapted;
+  const urlField = 'page_script_export.local_strategy.prerequisites[0].url';
+  const pageQuery = optionalPageQuery(urlTemplate, declaredOptional);
+  const docInput = prerequisite.document_url_input;
+  if (
+    docInput !== undefined &&
+    (typeof docInput !== 'string' ||
+      !/^[A-Za-z]\w{0,63}$/.test(docInput) ||
+      inputSchema.type !== 'object' ||
+      !inputSchema.required.includes(docInput) ||
+      inputSchema.properties[docInput]?.type !== 'string' ||
+      pageQuery ||
+      pathEncoding ||
+      queryEncoding)
+  ) {
+    throw new PublicContractError(
+      urlField,
+      'document URL requires a named, required string input and its literal route',
+    );
+  }
   const candidate = parseBrowserPageScriptStrategy(
     {
       kind: 'browser_page_script',
       strategy_id: input.strategy_id,
-      url: compileTemplateString(
-        urlTemplate,
-        inputSchema,
-        'page_script_export.local_strategy.prerequisites[0].url',
-      ),
+      ...(Object.hasOwn(input, 'site_javascript')
+        ? { site_javascript: input.site_javascript }
+        : {}),
+      url:
+        typeof docInput === 'string'
+          ? { op: 'input', pointer: parseJsonPointer('/' + docInput, urlField) }
+          : compileTemplateString(
+              pageQuery?.path ?? urlTemplate,
+              inputSchema,
+              urlField,
+              // Local navigation encodes every placeholder in the query string.
+              true,
+              false,
+              pathEncoding,
+            ),
+      ...(docInput !== undefined ? { canonical_document_url: true } : {}),
+      ...(pageQuery
+        ? {
+            query_segments: pageQuery.segments.map((segment) =>
+              segment.param
+                ? { key: segment.key, optional_input: segment.param }
+                : { value: compileTemplateString(segment.text, inputSchema, urlField, true, true) },
+            ),
+          }
+        : {}),
       wait: input.wait,
       interaction: input.interaction,
       program: {
@@ -255,6 +394,7 @@ export function exportReviewedLocalPageScriptStrategySource(
       replay: input.replay,
     },
     'page_script_export.public_strategy',
+    inputSchema,
   );
   return {
     ...candidate,
@@ -271,6 +411,7 @@ function compileTemplateValue(
   inputSchema: JsonSchemaV1,
   state: { nodes: number },
   depth: number,
+  optionalArgs?: ReadonlySet<string>,
 ): ValueExpressionV1 {
   if (depth > 12) throw new PublicContractError(field, 'exceeds maximum template depth 12');
   state.nodes += 1;
@@ -283,7 +424,25 @@ function compileTemplateValue(
     }
     return { op: 'literal', value };
   }
-  if (typeof value === 'string') return compileTemplateString(value, inputSchema, field);
+  if (typeof value === 'string') {
+    // Local resolveBody preserves the JSON type of an entire input slot.
+    // Interpolation into a longer string still converts it to text.
+    const exact = /^\{\{([A-Za-z_]\w*)\}\}$/.exec(value)?.[1];
+    if (
+      exact !== undefined &&
+      inputSchema.type === 'object' &&
+      inputSchema.required.includes(exact)
+    ) {
+      const property = inputSchema.properties[exact];
+      if (
+        property &&
+        (['boolean', 'number', 'integer'].includes(property.type) ||
+          (property.type === 'string' && property.nullable))
+      )
+        return { op: 'input', pointer: toJsonPointer(exact) };
+    }
+    return compileTemplateString(value, inputSchema, field);
+  }
   if (Array.isArray(value)) {
     if (value.length > 64) {
       throw new PublicContractError(field, 'must contain at most 64 array items');
@@ -296,37 +455,49 @@ function compileTemplateValue(
     };
   }
   const record = parseBoundedRecord(value, field, 64);
-  return {
-    op: 'object',
-    fields: Object.fromEntries(
-      Object.entries(record).map(([key, item]) => [
-        key,
-        compileTemplateValue(item, `${field}.${key}`, inputSchema, state, depth + 1),
-      ]),
-    ),
-  };
+  const omitted: string[] = [];
+  const fields = Object.fromEntries(
+    Object.entries(record).map(([key, item]): [string, ValueExpressionV1] => {
+      const name = optionalArgs && optionalPageArgument(item, optionalArgs);
+      if (name) {
+        omitted.push(key);
+        return [key, { op: 'input', pointer: toJsonPointer(name) }];
+      }
+      return [key, compileTemplateValue(item, `${field}.${key}`, inputSchema, state, depth + 1)];
+    }),
+  );
+  return { op: 'object', fields, ...(omitted.length ? { omit_missing: omitted } : {}) };
 }
 
 function compileTemplateString(
   value: string,
   inputSchema: JsonSchemaV1,
   field: string,
+  encodeQueryInputs = false,
+  inQuery = false,
+  pathEncoding?: 'segment' | 'lowercase_segment',
 ): ValueExpressionV1 {
   const segments = parseTemplateSegments(value, field);
   if (segments.every((segment) => segment.kind === 'literal')) {
     return { op: 'literal', value };
   }
-  const values: ValueExpressionV1[] = segments.map((segment) =>
-    segment.kind === 'literal'
-      ? { op: 'literal', value: segment.value }
-      : {
-          op: 'to_string',
-          value: {
-            op: 'input',
-            pointer: scalarRequiredInputPointer(inputSchema, segment.path, field),
-          },
-        },
-  );
+  const values: ValueExpressionV1[] = segments.map((segment) => {
+    if (segment.kind === 'literal') {
+      inQuery ||= segment.value.includes('?');
+      return { op: 'literal', value: segment.value };
+    }
+    const input: ValueExpressionV1 = {
+      op: 'to_string',
+      value: {
+        op: 'input',
+        pointer: scalarRequiredInputPointer(inputSchema, segment.path, field),
+      },
+    };
+    if (!inQuery && pathEncoding === 'lowercase_segment')
+      return { op: 'lowercase_path_segment', value: input };
+    const encode = inQuery ? encodeQueryInputs : pathEncoding === 'segment';
+    return encode ? { op: 'url_encode', value: input } : input;
+  });
   return values.length === 1 ? (values[0] as ValueExpressionV1) : { op: 'concat', values };
 }
 

@@ -1,3 +1,4 @@
+import { resolveDocumentUrl } from './document-url';
 // In-browser fetch executor and browser-side prerequisite dispatch. It serves
 // native `page-script` strategies plus browser transport for `fetch`
 // strategies, keeping page-bound cookies and request context intact.
@@ -67,7 +68,7 @@ async function fetchInBrowserWithOriginAdmission(
   const permit = await acquireLocalOriginPermit(url, workload);
   try {
     const timeoutMs = localRequestTimeoutMs();
-    recordDiagnosticUrl('request', url);
+    recordDiagnosticUrl('request', url, options.method, 'runtime_request');
     const result = await driver.fetchInBrowser(session, url, { ...options, timeout_ms: timeoutMs });
     let completion: 'success' | 'transient_failure' | 'neutral' = 'neutral';
     if (result.ok) completion = result.status >= 500 ? 'transient_failure' : 'success';
@@ -274,12 +275,16 @@ async function runJsEvalBrowserPrereq(
   workload: string,
 ): Promise<void> {
   const bindsTo = prereq.binds ?? prereq.name;
-  const resolvedUrl = resolveUrlTemplate(
-    prereq.url ?? '',
-    scope,
-    omittedOptionalParams,
-    `prerequisite ${JSON.stringify(prereq.name)} URL`,
-  );
+  const resolvedUrl =
+    prereq.document_url_input !== undefined
+      ? resolveDocumentUrl(prereq.url ?? '', scope[prereq.document_url_input])
+      : resolveUrlTemplate(
+          prereq.url ?? '',
+          scope,
+          omittedOptionalParams,
+          `prerequisite ${JSON.stringify(prereq.name)} URL`,
+          prereq.url_path_encoding,
+        );
   const timeoutMs = prereq.timeout_ms ?? JS_EVAL_TIMEOUT_DEFAULT_MS;
   const expression = prereq.expression ?? '';
 
@@ -287,7 +292,7 @@ async function runJsEvalBrowserPrereq(
   // A `response.from` binding is the capability result itself, so reusing it
   // could return a structurally valid entity from an earlier caller URL.
   // `args_template` is body-dependent and has the same per-call requirement.
-  if (forceFresh || prereq.args_template !== undefined) {
+  if (forceFresh || prereq.document_url_input !== undefined || prereq.args_template !== undefined) {
     const resolvedArgs =
       prereq.args_template !== undefined
         ? resolveBody(prereq.args_template, scope, omittedOptionalParams)
@@ -298,7 +303,7 @@ async function runJsEvalBrowserPrereq(
       expression,
       returnShape: prereq.return_shape,
       timeoutMs,
-      ...(forceFresh ? { requireExactUrl: true } : {}),
+      ...(forceFresh || prereq.document_url_input !== undefined ? { requireExactUrl: true } : {}),
       navigate: async (url) => {
         await navigateWithOriginAdmission(session, driver, url, workload, {
           waitUntil: 'domcontentloaded',

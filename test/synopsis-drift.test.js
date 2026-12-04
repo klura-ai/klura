@@ -38,7 +38,8 @@ test('paramDocSchema renders inline with kind enum + observed_values + semantic 
   assert.match(inline, /^\{ description\?: string, kind\?: "id" \| "slug" \| "email" \| "url" \| "uuid" \| "enum" \| "text" \| "array" \| "object"  \/\//);
   assert.match(inline, /Counts\/limits\/numbers.*are "text"/);
   assert.match(inline, /"array" and "object" are structured JSON caller inputs/);
-  assert.match(inline, /, source\?: string, example\?: string \| number \| boolean \| null \| unknown\[\] \| \{ <key>: unknown \}, optional\?: boolean  \/\/ true when this param is a filter the caller may omit/);
+  assert.match(inline, /, source\?: string, example\?: string \| number \| boolean \| null \| unknown\[\] \| \{ <key>: unknown \}, query_default\?: string \| number \| boolean  \/\/ GET fetch only:/);
+  assert.match(inline, /when the caller omits it or supplies null or an empty string\..*?, optional\?: boolean  \/\/ true when this param is a filter the caller may omit/);
   assert.match(inline, /, observed_values\?: \{ value: string, label\?: string \}\[\], text_kind_justification\?: string  \/\/ one-sentence justification when kind: "text" despite UI-click observations on this param/);
   assert.match(inline, /this field just declares the slot\. \}$/);
 });
@@ -110,15 +111,9 @@ test('describeNotesAllowlist contains every key derived from notesSchema.shape',
 test('renderZodSkeleton multi-line and renderZodSkeletonInline agree on field set', () => {
   const block = renderZodSkeleton(paramDocSchema);
   const inline = renderZodSkeletonInline(paramDocSchema);
-  const fields = inline.match(/\b\w+\??:/g) ?? [];
-  assert.ok(fields.length > 0, 'inline rendering yielded no fields');
-  for (const f of fields) {
-    const fieldName = f.replace('?', '').replace(':', '');
-    assert.match(
-      block,
-      new RegExp(`"${fieldName}"\\??:`),
-      `multi-line block missing field "${fieldName}" present inline`,
-    );
+  for (const field of Object.keys(paramDocSchema.shape)) {
+    assert.match(block, new RegExp(`^ +"${field}"\\??:`, 'm'));
+    assert.match(inline, new RegExp(`(?:^\\{ |, )${field}\\??:`));
   }
 });
 

@@ -153,7 +153,13 @@ export function collectScannedFields(data: Strategy): ScannedField[] {
       if (!p || typeof p !== 'object') return;
       const pr = p as Record<string, unknown>;
       if (typeof pr.url === 'string') {
-        out.push({ path: `prerequisites[${idx}].url`, value: pr.url });
+        // For a bound document the literal is its allowed route. The actual
+        // navigation value comes in full from the named caller argument.
+        const value =
+          pr.kind === 'js-eval' && typeof pr.document_url_input === 'string'
+            ? '{{' + pr.document_url_input + '}}'
+            : pr.url;
+        out.push({ path: `prerequisites[${idx}].url`, value });
       }
       if (typeof pr.selector === 'string') {
         out.push({ path: `prerequisites[${idx}].selector`, value: pr.selector });

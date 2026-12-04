@@ -1,3 +1,5 @@
+import { interpolateUrlTemplate, assertNoUnresolvedPlaceholders } from '../execution/vars';
+import { resolveDocumentUrl } from '../execution/document-url';
 // Helpers shared between save-time prereq probing (`probe.ts`) and
 // observed-URL verification (`verify-observed.ts`). Both phases need to
 // resolve `{{template}}` placeholders against `notes.params[*].example`
@@ -22,11 +24,26 @@ export function collectParamExamples(data: Record<string, unknown>): Record<stri
   for (const [name, raw] of Object.entries(params as Record<string, unknown>)) {
     if (!raw || typeof raw !== 'object') continue;
     const doc = raw as Record<string, unknown>;
-    if (typeof doc.example === 'string' && doc.example.length > 0) {
-      out[name] = doc.example;
+    const example = doc.example;
+    if (
+      (typeof example === 'string' && example.length > 0) ||
+      (typeof example === 'number' && Number.isFinite(example)) ||
+      typeof example === 'boolean'
+    ) {
+      out[name] = String(example);
     }
   }
   return out;
+}
+
+/** The documented examples with their JSON types, for running the strategy
+ * as a caller would. collectParamExamples spells them for URL templates. */
+export function paramExampleValues(data: Record<string, unknown>): Record<string, unknown> {
+  const params = (
+    data.notes as { params?: Record<string, { example?: unknown } | null> } | undefined
+  )?.params;
+  const text = collectParamExamples(data);
+  return Object.fromEntries(Object.keys(text).map((name) => [name, params?.[name]?.example]));
 }
 
 /**
@@ -57,4 +74,36 @@ export function resolveTemplate(
     );
   }
   return resolved;
+}
+
+/** Audit the same public example address the runtime will navigate to. Keep
+ * credential placeholders unresolved during this comparison. */
+export function resolveJsEvalExampleUrl(
+  url: string,
+  prereq: {
+    document_url_input?: unknown;
+    url_path_encoding?: unknown;
+    url_query_encoding?: unknown;
+  },
+  examples: Record<string, string>,
+  field: string,
+): string {
+  if (typeof prereq.document_url_input === 'string')
+    return resolveDocumentUrl(url, examples[prereq.document_url_input]);
+  const path = prereq.url_path_encoding;
+  if (
+    path === 'segment' ||
+    path === 'lowercase_segment' ||
+    prereq.url_query_encoding === 'component'
+  ) {
+    const rendered = interpolateUrlTemplate(
+      url,
+      examples,
+      new Set(),
+      path === 'segment' || path === 'lowercase_segment' ? path : undefined,
+    );
+    assertNoUnresolvedPlaceholders(rendered, field);
+    return rendered;
+  }
+  return resolveTemplate(url, examples, field);
 }

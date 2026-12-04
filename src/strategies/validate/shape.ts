@@ -25,6 +25,7 @@ import { validateCacheShape } from './cache';
 import { validateProvidesShape } from './provides';
 import { validateFetchPrereqKinds } from './fetch-prereq-kinds';
 import { validateSecretReferences } from './secret-references';
+import { prepareQueryDefaults } from '../../execution/query-defaults';
 
 const EXPRESSION_PLACEHOLDER_RE = /\{\{(\w+(?:\.\w+)*)\}\}/g;
 
@@ -189,6 +190,9 @@ export function validateStrategyShape(data: unknown): asserts data is Strategy {
   });
   runDeep(() => {
     validateNotesParamsShape(data);
+  });
+  runDeep(() => {
+    prepareQueryDefaults(data);
   });
   runDeep(() => {
     validateNotesAnchorType(data, tier);

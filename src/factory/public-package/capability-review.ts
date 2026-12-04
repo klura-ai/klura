@@ -12,6 +12,9 @@ import {
   PUBLIC_CONTRACT_LIMITS,
   type StableContractIdV1,
 } from '../../public/contracts/common';
+import { isDeepStrictEqual } from 'node:util';
+import { documentScope } from '../../execution/document-url';
+import { parseBrowserResourcePolicy } from '../../consumer/execution/public-browser/resource-policy';
 import { assertJsonValue, type JsonValueV1 } from '../../public/contracts/json';
 import { PACKAGE_FIXTURE_KINDS } from '../../public/contracts/fixture';
 import type { Strategy } from '../../strategies/skills';
@@ -69,10 +72,12 @@ export type ParsedFixtureReviewV1 =
       fixture_id: StableContractIdV1;
       input: JsonValueV1;
       caller_bounds: JsonValueV1;
+      expected_items?: JsonValueV1[];
       input_mode_id: StableContractIdV1 | null;
     };
 
 export interface ParsedPageScriptReviewV1 {
+  site_javascript?: 'disabled';
   tier: 'page-script';
   strategy_id: StableContractIdV1;
   wait: unknown;
@@ -146,12 +151,21 @@ export function parseCapabilityReview(
 }
 
 export function parsePageScriptReview(value: unknown, field: string): ParsedPageScriptReviewV1 {
-  const record = parseExactRecord(value, field, PAGE_SCRIPT_REVIEW_KEYS);
+  const withSiteScripts =
+    value !== null && typeof value === 'object' && Object.hasOwn(value, 'site_javascript');
+  const record = parseExactRecord(
+    value,
+    field,
+    withSiteScripts ? [...PAGE_SCRIPT_REVIEW_KEYS, 'site_javascript'] : PAGE_SCRIPT_REVIEW_KEYS,
+  );
+  if (withSiteScripts && record.site_javascript !== 'disabled')
+    throw new PublicContractError(field + '.site_javascript', 'must be disabled when specified');
   if (record.tier !== 'page-script') {
     throw new PublicContractError(`${field}.tier`, 'must be page-script');
   }
   return {
     tier: 'page-script',
+    ...(withSiteScripts ? { site_javascript: 'disabled' as const } : {}),
     strategy_id: parseStableContractId(record.strategy_id, `${field}.strategy_id`),
     wait: record.wait,
     interaction: record.interaction,
@@ -246,14 +260,17 @@ export function buildCapabilitySource(
     return {
       ...capabilityReview.contract,
       strategies: [
-        exportReviewedLocalFetchStrategySource({
-          local_strategy: localStrategy,
-          input_schema: capabilityReview.contract.input_schema,
-          strategy_id: http.strategy_id,
-          context: http.context,
-          replay: http.replay,
-          response_body_limit_bytes: http.response_body_limit_bytes,
-        }),
+        exportReviewedLocalFetchStrategySource(
+          {
+            local_strategy: localStrategy,
+            input_schema: capabilityReview.contract.input_schema,
+            strategy_id: http.strategy_id,
+            context: http.context,
+            replay: http.replay,
+            response_body_limit_bytes: http.response_body_limit_bytes,
+          },
+          capabilityReview.contract.effect,
+        ),
       ],
     };
   }
@@ -263,10 +280,44 @@ export function buildCapabilitySource(
       'must declare either a page_script or an http strategy block',
     );
   }
+  const prereqs: unknown = localStrategy.prerequisites;
+  const prereq = Array.isArray(prereqs)
+    ? (prereqs[0] as { document_url_input?: unknown; url?: unknown } | undefined)
+    : undefined;
+  if (prereq?.document_url_input !== undefined) {
+    const { origin, route } = documentScope(prereq.url as string);
+    const contract = capabilityReview.contract;
+    const policy = parseBrowserResourcePolicy(
+      contract.browser_resources,
+      'contract.browser_resources',
+      false,
+      contract.effect === 'read' && isDeepStrictEqual(contract.authentication, { mode: 'none' }),
+    );
+    const [rule] = policy.egress_rules;
+    if (
+      contract.effect !== 'read' ||
+      !isDeepStrictEqual(contract.authentication, { mode: 'none' }) ||
+      !isDeepStrictEqual(contract.navigation_origins, [origin]) ||
+      policy.egress_rules.length !== 1 ||
+      rule.origin !== origin ||
+      rule.phase !== 'navigation' ||
+      !isDeepStrictEqual(rule.methods, ['GET']) ||
+      !isDeepStrictEqual(rule.resource_types, ['document']) ||
+      !isDeepStrictEqual(rule.route, route) ||
+      rule.max_requests !== 1 ||
+      policy.max_requests_per_browser_task !== 1
+    ) {
+      throw new PublicContractError(
+        'contract.browser_resources',
+        'must match the single document URL input route',
+      );
+    }
+  }
   const publicStrategy = exportReviewedLocalPageScriptStrategySource({
     local_strategy: localStrategy,
     input_schema: capabilityReview.contract.input_schema,
     strategy_id: pageScript.strategy_id,
+    ...(pageScript.site_javascript ? { site_javascript: pageScript.site_javascript } : {}),
     wait: pageScript.wait,
     interaction: pageScript.interaction,
     expect: pageScript.expect,
@@ -326,7 +377,14 @@ function parseFixtureReview(
     field,
     kind === PACKAGE_FIXTURE_KINDS.call
       ? ['fixture_id', 'kind', 'input']
-      : ['fixture_id', 'kind', 'input', 'caller_bounds', 'input_mode_id'],
+      : [
+          'fixture_id',
+          'kind',
+          'input',
+          'caller_bounds',
+          'input_mode_id',
+          ...(Object.hasOwn(value, 'expected_items') ? ['expected_items'] : []),
+        ],
   );
   const fixtureId = parseStableContractId(fixture.fixture_id, `${field}.fixture_id`);
   if (seenFixtureIds.has(fixtureId)) {
@@ -341,6 +399,21 @@ function parseFixtureReview(
     return { kind, fixture_id: fixtureId, input: fixture.input };
   }
   assertJsonValue(fixture.caller_bounds, `${field}.caller_bounds`, PUBLIC_CONTRACT_LIMITS.maxDepth);
+  let expectedItems: JsonValueV1[] | undefined;
+  if (Object.hasOwn(fixture, 'expected_items')) {
+    assertJsonValue(
+      fixture.expected_items,
+      `${field}.expected_items`,
+      PUBLIC_CONTRACT_LIMITS.maxDepth,
+    );
+    if (!Array.isArray(fixture.expected_items)) {
+      throw new PublicContractError(
+        `${field}.expected_items`,
+        'must be an ordered array of expected rows',
+      );
+    }
+    expectedItems = fixture.expected_items;
+  }
   const inputModeId =
     fixture.input_mode_id === null
       ? null
@@ -350,6 +423,7 @@ function parseFixtureReview(
     fixture_id: fixtureId,
     input: fixture.input,
     caller_bounds: fixture.caller_bounds,
+    ...(expectedItems === undefined ? {} : { expected_items: expectedItems }),
     input_mode_id: inputModeId,
   };
 }

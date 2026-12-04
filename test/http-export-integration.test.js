@@ -14,6 +14,9 @@ import {
   buildCapabilitySource,
 } from '../dist/factory/public-package/capability-review.js';
 import { compilePublicPackageSource } from '../dist/factory/public-package/compiler.js';
+import { prepareRequest } from '../dist/execution/vars.js';
+import { buildPublicHttpRequest } from '../dist/consumer/execution/node-http.js';
+import { validateStrategyShape } from '../dist/strategies/validate/shape.js';
 
 const ORIGIN = 'https://api.example.test';
 
@@ -144,12 +147,91 @@ test('a reviewed http capability parses, projects and compiles', () => {
   assert.ok(compiled, 'package did not compile');
 });
 
+test('an optional query input is preserved through review and package compilation', () => {
+  const local = {
+    ...localFetchStrategy,
+    endpoint: '/products/{{id}}?locale={{locale}}',
+    params: {},
+  };
+  const review = httpReview({
+    contract: {
+      input_schema: {
+        type: 'object',
+        properties: { id: { type: 'string' }, locale: { type: 'string' } },
+        required: ['id'],
+        additionalProperties: false,
+      },
+    },
+    fixtures: [{ fixture_id: 'basic', kind: 'call', input: { id: 'p-1' } }],
+  });
+  const parsed = parse(review);
+  const source = buildCapabilitySource(local, parsed);
+  const [strategy] = source.strategies;
+  assert.deepEqual(strategy.request.endpoint, {
+    op: 'concat',
+    values: [
+      { op: 'literal', value: '/products/' },
+      { op: 'to_string', value: { op: 'input', pointer: '/id' } },
+    ],
+  });
+  assert.deepEqual(strategy.request.query.locale, { op: 'optional_input', pointer: '/locale' });
+  const compiled = compilePublicPackageSource(packageAround(source));
+  assert.ok(compiled, 'package did not compile');
+});
+
 test('a base_url outside the declared request origins is rejected by the compiler', () => {
   // The projection cannot see this: request_origins lives on the reviewed
   // contract, base_url on the saved strategy. Only the compiler holds both.
   const parsed = parse(httpReview({ contract: { request_origins: ['https://other.example'] } }));
   const source = buildCapabilitySource(localFetchStrategy, parsed);
   assert.throws(() => compilePublicPackageSource(packageAround(source)), /request origin/i);
+});
+
+test('GET query defaults survive save validation, review, compilation and both request builders', () => {
+  const doc = (value) => ({ optional: true, kind: 'text', query_default: value });
+  const local = {
+    strategy: 'fetch', method: 'GET', baseUrl: ORIGIN,
+    endpoint: '/products?q={{term}}&locale={{locale}}&page={{page}}&visible={{visible}}',
+    notes: { params: { term: { kind: 'text' }, locale: doc('auto / +&=#å'), page: doc(25), visible: doc(true) } },
+  };
+  validateStrategyShape(local);
+  const input_schema = {
+    type: 'object', additionalProperties: false, required: ['term'],
+    properties: { term: { type: 'string' }, locale: { type: 'string', nullable: true }, page: { type: 'integer' }, visible: { type: 'boolean' } },
+  };
+  const parsed = parse(httpReview({ contract: { input_schema } }));
+  const source = buildCapabilitySource(local, parsed);
+  const compiled = compilePublicPackageSource(packageAround(source)).package;
+  const [strategy] = compiled.capabilities.get_product.strategies;
+  for (const [args, expected] of [
+    [{}, ['auto / +&=#å', '25', 'true']],
+    [{ locale: null }, ['auto / +&=#å', '25', 'true']],
+    [{ locale: '' }, ['auto / +&=#å', '25', 'true']],
+    [{ locale: 'Europe/Stockholm & +?#å', page: 0, visible: false }, ['Europe/Stockholm & +?#å', '0', 'false']],
+  ]) {
+    const input = { term: 'böcker &page=99#tag', ...args };
+    const localRequest = prepareRequest(local, input);
+    const packaged = buildPublicHttpRequest(strategy, { input, bindings: {} });
+    assert.equal(localRequest.method, 'GET');
+    assert.equal(localRequest.url, packaged.url.href);
+    assert.equal(packaged.url.origin + packaged.url.pathname, ORIGIN + '/products');
+    assert.deepEqual([...packaged.url.searchParams], [
+      ['q', input.term], ['locale', expected[0]], ['page', expected[1]], ['visible', expected[2]],
+    ]);
+  }
+  for (const invalid of [
+    { ...local, params: { page: 42 } },
+    { ...local, endpoint: local.endpoint + '&%70age=2' },
+    { ...local, endpoint: local.endpoint.replace('page={{page}}', 'page=prefix{{page}}') },
+    { ...local, method: 'POST' },
+  ]) {
+    assert.throws(() => validateStrategyShape(invalid), /query_default/);
+    assert.throws(() => buildCapabilitySource(invalid, parsed), /query_default/);
+  }
+  const legacy = { ...local, params: { page: 25 }, notes: { params: { page: { optional: true } } } };
+  assert.throws(() => buildCapabilitySource(legacy, parsed), /overrides the caller/);
+  const requiredReview = parse(httpReview({ contract: { input_schema: { ...input_schema, required: ['page'] } } }));
+  assert.throws(() => buildCapabilitySource(local, requiredReview), /optional input in the reviewed schema/);
 });
 
 test('a review declaring both blocks is rejected', () => {
@@ -172,4 +254,45 @@ test('an http review over a page-script local strategy is refused', () => {
     () => buildCapabilitySource({ ...localFetchStrategy, strategy: 'page-script' }, parsed),
     /must be fetch/,
   );
+});
+
+test('optional path defaults preserve caller overrides and path delimiters through compilation', () => {
+  const local = { ...localFetchStrategy, endpoint:'/papers/{{id}}v{{version}}', params:{version:'1'},
+    notes:{ params:{ version:{optional:true} } } };
+  const input_schema = { type:'object', required:['id'], additionalProperties:false,
+    properties:{id:{type:'string'}, version:{type:'string'}} };
+  const source = buildCapabilitySource(local, parse(httpReview({contract:{input_schema}})));
+  const compiled = compilePublicPackageSource(packageAround(source)).package;
+  const strategy = compiled.capabilities.get_product.strategies[0];
+  for (const [input, suffix] of [
+    [{id:'doi/a &b'}, '/papers/doi/a%20%26bv1'],
+    [{id:'doi/a &b',version:'2'}, '/papers/doi/a%20%26bv2'],
+    [{id:'doi/a &b',version:''}, '/papers/doi/a%20%26bv1'],
+  ]) {
+    const request = buildPublicHttpRequest(strategy,{input,bindings:{}});
+    assert.equal(request.url.href, ORIGIN+suffix);
+    assert.equal(prepareRequest(local,input).url, request.url.href);
+  }
+  source.input_schema.required.push('version');
+  assert.throws(() => compilePublicPackageSource(packageAround(source)), /declared optional string/);
+});
+
+test('a JSON read only omits optional object fields and preserves types and positions', () => {
+  const local = { ...localFetchStrategy, method:'POST', endpoint:'/search', params:{}, contentType:'json',
+    notes:{params:{page:{optional:true},sort:{optional:true}}},
+    body:{filters:[{terms:['{{id}}'], window:'{{page}}'}],sort_by:'{{sort}}'} };
+  const input_schema = {type:'object', required:['id'], additionalProperties:false,
+    properties:{id:{type:'string'},page:{type:'number'},sort:{type:'string'}}};
+  const source = buildCapabilitySource(local, parse(httpReview({contract:{input_schema}})));
+  const compiled = compilePublicPackageSource(packageAround(source)).package;
+  const strategy = compiled.capabilities.get_product.strategies[0];
+  for (const input of [{id:'a"b\\c'},{id:'b',page:0,sort:''},{id:'c',page:2,sort:'asc'}]) {
+    const request = buildPublicHttpRequest(strategy,{input,bindings:{}});
+    assert.deepStrictEqual(JSON.parse(request.body.toString()), JSON.parse(prepareRequest(local,input).serializedBody));
+  }
+  source.input_schema.required.push('sort');
+  assert.throws(() => compilePublicPackageSource(packageAround(source)), /declared optional inputs/);
+  const positional = buildCapabilitySource({...local, body:{values:['{{page}}']}}, parse(httpReview({contract:{input_schema}})));
+  assert.throws(() => buildPublicHttpRequest(positional.strategies[0],{input:{id:'a'},bindings:{}}), /does not resolve/);
+  assert.throws(() => prepareRequest({...local,body:{values:['{{page}}']}},{id:'a'}), /unresolved_placeholders/);
 });

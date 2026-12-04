@@ -2,6 +2,7 @@
 // across the fetch, page-script, recorded-path, and websocket executors. No
 // pool access, no page access; stringly-typed in, stringly- typed out.
 
+import { encodeLowercasePathSegment, encodePathSegments } from '../utils/url-segment';
 import { getIdentity } from '../identity/identities';
 import { resolveSecrets } from '../identity/secrets';
 import { extractFromHtml } from '../response/html-extract';
@@ -13,6 +14,7 @@ import {
   replacePlaceholders,
 } from '../execution/placeholders';
 import { FactoryExecutionStateError } from './result-classification';
+import { literalPathDefaults, prepareQueryDefaults } from './query-defaults';
 
 // Scalar-coercing wrapper over `extractRawByPath` (path grammar lives there).
 // Returns undefined if the path doesn't resolve, or if the value at the end
@@ -45,25 +47,20 @@ function trimTrailingSlashes(value: string): string {
 // like `"token":"{{csrf_token}}"` after raw substitution becomes
 // `"token":"...+\"` — the backslash escapes the closing quote, producing
 // unterminated-string at JSON.parse.
-/** Encode a value destined for a URL PATH: encode each `/`-delimited segment
- *  with encodeURIComponent but keep the `/` separators, so a value that is
- *  itself a path (e.g. `/items` minted by a page-extract prereq) keeps its
- *  structure instead of collapsing to `%2Fitems`. Query-position values still
- *  use full encodeURIComponent (a `/` there is data, and `&`/`=` must escape). */
-function encodePathSegments(s: string): string {
-  return s.split('/').map(encodeURIComponent).join('/');
-}
-
 export function interpolateVars(
   s: string,
   args: Record<string, unknown>,
-  encode: boolean | 'path' = false,
+  encode: boolean | 'path' | 'segment' | 'lowercase_segment' = false,
   jsonEscape = false,
 ): string {
   return replacePlaceholders(s, (path, match) => {
     const value = lookupPlaceholderPath(args, path);
     if (isMissingTemplateValue(value)) return match;
     const str = typeof value === 'string' ? value : JSON.stringify(value);
+    if (encode === 'segment' && (str === '.' || str === '..')) {
+      throw Error('A navigation path argument must identify one document segment.');
+    }
+    if (encode === 'lowercase_segment') return encodeLowercasePathSegment(str);
     if (encode === 'path') return encodePathSegments(str);
     if (encode) return encodeURIComponent(str);
     if (jsonEscape) {
@@ -247,17 +244,18 @@ function resolveQueryString(
   return `${leading}${kept.join('&')}`;
 }
 
-export function renderUrlTemplate(
+export function interpolateUrlTemplate(
   template: string,
   args: Record<string, unknown>,
   omittedOptionalParams: ReadonlySet<string> = new Set(),
+  pathEncoding?: 'segment' | 'lowercase_segment',
 ): string {
   const normalizedTemplate = normalizeUrlColonPlaceholders(template);
   const refs = [...collectInlinePlaceholderRefs(normalizedTemplate)];
   if (refs.length === 1 && normalizedTemplate === `{{${refs[0]}}}`) {
     const value = lookupPlaceholderPath(args, refs[0] ?? '');
     if (!isMissingTemplateValue(value)) {
-      return resolveSecrets(typeof value === 'string' ? value : JSON.stringify(value));
+      return typeof value === 'string' ? value : JSON.stringify(value);
     }
   }
   // Support both `:key` (REST style) and `{{key}}` (template style). Encode
@@ -267,9 +265,20 @@ export function renderUrlTemplate(
   const qIdx = normalizedTemplate.indexOf('?');
   const pathPart = qIdx === -1 ? normalizedTemplate : normalizedTemplate.slice(0, qIdx);
   const queryPart = qIdx === -1 ? '' : normalizedTemplate.slice(qIdx); // keeps the leading '?'
+  return (
+    interpolateVars(pathPart, args, pathEncoding ?? 'path') +
+    resolveQueryString(queryPart, args, omittedOptionalParams)
+  );
+}
+
+export function renderUrlTemplate(
+  template: string,
+  args: Record<string, unknown>,
+  omittedOptionalParams: ReadonlySet<string> = new Set(),
+  pathEncoding?: 'segment' | 'lowercase_segment',
+): string {
   return resolveSecrets(
-    interpolateVars(pathPart, args, 'path') +
-      resolveQueryString(queryPart, args, omittedOptionalParams),
+    interpolateUrlTemplate(template, args, omittedOptionalParams, pathEncoding),
   );
 }
 
@@ -278,8 +287,9 @@ export function resolveUrlTemplate(
   args: Record<string, unknown>,
   omittedOptionalParams: ReadonlySet<string>,
   field: string,
+  pathEncoding?: 'segment' | 'lowercase_segment',
 ): string {
-  const resolved = renderUrlTemplate(template, args, omittedOptionalParams);
+  const resolved = renderUrlTemplate(template, args, omittedOptionalParams, pathEncoding);
   assertNoUnresolvedPlaceholders(resolved, field);
   return resolved;
 }
@@ -454,6 +464,7 @@ export interface PreparedRequest {
 // executors start from this and diverge at header synthesis and transport.
 export function prepareRequest(
   strategy: {
+    strategy?: string;
     method?: string;
     endpoint: string;
     baseUrl: string;
@@ -473,7 +484,29 @@ export function prepareRequest(
   const resolvedArgs = strategy.params
     ? { ...args, ...resolveBody(strategy.params, args, omittedOptionalParams) }
     : args;
-  const url = resolveEndpoint(strategy.baseUrl, endpointPath, resolvedArgs, omittedOptionalParams);
+  for (const name of literalPathDefaults(strategy).keys()) {
+    if (Object.hasOwn(args, name) && !isMissingTemplateValue(args[name]))
+      resolvedArgs[name] = args[name];
+  }
+  const defaults = prepareQueryDefaults({ ...strategy, endpoint: endpointPath });
+  let url = resolveEndpoint(
+    strategy.baseUrl,
+    defaults.endpoint,
+    resolvedArgs,
+    omittedOptionalParams,
+  );
+  if (defaults.inputs.length) {
+    const target = new URL(url);
+    for (const name of defaults.inputs) {
+      const value = Object.hasOwn(args, name) ? args[name] : undefined;
+      if (isMissingTemplateValue(value)) continue;
+      if (typeof value !== 'string' && typeof value !== 'boolean' && !Number.isFinite(value)) {
+        throw new Error(`request query ${name} must be a string, finite number or boolean`);
+      }
+      target.searchParams.set(name, String(value));
+    }
+    url = target.href;
+  }
   const bodyObj = strategy.body
     ? resolveBody(strategy.body, args, omittedOptionalParams)
     : undefined;

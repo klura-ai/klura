@@ -27,7 +27,7 @@ import type { InterceptedRequest } from '../drivers/types/network';
 import type { WebSocketFrame } from '../drivers/types/websocket';
 import { detectComplexEnvelope } from '../response/envelope-advisories';
 import { joinBaseAndPath } from '../execution';
-import { collectParamExamples, resolveTemplate } from './probe-helpers';
+import { collectParamExamples, resolveTemplate, resolveJsEvalExampleUrl } from './probe-helpers';
 import { closestAllowedCandidates, formatCandidateList } from '../validators';
 
 /**
@@ -148,7 +148,10 @@ export function collectStrategyUrls(
       if (kind !== 'page-extract' && kind !== 'fetch-extract' && kind !== 'js-eval') continue;
       if (typeof p.url !== 'string' || !p.url) continue;
       try {
-        const resolved = resolveTemplate(p.url, examples, `prerequisite "${name}".url`);
+        const resolved =
+          kind === 'js-eval'
+            ? resolveJsEvalExampleUrl(p.url, p, examples, `prerequisite "${name}".url`)
+            : resolveTemplate(p.url, examples, `prerequisite "${name}".url`);
         out.push({ where: `prerequisite "${name}" (${kind})`, url: resolved });
       } catch {
         /* unresolvable templates surfaced by the selector probe */

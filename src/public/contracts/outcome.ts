@@ -805,6 +805,8 @@ function assertInputOnlyExpression(expression: ValueExpressionV1, field: string)
       });
       return;
     case 'to_string':
+    case 'encode_path':
+    case 'lowercase_path_segment':
     case 'url_encode':
     case 'json_encode':
     case 'base64':

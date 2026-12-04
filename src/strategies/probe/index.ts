@@ -36,7 +36,7 @@ import {
   extractWsOpenSteps,
   probeRecordedPathSteps,
 } from './recorded-path';
-import { resolveTemplate } from '../probe-helpers';
+import { resolveTemplate, resolveJsEvalExampleUrl } from '../probe-helpers';
 import { extractInvalidStrategyMessage } from './errors';
 import { isSecretLeafKey } from '../../gate/credential-secrets';
 
@@ -152,7 +152,7 @@ export async function probeStrategySelectors({
   const resolvedFetchJson = resolveFetchJsonTargets(fetchJsonTargets, navigationInputs);
   const resolvedJsEval = jsEvalPrereqs.map((p) => ({
     ...p,
-    url: resolveTemplate(p.url, navigationInputs, `prerequisite "${p.name}".url`),
+    url: resolveJsEvalExampleUrl(p.url, p, navigationInputs, `prerequisite "${p.name}".url`),
   }));
 
   // Spin up a real session. Use the platform's saved storage state so the probe

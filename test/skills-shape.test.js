@@ -123,6 +123,23 @@ test('notes.params: structured ParamDoc accepted', () => {
   });
 });
 
+test('URL strategy rejects copied caller-input documentation in params', () => {
+  const doc = { description: 'Product slug', kind: 'text' };
+  expectReject({
+    ...base(),
+    endpoint: '/products/{{slug}}',
+    params: { slug: doc },
+    notes: { params: { slug: { ...doc, example: 'coffee' } } },
+  }, /top-level params copies caller documentation for slug/);
+
+  validateStrategyShape({
+    ...base(),
+    endpoint: '/products?options={{options}}',
+    params: { options: { description: 'Fixture output', kind: 'fixed' } },
+    notes: { params: { options: { kind: 'object', example: { limit: 2 } } } },
+  });
+});
+
 test('notes.params.kind must be from the allowed enum', () => {
   expectReject(
     {
