@@ -235,7 +235,7 @@ async function fetchOneWithOriginAdmission(
   const signal = init.signal ? AbortSignal.any([init.signal, deadline.signal]) : deadline.signal;
   try {
     dispatchState.request_dispatches += 1;
-    recordDiagnosticUrl('request', url);
+    recordDiagnosticUrl('request', url, init.method ?? 'GET', 'runtime_request');
     const response = await fetch(url, { ...init, signal });
     let released = false;
     return {

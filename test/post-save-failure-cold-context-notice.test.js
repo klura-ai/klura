@@ -125,3 +125,19 @@ test('explicit_failure on a page-script names the cold context and where the fix
     'must say prereq side effects persist for the run, or the remedy is unactionable',
   );
 });
+
+
+test('reports and retains the page evaluation stage only when the browser reaches it', async () => {
+  for (const stage of ['evaluateExpression', 'navigate']) {
+    const pool = makePool();
+    pool.driverFor()[stage] = async () => { throw Error('identical driver exception'); };
+    const candidate = skills.stageValidatedStrategyCandidate('coldnotice', 'failure_' + stage.toLowerCase(), failingPageScript());
+    const result = await verifyStrategyCandidate(candidate, {}, pool);
+    const {loadStrategyCandidateVerification} = await import('../dist/strategies/strategy-candidates.js');
+    const stored = loadStrategyCandidateVerification(candidate).candidate_verification;
+    assert.equal(result.active, false);
+    assert.equal(result.failure_stage, stage === 'evaluateExpression' ? 'page_expression' : undefined);
+    assert.equal(stored.failure_stage, result.failure_stage);
+    if (result.failure_stage) assert.match(result.message, /compare the saved document/);
+  }
+});

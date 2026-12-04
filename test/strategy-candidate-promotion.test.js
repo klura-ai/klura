@@ -24,6 +24,7 @@ const { createPostSaveVerificationProof } =
   await import('../dist/strategies/post-save-verification-proof.js');
 
 const requests = [];
+const accountCookies = [];
 let changingEvidenceVersion = 'one';
 const server = http.createServer((req, res) => {
   requests.push(req.url);
@@ -36,6 +37,12 @@ const server = http.createServer((req, res) => {
   if (req.url === '/typed-fail') {
     res.writeHead(200);
     res.end(JSON.stringify({ ok: false, outcome: 'shape_changed', code: 'items_absent' }));
+    return;
+  }
+  if (req.url === '/account-items') {
+    accountCookies.push(req.headers.cookie);
+    const signedIn = req.headers.cookie === 'account=isolated';
+    res.end(JSON.stringify(signedIn ? { ok: true, items: [{ id: 'one' }] } : { ok: false }));
     return;
   }
   if (req.url === '/transport-only') {
@@ -189,6 +196,26 @@ test('explicit success atomically promotes the exact inactive candidate', async 
   assert.equal(health.status, 'healthy');
   assert.equal(health.failureCount, 0);
   assert.equal(health.healCount, 1);
+});
+
+test('account candidate verification uses the named jar and records the session context', async () => {
+  const platform = 'candidate-account';
+  const capability = 'list_items';
+  const identity = 'apify_account';
+  const read = strategy('/account-items');
+  skills.writeStorageStateCookies(platform, 'account=default; Path=/', read.baseUrl);
+  skills.writeStorageStateCookies(platform, 'account=isolated; Path=/', read.baseUrl, identity);
+  const ref = skills.stageValidatedStrategyCandidate(platform, capability, read);
+
+  assert.equal((await verifyStrategyCandidate(ref, {}, pool)).active, false);
+
+  accountCookies.length = 0;
+  const result = await verifyStrategyCandidate(ref, {}, pool, undefined, identity);
+  assert.equal(result.active, true);
+  assert.ok(accountCookies.length > 0);
+  assert.ok(accountCookies.every((cookie) => cookie === 'account=isolated'));
+  const saved = JSON.parse(fs.readFileSync(result.path, 'utf8'));
+  assert.equal(saved.runtime_meta.post_save_verification.session_context, 'platform_session');
 });
 
 test('explicit failure keeps candidate inactive and preserves prior active bytes', async () => {

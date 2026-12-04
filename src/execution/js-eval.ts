@@ -5,6 +5,7 @@
 // Mint work is cached at the pool layer so warm executes can skip it.
 
 import { createHash } from 'crypto';
+import { diagnosticScriptLabel } from './diagnostic-evidence';
 import type { BrowserDriver } from '../drivers/interface';
 import type { Session } from '../drivers/types/session';
 import { assertReturnShape, type JsEvalReturnShape } from '../strategies/js-eval-validators';
@@ -98,6 +99,10 @@ function describeMarkupWhereJsonExpected(detail: string): string | null {
     `page the site does serve — read that instead of the API path.`
   );
 }
+/** The driver rejected evaluation after the navigation stage. Its cause may be
+ * a script exception or a browser error, so record only the known stage. */
+export class PageExpressionError extends Error {}
+
 /**
  * Run a js-eval prereq's expression against an existing session. Navigates to
  * the prereq's declared URL if the session isn't already there, evaluates the
@@ -203,13 +208,14 @@ export async function runJsEvalPrereq(
   let raw: unknown;
   try {
     raw = await driver.evaluateExpression(session, args.expression, {
+      diagnosticScriptLabel: diagnosticScriptLabel(),
       timeoutMs: cappedTimeout,
       ...(args.args !== undefined ? { args: args.args } : {}),
       ...(args.frame ? { frame: args.frame } : {}),
     });
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    throw new Error(
+    throw new PageExpressionError(
       `prereq "${args.name}" (js-eval): expression evaluation failed: ${detail}. ` +
         `The expression was: ${JSON.stringify(args.expression)}. ` +
         (describeMarkupWhereJsonExpected(detail) ??

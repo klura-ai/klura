@@ -111,6 +111,18 @@ test('classifies prereq js-eval undefined as kind=prereq_returned_undefined', ()
   assert.match(d.hint, /Don't spin a new session/);
 });
 
+test('classifies the error message without matching words in the appended expression', () => {
+  const error = 'page-script: prereq "read_table" (js-eval): expression evaluation failed: page.evaluate: Error: no table found';
+  const diagnosis = classifyAutoExecDiagnosis(
+    [error + '. The expression was: "if (!table) throw Error(\'no table found\'); return table ?? null;".'],
+    null,
+    { strategy: 'page-script' },
+  );
+  assert.equal(diagnosis.kind, 'unknown');
+  assert.equal(diagnosis.failure_signal, error);
+  assert.match(diagnosis.prereq_failures[0].detail, /page\.evaluate: Error: no table found$/);
+});
+
 test('classifies HTTP 410 endpoint retired as kind=endpoint_stale', () => {
   const lastFailedResult = {
     status: 410,

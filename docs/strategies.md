@@ -10,7 +10,7 @@ Prerequisites, transport, and protocol are properties of a strategy — not sepa
 
 For overall framing and the cascade behavior, see `../ARCHITECTURE.md`. This file covers each shape in detail, the prerequisite methods, how strategies are chosen, and the graduation pipeline that promotes recorded-paths into faster tiers when the runtime sees a clean shape.
 
-**Capabilities compose.** A single saved capability can declare `{method: "capability", capability: "<another>", args, binds}` as one of its prerequisites — at execute time the runtime recursively invokes the referenced strategy and binds its return value into the caller's template namespace. This is how name→id resolution works: a `send_message(recipient_name, text)` strategy that needs an opaque `thread_id` declares a capability prereq on `lookup_thread_by_name(name)`; warm callers invoke `send_message` with the user-facing name, the runtime orchestrates the lookup chain. See `runtime/REFERENCE.md`'s "capability prereq" section for the full shape and worked examples. The save-time provenance guard (see [discovery.md](discovery.md)) turns this into a runtime-enforced contract: every opaque id in a saved strategy must trace to a documented source (caller arg, prereq, generator, or explicit single-entity scope) — agents cannot ship strategies that silently only work for their own discovery-time entities.
+**Capabilities compose.** A single saved capability can declare `{method: "capability", capability: "<another>", args, binds}` as one of its prerequisites — at execute time the runtime recursively invokes the referenced strategy and binds its return value into the caller's template namespace. This is how name→id resolution works: a `send_message(recipient_name, text)` strategy that needs an opaque `thread_id` declares a capability prereq on `lookup_thread_by_name(name)`; warm callers invoke `send_message` with the user-facing name, the runtime orchestrates the lookup chain. See [prerequisite methods](#prerequisite-methods) for the declarations. The save-time provenance guard (see [discovery.md](discovery.md)) turns this into a runtime-enforced contract: every opaque id in a saved strategy must trace to a documented source (caller arg, prereq, generator, or explicit single-entity scope) — agents cannot ship strategies that silently only work for their own discovery-time entities.
 
 ---
 
@@ -95,7 +95,7 @@ The entire interaction happens through the browser. No API calls are extracted �
 - Wait conditions between steps
 - Variable slots (e.g. `{{message_text}}`, `{{recipient}}`)
 - Optional `page` field per step targeting a tracked sub-page (`"popup-1"`, ...) — for OAuth consent, picker, and other multi-tab flows. See [popups.md](popups.md).
-- Optional `cache: {ttl: "5m"}` hint on the strategy body — when set, the runtime memoizes successful results per `(platform, identity, capability, args)` tuple. Only declare on stable read lookups (`search_contact`, `whoami`); never on writes. See klura://reference#capability-cache.
+- Optional `cache: {ttl: "5m"}` hint on the strategy body — when set, the runtime memoizes successful results per `(platform, identity, capability, args)` tuple. Only declare on stable read lookups (`search_contact`, `whoami`); never on writes.
 
 **Execution:** Open a browser session via the configured driver, replay the recorded steps. Slowest strategy but works on anything with a browser UI.
 
@@ -104,7 +104,7 @@ The entire interaction happens through the browser. No API calls are extracted �
 1. Same role + tolerant name match (`getByRole(role, { name, exact: false })`). Catches whitespace / case / minor-extension drift.
 2. Same role only (no name constraint). Catches semantic renames ("Submit" → "Send") on pages where the role identifies the element by itself.
 
-On a unique match, the step's action retries through a synthesized `role=ROLE[name="LIVE_NAME"]` selector, the on-disk strategy is patched via `patchStep` (new locator becomes primary, original demoted to head of `alternatives`), and the response body carries `_heal_advisory[]`. If both layers miss, the existing checkpoint path runs unchanged — the session-driving LLM heals via `patch_step` + `resume_execution`. No internal LLM call. Disable with `pool.heal.structural = false`. See klura://reference#warm-execute-self-heal.
+On a unique match, the step's action retries through a synthesized `role=ROLE[name="LIVE_NAME"]` selector, the on-disk strategy is patched via `patchStep` (new locator becomes primary, original demoted to head of `alternatives`), and the response body carries `_heal_advisory[]`. If both layers miss, the existing checkpoint path runs unchanged — the session-driving LLM heals via `patch_step` + `resume_execution`. No internal LLM call. Disable with `pool.heal.structural = false`.
 
 ## page-script
 
@@ -122,17 +122,23 @@ A JavaScript snippet that runs inside a live page and emits the request per invo
 
 ---
 
+### Reusing the verification run for export
+
+Set `KLURA_CAPTURE_EXPORT_SAMPLES=1` for an authoring profile to save a private example when post-save verification succeeds on a package candidate. The runtime records the actual caller arguments (including which optional fields were omitted), result, runtime build, and available evidence of the script's own requests. Observations are stored in `KLURA_HOME/export-observations`. Named-account observations are bound to their session. The CSV suite enables this setting and checks the binding before importing an example. A saved example can check package construction locally; executing the packaged capability through MCP verifies the installed tool.
+
+A failed save can report `failure_stage: "page_expression"` when the browser driver reached evaluation and that call failed. The candidate retains this field alongside its verification result. Inspect the recorded exception and any saved document for the same input before another visit. A navigation failure has no such field. Both outcomes keep the candidate inactive.
+
 ## Interrupts — reactive human-handoff
 
 Any tier can carry an optional top-level `interrupts: []` array of reactive observer/handler entries. Each entry binds an `observe` predicate to a lifecycle edge (`at: "pre_execution" | "between_steps" | "after_response"`); when the edge is reached and the predicate is truthy, the runtime dispatches the named handler. The bundled `user-assist` handler routes through the active remote-handoff backend (default: the local JPEG-over-WebSocket viewer, swappable via `registerRemoteBackend`). Challenges visible at the gate use `at: "pre_execution"`; CAPTCHAs that appear mid-recorded-path (e.g. after a Publish click) use `at: "between_steps"`.
 
-The vocabulary is pluggable: three registries (`predicate-registry.ts`, `interrupt-registry.ts`, `remote/backend.ts`) hold the kinds. Strategy schema only names `kind` strings; validator + executor look them up in the registries. Deployments can register additional kinds without editing validator or executor source — consistent with the "Pluggability is welcome" clause in `principles.md`. See `REFERENCE.md#interrupts` for the full shape and the registration APIs.
+The vocabulary is pluggable: three registries (`predicate-registry.ts`, `interrupt-registry.ts`, `remote/backend.ts`) hold the kinds. Strategy schema only names `kind` strings; validator + executor look them up in the registries. Deployments can register additional kinds without editing validator or executor source — consistent with the "Pluggability is welcome" clause in `principles.md`. See [interruptions](interruptions.md) for handler registration.
 
 Evaluation is edge-triggered, not polled: every check fires at a moment when state just changed (step completed, response arrived, execution started). Subscription-based in-flight observation (MutationObserver, CDP events) is the LIFT direction for predicate kinds that expose a natural event source.
 
 ## Common capability shapes
 
-The capability-prereq mechanism (`{kind: "capability", capability: "<slug>", ...}`) is the underlying composition primitive — see `REFERENCE.md#capability-prereq` for the full schema. Two recurring UI surfaces converge on **specializations** of this prereq, plus a third shape that's a sibling pattern (cross-session handoff via discovery artifact). Drive-start contextual hints in `runtime/src/tools/start-session.ts` fire structurally on the strongest cues for these — see `runtime/docs/run-lifecycle.md#drive-start-contextual-hints`. Recognising the surface up front leads to better tier choice, smaller strategy diff, and reusable building blocks across the platform's capability set.
+The capability-prereq mechanism (`{kind: "capability", capability: "<slug>", ...}`) is the underlying composition primitive. The generated `klura://reference#save-strategy-schema` resource includes the accepted prerequisite fields. Two recurring UI surfaces converge on **specializations** of this prereq, plus a third shape that's a sibling pattern (cross-session handoff via discovery artifact). Drive-start contextual hints in `runtime/src/tools/start-session.ts` fire structurally on the strongest cues for these — see `runtime/docs/run-lifecycle.md#drive-start-contextual-hints`. Recognising the surface up front leads to better tier choice, smaller strategy diff, and reusable building blocks across the platform's capability set.
 
 ### Search — the "name → id" prereq specialization
 
@@ -151,7 +157,7 @@ Three response shapes:
 
 | Server response | Strategy shape |
 | --- | --- |
-| JSON results array (typical SPA) | `fetch` with `response: {format: "json"}` and dot-paths in `extract` for fields the agent needs surfaced |
+| JSON results array (typical SPA) | `fetch` with `response: {format: "json"}` returns the parsed body. The caller reads the fields it needs. A `fetch-extract` prerequisite can bind a scalar for a later request with `vars: {author_id: "data.items[0].author.id"}`. |
 | HTML page with results inline (server-rendered, classic intranets) | `fetch` with `response: {format: "html", extract: {<name>: {selector, attr?, multiple?, fields?}}}` — sub-100ms warm runs, no browser session |
 | HTML page whose data lives in a `<script>` payload (`__NEXT_DATA__`, `__NUXT__`, ld+json, rehydration blobs) | `fetch` with `response: {format: "html", extract: {<name>: {selector: "#<script-id>", json: "dot.path"}}}` — parses the script text and returns raw JSON values |
 
@@ -169,7 +175,7 @@ The prereq specialization — how write capabilities consume search:
 }]
 ```
 
-This is the **binding-oriented** prereq shape — `vars` extracts a value from the sub-execute's response and binds it into the caller's template namespace. The search capability becomes the platform's standard name→id resolver and is reused by every write that needs the same lookup. One canonical example in `REFERENCE.md#capability-prereq`'s "Worked example" — `send_message(recipient_name, text)` chains to `lookup_thread_by_name(name)`.
+This is the **binding-oriented** prereq shape — `vars` extracts a value from the sub-execute's response and binds it into the caller's template namespace. The search capability becomes the platform's standard name→id resolver and is reused by every write that needs the same lookup. For example, `send_message(recipient_name, text)` can use the ID returned by `lookup_thread_by_name(name)`.
 
 Anti-pattern: monolithic recorded-path that drives the search via `perform_action` (type → click → scrape DOM). Pays a 5-10× latency tax on every warm call vs the fetch shape, AND can't be reused as a prereq because the result isn't accessible by dot-path. The XHR is in the captured network log; lift it.
 

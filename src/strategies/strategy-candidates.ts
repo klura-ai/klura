@@ -389,6 +389,16 @@ function loadCheckedCandidateEvidence(
 ): LoadedStrategyCandidateEvidence {
   const verification = sidecar.verification?.runtime_meta.candidate_verification;
   const expectedDigest = verification?.evidence_digest;
+  if (!verification) {
+    // Staged, then refused before it ran (a save-time preflight such as the
+    // reviewed public read). No digest can be supplied for a run that did not
+    // happen, so say where the work continues instead of inviting guesses.
+    throw new StrategyCandidateError(
+      'strategy_candidate_evidence_missing',
+      `${ref.candidate_id} was never executed, so it has no evidence to review. ` +
+        `Fix what its save_strategy result reported and call save_strategy again.`,
+    );
+  }
   if (typeof expectedDigest !== 'string' || !/^[a-f0-9]{64}$/.test(expectedDigest)) {
     throw new StrategyCandidateError('strategy_candidate_evidence_missing', ref.candidate_id);
   }
@@ -414,7 +424,7 @@ function loadCheckedCandidateEvidence(
   }
   if (
     parsed.candidate_digest !== sidecar.candidate_digest ||
-    parsed.classification !== verification?.classification ||
+    parsed.classification !== verification.classification ||
     parsed.status !== verification.status ||
     parsed.checked_at_ms !== verification.checked_at_ms
   ) {

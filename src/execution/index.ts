@@ -1,3 +1,4 @@
+import { PageExpressionError } from './js-eval';
 import * as skills from '../strategies/skills';
 import { navigationReachMissFrom, type NavigationReachMiss } from './navigation-reach';
 import type { BrowserDriver } from '../drivers/interface';
@@ -626,6 +627,7 @@ export async function execute(
   /** Structured reach misses from this cascade, so a gate in front of the page
    *  is legible without reading the prose in `errors`. */
   const navigationReachMisses: NavigationReachMiss[] = [];
+  let failureStage: ExecuteResult['failure_stage'];
   let lastFailedResult: ExecuteResult | null = null;
   let lastFailedStrategy: skills.Strategy | null = null;
   // Track whether the revisit-fallback partial-replay has already fired
@@ -988,6 +990,7 @@ export async function execute(
       // in prose. Callers that need to act on it — post-save verification has
       // to tell a gate in front of the page from a strategy that is simply
       // wrong — must not have to read the sentence to find out.
+      if (err instanceof PageExpressionError) failureStage = 'page_expression';
       const reachMiss = navigationReachMissFrom(err);
       if (reachMiss) navigationReachMisses.push(reachMiss);
       if (!opts._suppressStrategyState) {
@@ -1022,7 +1025,7 @@ export async function execute(
     tokenCache,
   });
   if (retried) return retried;
-  return finalizeCascadeFailure(
+  const failure = finalizeCascadeFailure(
     args,
     errors,
     lastFailedResult,
@@ -1030,6 +1033,9 @@ export async function execute(
     undefined,
     navigationReachMisses,
   );
+  if (failureStage && errors.length === 1 && !lastFailedResult)
+    failure.failure_stage = failureStage;
+  return failure;
 }
 
 // One-retry-on-auth-wall path. When the cascade fails on auth (401 / 403 /
@@ -1339,7 +1345,7 @@ export interface AutoExecDiagnosis {
 
 const PREREQ_FAILURE_RE =
   // eslint-disable-next-line sonarjs/slow-regex, sonarjs/duplicates-in-character-class
-  /(?:prerequisite|prereqs?)\s+["']?([A-Za-z_$][A-Za-z0-9_$-]*)["']?[^\n—]*[—:]([\s\S]+)/i;
+  /(?:prerequisite|prereqs?)\s+["']?([A-Za-z_$][A-Za-z0-9_$-]*)["']?[^\n—:]*[—:]([\s\S]+)/i;
 
 /**
  * Disambiguates `stale_nonce` vs `auth_failed` via the auth-probe outcome
@@ -1384,19 +1390,24 @@ export function classifyAutoExecDiagnosis(
   const tier = (lastFailedStrategy as { strategy?: string } | null)?.strategy;
   const endpoint = strategyEndpoint(lastFailedStrategy);
 
+  // The appended program is context for the caller, not part of the error.
+  const diagnosticErrors = errors.map((error) => {
+    const sourceStart = error.indexOf('. The expression was: ');
+    return sourceStart < 0 ? error : error.slice(0, sourceStart);
+  });
   const prereq_failures: Array<{ name: string; detail: string }> = [];
-  for (const e of errors) {
+  for (const e of diagnosticErrors) {
     const m = PREREQ_FAILURE_RE.exec(e);
     if (m && m[1] && m[2]) prereq_failures.push({ name: m[1], detail: m[2].trim() });
   }
 
-  const blob = errors.join('\n').toLowerCase();
+  const blob = diagnosticErrors.join('\n').toLowerCase();
   const undefinedPrereq = prereq_failures.find((p) =>
     /undefined|null|cannot read prop|typeerror/i.test(p.detail),
   );
 
   let kind: AutoExecDiagnosis['kind'] = 'unknown';
-  let failure_signal = errors[errors.length - 1] ?? 'cascade exhausted';
+  let failure_signal = diagnosticErrors.at(-1) ?? 'cascade exhausted';
 
   // 401/403 disambiguation: prefer the auth-probe outcome when present
   // (the caller fires it on auth-shaped failures and passes the result

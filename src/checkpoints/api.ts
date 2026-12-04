@@ -85,13 +85,20 @@ async function resolvePostSaveValidation(
     ? resolveStrategyCandidateRef(pending.platform, pending.capability, pending.candidate_id)
     : null;
   const result = candidateRef
-    ? await verifyStrategyCandidate(candidateRef, pending.args, pool, pending.changelog)
+    ? await verifyStrategyCandidate(
+        candidateRef,
+        pending.args,
+        pool,
+        pending.changelog,
+        session.identity,
+      )
     : await verifySavedStrategy(
         pending.platform,
         pending.capability,
         pending.args,
         pool,
         pending.proof,
+        session.identity,
       );
   if (result.ok && result.classification === 'explicit_success') {
     if (candidateRef) {

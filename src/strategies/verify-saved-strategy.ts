@@ -23,6 +23,9 @@
 // mutating-verification + user layer.
 
 import { execute } from '../execution';
+import type { ExecuteResult } from '../execution/types';
+import { collectExecutionDiagnosticEvidence } from '../execution/diagnostic-evidence';
+import { captureExportObservation } from '../factory/public-package/verification-sample';
 import {
   classifyFactoryExecutionResult,
   describeFactoryExecutionFailure,
@@ -32,9 +35,7 @@ import {
 import {
   assessCollectionIntegrity,
   assessDeclaredCollectionEmptiness,
-  describeCollectionIntegrityFinding,
   describeDeclaredCollectionEmptiness,
-  SEMANTIC_REVIEW_REASONS,
   type CollectionIntegrityFinding,
   type DeclaredCollectionEmptiness,
   type SemanticReviewReason,
@@ -61,6 +62,13 @@ import {
 } from './strategy-candidates';
 import type { BrowserPool } from '../drivers/types/session';
 import { refUrl, REF_LINKS, TOOL_NAMES } from '../vocab';
+import {
+  coldRunNotice,
+  emptyCollectionMessage,
+  integrityEvidence,
+  integrityMessage,
+  narrowResultRemedy,
+} from './verify-saved-strategy-messages';
 import { markHealed } from './health';
 import { withFreshVerificationPool } from '../pool/fresh-context-pool';
 import { navigationReachMissFrom, type NavigationReachMiss } from '../execution/navigation-reach';
@@ -70,9 +78,12 @@ import {
   packageResultIssues,
 } from '../factory/public-package/package-readiness';
 
+export { coldRunNotice };
+
 export interface VerifySavedStrategyResult {
   /** True only when the local strategy explicitly returned `body.ok:true`. */
   ok: boolean;
+  failure_stage?: ExecuteResult['failure_stage'];
   /** Structural strength of the factory-side verification. */
   classification: FactoryExecutionClassification;
   /** The HTTP status `execute()` returned; 0 when execute threw. */
@@ -106,6 +117,8 @@ export interface VerifyStrategyCandidateResult extends VerifySavedStrategyResult
   path: string;
   evidence_digest?: string;
   evidence_reviewable?: boolean;
+  /** Digest of the package compiled and exercised by the installed read verifier. */
+  verified_package_digest?: string;
   semantic_review_required?: boolean;
 }
 
@@ -218,7 +231,19 @@ async function runVerification(
   strategy: Strategy,
   args: Record<string, unknown>,
   pool: BrowserPool,
+  identity?: string,
 ): Promise<VerificationRun> {
+  if (identity && identity !== 'default') {
+    return runVerificationIn(
+      platform,
+      capability,
+      strategy,
+      args,
+      pool,
+      'platform_session',
+      identity,
+    );
+  }
   const fresh = await runVerificationIn(platform, capability, strategy, args, pool, 'fresh');
   // Only a gate earns the second attempt. Every other failure — a bad selector,
   // a stale endpoint, an empty collection — is a verdict on the strategy, and
@@ -279,6 +304,7 @@ async function runVerificationIn(
   args: Record<string, unknown>,
   pool: BrowserPool,
   sessionContext: 'fresh' | 'platform_session',
+  identity?: string,
 ): Promise<VerificationRun> {
   const audit = loadConfig().audit;
   const runIn = async (verificationPool: BrowserPool): Promise<VerificationRun> => {
@@ -286,6 +312,7 @@ async function runVerificationIn(
       execute(platform, capability, callArgs, verificationPool, null, {
         _strategyOverride: [strategy],
         _suppressStrategyState: true,
+        ...(identity ? { identity } : {}),
         // The fresh pool strips the browser context's storage; this carries the
         // same exclusion to the Node fire path, which reads the cookie jar off
         // disk and would otherwise hand the run the discovery state it exists
@@ -293,8 +320,15 @@ async function runVerificationIn(
         ...(sessionContext === 'fresh' ? { _suppressPersistedCookies: true } : {}),
       });
     let result: Awaited<ReturnType<typeof execute>>;
+    const capture =
+      process.env.KLURA_CAPTURE_EXPORT_SAMPLES === '1' && isPackageCandidate(strategy);
     try {
-      result = await fire(args);
+      if (capture) {
+        const observed = await collectExecutionDiagnosticEvidence(() => fire(args));
+        result = { ...observed.result, diagnosticEvidence: observed.evidence };
+      } else {
+        result = await fire(args);
+      }
     } catch (err) {
       // A navigation that never arrived is not a verdict on the strategy, so it
       // is carried out of here as its own fact rather than collapsing into the
@@ -363,165 +397,31 @@ async function runVerificationIn(
 
   // The fresh pool is what strips browser storage; the platform-session attempt
   // runs on the ordinary pool so the primed state is present.
-  return sessionContext === 'fresh'
-    ? await withFreshVerificationPool(pool, runIn)
-    : await runIn(pool);
-}
-
-/**
- * How to make an oversized result small enough, for the format the strategy
- * actually declares.
- *
- * `response.extract` is a CSS-selector extractor: it reads an HTML document and
- * has nothing to say about a JSON body. Telling an agent holding 30 KB of JSON
- * to "add structural extraction" names an affordance that does not apply to it,
- * and the agent has no way to discover that from the message — it can only try
- * `extract` and fail. For JSON the shaping belongs where the value is produced:
- * the prereq expression is arbitrary JS, so it returns the fields the capability
- * needs instead of the whole payload.
- */
-function narrowResultRemedy(strategy: unknown): string {
-  const response = (strategy as { response?: { format?: unknown } } | undefined)?.response;
-  if (response?.format === 'html') {
-    // `format: "html"` cannot be saved without a non-empty `extract`, so one is
-    // already here and telling the agent to add it would describe work it did.
-    // Oversize means the extract it wrote is too broad.
-    return (
-      'This declares `response.extract`, so the fix is to narrow it rather than add one: tighten the ' +
-      'row selector so it matches only the rows the capability returns, and drop fields a caller does ' +
-      'not need.'
-    );
+  const run =
+    sessionContext === 'fresh' ? await withFreshVerificationPool(pool, runIn) : await runIn(pool);
+  if (
+    run.result.diagnosticEvidence &&
+    ['explicit_success', 'transport_accepted'].includes(run.classification) &&
+    !run.emptiness &&
+    run.integrity.length === 0 &&
+    run.packageIssues.length === 0
+  ) {
+    // Recording an optional artifact must not change the verifier's verdict.
+    try {
+      captureExportObservation(
+        { platform, capability, identity },
+        strategy,
+        args,
+        run.result,
+        sessionContext,
+      );
+    } catch (error) {
+      process.emitWarning(
+        `Could not save the local export example for ${platform}/${capability} (${(error as NodeJS.ErrnoException).code || 'capture failed'})`,
+      );
+    }
   }
-  return (
-    'This returns JSON, which `response.extract` cannot narrow — it is a CSS extractor and reads only ' +
-    'HTML. Shape the value where it is produced: have the prereq return just the fields the capability ' +
-    'needs (map the collection down to its rows) instead of the whole payload, or narrow the request itself.'
-  );
-}
-
-/**
- * The one structural fact about a verification run the agent cannot see from
- * its own session: everything discovery established was excluded.
- *
- * The browser tiers get a fresh context; a `fetch` fired from Node gets an empty
- * cookie jar. Without this, an authenticated or challenge-gated capability reads
- * as a broken strategy — the agent watches the same URL work in its session and
- * concludes the request is wrong, when the difference is state the run withheld
- * on purpose. A 401/403 is the signature of exactly that, so it gets named.
- *
- * Every branch that reports a failed verification carries this. Attaching it to
- * one classification only means the agent's diagnosis depends on which way the
- * site happened to reject the call.
- */
-export function coldRunNotice(tier: string | undefined, status: number): string {
-  const sessionShaped = status === 401 || status === 403;
-  return (
-    ` This ran with everything your authoring session established stripped away: a fresh browser ` +
-    `context for the page tiers, and an empty cookie jar for a fetch fired from Node. Nothing you ` +
-    `clicked, logged into, or were handed on first visit was in place. If the mechanism depends on ` +
-    `that state — an in-page module the app only registers on some routes, a logged-in variant, a ` +
-    `consent or anti-abuse cookie minted when a real browser first loaded the site — a prereq has ` +
-    `to establish it; prereqs execute inside this same run and their side effects persist for the ` +
-    `rest of it.` +
-    remedyForColdFailure(tier, status, sessionShaped)
-  );
-}
-
-/** The half of the cold-run notice that depends on how this particular run
- *  failed: which tier is holding the strategy, and whether the status is the
- *  shape a withheld session produces. */
-function remedyForColdFailure(
-  tier: string | undefined,
-  status: number,
-  sessionShaped: boolean,
-): string {
-  if (sessionShaped) {
-    return (
-      ` HTTP ${status} against a URL that works in your session is that dependency showing, not a ` +
-      `wrong request — re-sending the same call will keep failing. On \`fetch\` the browser-bound ` +
-      `prereq kinds are rejected outright, so a capability that needs a live page to establish its ` +
-      `session belongs on \`page-script\`, which fires in-page and carries that state.`
-    );
-  }
-  if (tier === 'page-script') {
-    return (
-      ` On \`page-script\` the concrete shape is a \`browser\` prereq ordered before the one that ` +
-      `reads: its steps navigate to the page a real visitor would land on, which is what lets the ` +
-      `site hand this context whatever it hands a first-time visitor. A prereq that fetches an API ` +
-      `path without a preceding page load starts from nothing, so a site that gates on that state ` +
-      `answers with its interstitial — an in-page fetch parsing JSON then fails on the HTML it got ` +
-      `back rather than on anything the expression does wrong.`
-    );
-  }
-  if (tier === 'fetch') {
-    return ` Re-sending the same call will keep failing; the fix is a prereq that establishes the state.`;
-  }
-  return ` A cold page that looks unfamiliar is that dependency showing, not a timing race.`;
-}
-
-/**
- * Agent-facing evidence block for integrity findings over a collection that DID
- * carry rows. One line per finding, each naming what is wrong and the evidence
- * behind it, so the agent can fix the extractor or ack a finding with a reason.
- */
-function integrityEvidence(findings: CollectionIntegrityFinding[]): string {
-  return findings
-    .map((finding) => `\n  - [${finding.reason}] ${describeCollectionIntegrityFinding(finding)}`)
-    .join('');
-}
-
-/**
- * Rejection prose for a 2xx whose declared collection carried rows but failed a
- * structural integrity check. Distinct from the empty-collection wording:
- * rows came back and every value in them may be correct — what is unproven is
- * that the collection is complete, reproducible, or actually paginated.
- */
-function integrityMessage(
-  capability: string,
-  status: number,
-  findings: CollectionIntegrityFinding[],
-  bodyPreview: string,
-  strategy?: unknown,
-): string {
-  const plural = findings.length > 1 ? 's' : '';
-  // The size finding is the one whose remedy is not "fix the extraction" in the
-  // general sense — it names where the shaping has to happen for this format.
-  const oversize = findings.some(
-    (f) => f.reason === SEMANTIC_REVIEW_REASONS.collectionExceedsDeliveryBudget,
-  );
-  return (
-    `post_save_validation_collection_integrity: the saved \`${capability}\` strategy returned HTTP ${status} ` +
-    `and rows, but ${findings.length} structural check${plural} over those rows did not hold. The strategy is ` +
-    `stamped \`transport_passed\`, not verified.` +
-    integrityEvidence(findings) +
-    (oversize ? `\n  ${narrowResultRemedy(strategy)}` : '') +
-    `\n  Response: ${bodyPreview}` +
-    `\n  Fix the extraction and re-save this session, or — when a finding is correct for this site (a field ` +
-    `genuinely absent for these args, a field that legitimately changes second to second) — say so explicitly ` +
-    `in the changelog and leave it at transport_passed. See ${refUrl(REF_LINKS.selfVerifyingStrategies)}.`
-  );
-}
-
-/**
- * Rejection prose for an active save whose 2xx returned an empty declared
- * collection. Distinct from the bare-transport wording: this body DID carry an
- * explicit `ok:true`, so "no explicit boolean body.ok" would be false here.
- */
-function emptyCollectionMessage(
-  capability: string,
-  status: number,
-  emptiness: DeclaredCollectionEmptiness,
-  bodyPreview: string,
-): string {
-  return (
-    `post_save_validation_empty_collection: the saved \`${capability}\` strategy returned HTTP ${status} ` +
-    `and an explicit body.ok, but ${describeDeclaredCollectionEmptiness(emptiness)}. Transport is proven; ` +
-    `reading rows is not — the strategy is stamped \`transport_passed\`, not verified.` +
-    `\n  Response: ${bodyPreview}` +
-    `\n  Decide which this is: the target genuinely holds zero rows for these args (re-run with args that ` +
-    `have rows, or leave it at transport_passed), or the selector / query / prereq chain silently missed ` +
-    `(fix and re-save this session). See ${refUrl(REF_LINKS.selfVerifyingStrategies)}.`
-  );
+  return run;
 }
 
 /**
@@ -540,6 +440,7 @@ export async function verifySavedStrategy(
   args: Record<string, unknown>,
   pool: BrowserPool,
   expectedProof?: PostSaveVerificationProofV1,
+  identity?: string,
 ): Promise<VerifySavedStrategyResult> {
   let target: PostSaveVerificationTarget | null;
   if (expectedProof) {
@@ -569,16 +470,18 @@ export async function verifySavedStrategy(
   let status: number;
   let bodyPreview: string;
   let classification: FactoryExecutionClassification = 'transport_failure';
+  let failureStage: ExecuteResult['failure_stage'];
   let emptiness: DeclaredCollectionEmptiness | null = null;
   let integrity: CollectionIntegrityFinding[] = [];
   let packageIssues: string[] = [];
   let reachMiss: NavigationReachMiss | null = null;
   let sessionContext: 'fresh' | 'platform_session' = 'fresh';
   try {
-    const run = await runVerification(platform, capability, strategy, args, pool);
+    const run = await runVerification(platform, capability, strategy, args, pool, identity);
     status = run.result.status;
     bodyPreview = previewBody(run.result.body);
     classification = run.classification;
+    failureStage = run.result.failure_stage;
     emptiness = run.emptiness;
     integrity = run.integrity;
     packageIssues = run.packageIssues;
@@ -644,7 +547,9 @@ export async function verifySavedStrategy(
   }
 
   if (classification === 'transport_accepted') {
-    const proofCurrent = stampPostSaveValidationProof(proof, 'transport_passed', true);
+    const provenProof =
+      sessionContext === 'fresh' ? proof : { ...proof, session_context: sessionContext };
+    const proofCurrent = stampPostSaveValidationProof(provenProof, 'transport_passed', true);
     let message: string | undefined;
     if (!proofCurrent) {
       message =
@@ -722,7 +627,30 @@ export async function verifySavedStrategy(
     };
   }
 
-  const statusLabel = describeFactoryExecutionFailure(classification, status);
+  // These exact bytes already passed end-to-end. A later cold run the site
+  // refuses (401, 403, 429) shows the requester was turned away, which says
+  // nothing new about the strategy; archiving it would discard a proven read.
+  const proven =
+    strategy.runtime_meta?.post_save_validation === 'passed' &&
+    strategy.runtime_meta.post_save_verification?.strategy_digest === proof.strategy_digest;
+  if (proven && !failureStage && (status === 401 || status === 403 || status === 429)) {
+    return {
+      ok: false,
+      classification: 'not_run',
+      status,
+      archived: false,
+      body_preview: bodyPreview,
+      proof,
+      proof_current: true,
+      message:
+        `post_save_validation_inconclusive: the site refused this run of ${capability} with HTTP ${status}. ` +
+        `These exact strategy bytes already passed end-to-end, so the active strategy was kept. Retry later.`,
+    };
+  }
+
+  const statusLabel = failureStage
+    ? 'a failure while evaluating the page expression'
+    : describeFactoryExecutionFailure(classification, status);
   const archived = archivePostSaveValidationTarget(
     proof,
     `post-save validation failed: ${statusLabel}`,
@@ -733,6 +661,7 @@ export async function verifySavedStrategy(
     classification,
     status,
     archived,
+    ...(failureStage ? { failure_stage: failureStage } : {}),
     body_preview: bodyPreview,
     proof,
     proof_current: archived,
@@ -756,6 +685,7 @@ export async function verifyStrategyCandidate(
   args: Record<string, unknown>,
   pool: BrowserPool,
   changelog?: string,
+  identity?: string,
 ): Promise<VerifyStrategyCandidateResult> {
   const candidate = loadStrategyCandidate(ref);
   if (!candidate) {
@@ -792,13 +722,21 @@ export async function verifyStrategyCandidate(
   let body: unknown;
   let finalUrl: string | undefined;
   let classification: FactoryExecutionClassification = 'transport_failure';
+  let failureStage: ExecuteResult['failure_stage'];
   let emptiness: DeclaredCollectionEmptiness | null = null;
   let integrity: CollectionIntegrityFinding[] = [];
   let packageIssues: string[] = [];
   let reachMiss: NavigationReachMiss | null = null;
   let sessionContext: 'fresh' | 'platform_session' = 'fresh';
   try {
-    const run = await runVerification(ref.platform, ref.capability, candidate, args, pool);
+    const run = await runVerification(
+      ref.platform,
+      ref.capability,
+      candidate,
+      args,
+      pool,
+      identity,
+    );
     reachMiss = run.reachMiss;
     sessionContext = run.sessionContext;
     status = run.result.status;
@@ -806,6 +744,7 @@ export async function verifyStrategyCandidate(
     finalUrl = run.result.finalUrl;
     bodyPreview = previewBody(run.result.body);
     classification = run.classification;
+    failureStage = run.result.failure_stage;
     emptiness = run.emptiness;
     integrity = run.integrity;
     packageIssues = run.packageIssues;
@@ -824,6 +763,7 @@ export async function verifyStrategyCandidate(
   }
 
   const evidence = {
+    ...(failureStage ? { failure_stage: failureStage } : {}),
     classification,
     status,
     checked_at_ms: Date.now(),
@@ -891,7 +831,9 @@ export async function verifyStrategyCandidate(
 
   const statusLabel = describeFactoryExecutionFailure(classification, status);
   let message: string;
-  if (reachMiss) {
+  if (failureStage) {
+    message = `strategy_candidate_failed: verification reached page expression evaluation for ${ref.capability}. Inspect the recorded exception and compare the saved document with the discovery example before another visit.`;
+  } else if (reachMiss) {
     // Never reached the page it reads, so nothing here is evidence about the
     // strategy. Same inactive resting place as any other non-promotion, but the
     // agent is told not to go fixing an expression that did not run.
@@ -972,6 +914,7 @@ export async function verifyStrategyCandidate(
     state: 'candidate',
     active: false,
     path: ref.path,
+    ...(failureStage ? { failure_stage: failureStage } : {}),
     body_preview: bodyPreview,
     evidence_digest: storedEvidence.evidence_digest,
     evidence_reviewable: storedEvidence.reviewable,

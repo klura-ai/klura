@@ -96,6 +96,8 @@ export interface Prerequisite {
   // entries are strings (dot-paths into the JSON response, binding the
   // extracted value under the entry's key).
   url?: string;
+  document_url_input?: string;
+  url_path_encoding?: 'segment' | 'lowercase_segment';
   vars?: Record<string, unknown>;
   ttl?: number | null;
   // fetch-extract specific:
@@ -197,8 +199,7 @@ export interface RecordedPathStrategy {
    * Mirrors the `response: {format: 'html', extract: {...}}` shape already used
    * by fetch. Without this field, recorded-path warm execute returns `{ok,
    * url}` and the agent has to read the page itself — useful for mutation
-   * flows, useless for data-extraction ones. See
-   * REFERENCE.md#recorded-path-schema for when to use it.
+   * flows, useless for data-extraction ones.
    */
   response?: ResponseSpec;
   [key: string]: unknown;
@@ -229,6 +230,8 @@ export type RequestStrategy = {
 };
 
 export interface ExecuteResult {
+  /** Runtime-observed stage for a failed single-strategy execution. */
+  failure_stage?: 'page_expression';
   status: number;
   body: unknown;
   /**
@@ -236,9 +239,7 @@ export interface ExecuteResult {
    * for it. Entries come from transport dispatches and browser resource
    * events; response prose and page text never contribute.
    */
-  diagnosticEvidence?: {
-    urls: Array<{ kind: 'request' | 'script'; url: string }>;
-  };
+  diagnosticEvidence?: import('./diagnostic-evidence').ExecutionDiagnosticEvidence;
   // Runtime-owned state for calls whose transport status cannot express what
   // happened. `not_run` proves no request/action was sent. `sent_unconfirmed`
   // proves a write was dispatched but no acknowledgement arrived; callers

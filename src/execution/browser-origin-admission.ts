@@ -12,7 +12,7 @@ export async function navigateWithOriginAdmission(
 ): Promise<void> {
   const permit = await acquireLocalOriginPermit(url, workload);
   try {
-    recordDiagnosticUrl('request', url);
+    recordDiagnosticUrl('request', url, 'GET', 'navigation');
     await driver.navigate(session, url, {
       ...options,
       timeout_ms: localRequestTimeoutMs(),
