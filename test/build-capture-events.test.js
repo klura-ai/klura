@@ -58,6 +58,11 @@ test('reshapes http/ws/nav/form/action into matching CaptureEvent kinds', () => 
       postData: null,
       status: 200,
       responseBody: '{"ok":true}',
+      responseMimeType: 'text/plain',
+      responseBodyFormat: 'text',
+      responseBody_truncated: false,
+      redirectUrl: 'https://build-p/elsewhere?private-value',
+      setCookieNames: ['private-name'],
       timestamp: 1001,
     },
   ];
@@ -79,6 +84,12 @@ test('reshapes http/ws/nav/form/action into matching CaptureEvent kinds', () => 
   const http = events.find((e) => e.kind === 'http_request');
   assert.equal(http.payload.status, 200);
   assert.equal(http.payload.contentType, 'application/json', 'content-type parsed off the header');
+  assert.equal(http.payload.responseMimeType, 'text/plain');
+  assert.equal(http.payload.responseBodyFormat, 'text');
+  assert.equal(http.payload.responseBody_truncated, false);
+  assert.equal(http.payload.redirected, true);
+  assert.equal(http.payload.responseSetCookie, true);
+  assert.doesNotMatch(JSON.stringify(http.payload), /private-value|private-name/);
   assert.equal(http.payload.responseSize, '{"ok":true}'.length);
 });
 
@@ -109,4 +120,33 @@ test('mixed-tier saves fold to the canonical best tier (fetch over page-script)'
   });
   const psMeta = buildCaptureEvents(pageScriptOnly, [], [], [])[0];
   assert.equal(psMeta.payload.outcome, 'page_script_saved');
+});
+
+test('archives shared discovery tasks in declaration order without reassigning requests', () => {
+  const declaredCapabilities = ['search','list','search'].map(capability => ({capability,args:{}}));
+  const [meta, http] = buildCaptureEvents(fakeSession({declaredCapabilities}), [
+    {method:'GET',url:'https://build-p/data',headers:{},postData:null,status:200,responseBody:'head',responseBody_truncated:true}
+  ],[],[]);
+  assert.equal(meta.payload.capability, 'search');
+  assert.deepEqual(meta.payload.declared_capabilities, ['search','list']);
+  assert.equal(http.capability, undefined);
+  assert.equal(http.payload.responseBody_truncated, true);
+  assert.equal(http.payload.responseMimeType, undefined);
+});
+
+test('a driver returning raw subscription keys cannot persist them in HTTP journal events', () => {
+  const key = 'fixture-access-canary';
+  const requests = [{
+    method: 'POST',
+    url: 'https://build-p/search?apiKey=' + key,
+    headers: { 'Ocp-Apim-Subscription-Key': key, 'Content-Type': 'application/json' },
+    postData: { x_api_key: key },
+    responseBody: '<script>catalogSubscriptionKey="' + key + '"</script>',
+    status: 200,
+  }];
+  const events = buildCaptureEvents(fakeSession(), requests, [], []);
+  const { payload } = events.find(event => event.kind === 'http_request');
+  assert.doesNotMatch(JSON.stringify(payload), /fixture-access-canary/);
+  assert.equal(payload.headers['Ocp-Apim-Subscription-Key'], '[REDACTED]');
+  assert.match(payload.responseBody, /catalogSubscriptionKey="\[REDACTED\]"/);
 });

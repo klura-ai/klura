@@ -10,6 +10,7 @@
 // that adapter does the reshape and hands a CaptureEvent[] here.
 
 import fs from 'fs';
+import { indexInterruptedPublicRead } from './public-read-order';
 import {
   type BundleSeenPayload,
   type CapabilityLogbookEntry,
@@ -50,6 +51,7 @@ export function ingestCaptureEvents(
   platform: string,
   sessionId: string,
   events: CaptureEvent[],
+  interrupted = false,
 ): void {
   ensurePlatformDirs(platform);
   ensureSessionDir(platform, sessionId);
@@ -162,7 +164,9 @@ export function ingestCaptureEvents(
   };
 
   const archivePath = sessionArchivePath(platform, sessionId, 'archive');
-  writeTextAtomically(archivePath, JSON.stringify(archive, null, 2));
+  const bytes = JSON.stringify(archive, null, 2);
+  writeTextAtomically(archivePath, bytes);
+  if (interrupted) indexInterruptedPublicRead(archive, bytes);
 
   // Update logbook.
   updateLogbook(platform, (logbook) => {

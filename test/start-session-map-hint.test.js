@@ -98,3 +98,20 @@ test('start_session tracks the actual landing URL after navigation redirects', a
     restore();
   }
 });
+
+test('the MCP host carries its public order into the map session', async () => {
+  const {fakeSession, restore} = patchPoolForFakeBrowser();
+  const {createKluraServer, bridgeServer} = await import('../agent/lib/mcp-bridge.js');
+  let bridge;
+  try {
+    const server = await createKluraServer({allowedToolNames:['start_session'],
+      publicReadOrder:{platform:'radio',capabilities:{search_recordings:['Quartz','tangerine']}}});
+    bridge = await bridgeServer(server);
+    const reply = await bridge.dispatch('start_session',{url:'https://x.example/',graph:'map',platform:'radio'});
+    assert.equal(reply.parsed?.sessionId, fakeSession.id, reply.text);
+    assert.deepEqual(fakeSession.publicReadExamples,{search_recordings:['Quartz','tangerine']});
+  } finally {
+    await bridge?.close();
+    restore();
+  }
+});

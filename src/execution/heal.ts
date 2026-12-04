@@ -30,7 +30,7 @@ export interface HealDriver {
     selector: string,
     value: string,
     opts?: { page?: string; replace?: boolean },
-  ): Promise<void>;
+  ): Promise<unknown>;
   fillEditor(
     session: Session,
     selector: string,

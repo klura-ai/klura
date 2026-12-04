@@ -4,7 +4,7 @@ Every klura session walks one of three named graphs (**discover**, **map**, **ex
 
 Phase transitions are driven by explicit events (agent calls a tool, runtime classifies an outcome) and are owned by a single dispatcher in `runtime/src/phases/state-machine.ts`. **No other module writes `session.phase` or `session.status`** — out-of-band writes are forbidden by code review.
 
-This page is the canonical reference for the phase machine: what each graph contains, what each phase admits, when transitions fire, and how to extend the system. The agent-facing prose lives in `runtime/SKILL.md` (compact) and `runtime/REFERENCE.md#triage` / `#graphs` (full).
+This page is the canonical reference for the phase machine: what each graph contains, what each phase admits, when transitions fire, and how to extend the system. The [authoring instructions](../SKILL.md) introduce the workflow. During a session, tool responses identify the current phase and the next required action.
 
 ## The three graphs
 
@@ -42,6 +42,8 @@ lift   ──[plan_submitted]───────→ triage              (re-pl
 lift   ──[surface_changed]──────→ triage              (un-triaged surface; re-fingerprint)
 lift   ──[resolved_via_save]────→ terminal{closed}
 ```
+
+**Ordered public reads.** When the session belongs to an ordered public read, `save_strategy` called in drive raises `end_drive_unresolved` itself and the save continues in triage. The `end_drive` answer is returned instead only when that call needs the author. A reader Klura derives from the session's retained evidence is exempt from the surface-plan gate, so no `submit_triage_plan` is required for it; a hand-written strategy still needs one. See [discovery.md](discovery.md) §"Saving an ordered public read".
 
 `map` graph:
 
@@ -277,8 +279,7 @@ To add a new graph: create `graphs/<name>.ts` exporting a `Graph` literal, add i
 
 ## Cross-references
 
-- Agent-facing compact reference: `runtime/SKILL.md` §"Sessions move through phases"
-- Agent-facing full reference: `runtime/REFERENCE.md#triage-phase`
+- [Authoring instructions](../SKILL.md#explicit-authoring-only)
 - Per-call lifecycle (end_drive→end_drive teardown): `runtime/docs/run-lifecycle.md`
 - Audit composition pattern (where `surfaceTriageMissingDetector` plugs in): `runtime/docs/gates.md`
 - Checkpoint family (`triage_plan` is a kind here): `runtime/docs/checkpoints.md`

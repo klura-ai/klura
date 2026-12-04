@@ -31,6 +31,7 @@ import {
   releaseProfileLease,
 } from './profile-lock';
 import { writeTextUnderFileLock } from '../utils/owner-file-lock';
+import { redactCredentialUrl, redactCredentialValue } from '../gate/credential-secrets';
 import type { InterceptedRequest, LoadedScript } from './types/network';
 import type { WebSocketFrame, WebSocketFrameStream } from './types/websocket';
 import type {
@@ -42,6 +43,7 @@ import type {
   SubPage,
   SubPagesListener,
 } from './types/session';
+import { startIsolatedChrome } from './isolated-chrome';
 import { attachCdpNetworkCapture, getInterceptedFromSink } from './cdp-network-capture';
 import { hasOpenSocket, sendOnLiveSocket } from './cdp-websocket-capture';
 import { parseStack } from '../response/stack-parse';
@@ -742,6 +744,8 @@ function stripNthSuffix(selector: string): string {
 const MAIN_PAGE = 'main' as const;
 const sessionPages = new WeakMap<Session, Map<string, Page>>();
 const sessionContexts = new WeakMap<Session, BrowserContext>();
+/** Sessions whose page already bypasses the HTTP cache. */
+const uncachedSessions = new WeakSet<Session>();
 
 // Per-session init-script tracking. Playwright's `addInitScript` does not
 // expose a removal API, so removal is best-effort: the wrapper checks a
@@ -952,14 +956,18 @@ export class PlaywrightDriver extends BrowserDriver {
     const cfg = this.connect;
     if (!cfg?.enabled) throw new Error('_connectBrowser called without connect.enabled');
 
-    if (cfg.mode === 'attach') {
-      const endpoint = cfg.endpoint;
+    if (cfg.mode === 'attach' || cfg.mode === 'isolated') {
+      const endpoint =
+        cfg.mode === 'isolated' ? await startIsolatedChrome(getKluraHome()) : cfg.endpoint;
       if (!endpoint) {
         throw new Error(
           "connect mode 'attach' requires pool.connect.endpoint (e.g. http://localhost:9222)",
         );
       }
-      const browser = await defaultChromium.connectOverCDP(endpoint);
+      const browser =
+        cfg.mode === 'isolated'
+          ? await connectOverCdpWithRetry(endpoint, 20000)
+          : await defaultChromium.connectOverCDP(endpoint);
       if (process.env.KLURA_VERBOSE) console.warn(`[klura] connect: attached to ${endpoint}`);
       browser.on('disconnected', () => {
         if (this._browser === browser) this._browser = null;
@@ -1263,6 +1271,8 @@ export class PlaywrightDriver extends BrowserDriver {
       if (!session.wsFrames) session.wsFrames = [];
       const buffer = session.wsFrames;
       const pushFrame = (frame: WebSocketFrame): void => {
+        frame.url = redactCredentialUrl(frame.url);
+        frame.payload = String(redactCredentialValue(frame.payload));
         buffer.push(frame);
         // Per-session cap overrides the driver default when set. The runtime
         // bumps it when a complex-envelope advisory fires so RE probe activity
@@ -1895,6 +1905,17 @@ export class PlaywrightDriver extends BrowserDriver {
         cdp as unknown as Parameters<typeof attachCdpNetworkCapture>[0],
         session.intercepted as Parameters<typeof attachCdpNetworkCapture>[1],
         extras.loadedScripts,
+        (url) =>
+          Boolean(
+            session.publicReadOrderKey &&
+            session.publicReadOrderOrigin &&
+            session.graph === 'discover' &&
+            (!session.identity || session.identity === 'default') &&
+            !session.originBlockedObservations?.length &&
+            url === page.url() &&
+            url.startsWith(session.publicReadOrderOrigin + '/') &&
+            url.startsWith('https://'),
+          ),
       );
     } catch {
       // Network.enable or CDP session creation failed — the session still
@@ -2208,6 +2229,36 @@ export class PlaywrightDriver extends BrowserDriver {
     await this.destroySession(shell);
   }
 
+  override async clearHostCookies(session: Session, host: string): Promise<void> {
+    const context = sessionContexts.get(session);
+    if (!context) return;
+    const escaped = host
+      .toLowerCase()
+      .replace(/^www\./, '')
+      .replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Leave the open page first: its scripts (a consent manager, analytics)
+    // write cookies back while it unloads, after the jar was emptied.
+    try {
+      const page = this._page(session);
+      if (/^https?:/.test(page.url())) await page.goto('about:blank');
+    } catch {
+      // The clear below still runs; the capture is judged at save time.
+    }
+    await context.clearCookies({ domain: new RegExp('^\\.?(?:.+\\.)?' + escaped + '$', 'i') });
+    // A document answered from the HTTP cache has no request headers to
+    // confirm, so it would stay unconfirmed however often it is reopened.
+    try {
+      const extras = getExtras(session);
+      if (uncachedSessions.has(session)) return;
+      const cdp = extras.networkCdp ?? (await context.newCDPSession(this._page(session)));
+      await cdp.send('Network.enable');
+      await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
+      uncachedSessions.add(session);
+    } catch {
+      // Best effort: without it the capture is judged at save time as before.
+    }
+  }
+
   async navigate(
     session: Session,
     url: string,
@@ -2284,48 +2335,59 @@ export class PlaywrightDriver extends BrowserDriver {
     session: Session,
     selector: string,
     opts?: PageOpts,
-  ): Promise<{ name?: string } | undefined> {
+  ): Promise<{ name?: string; textFormSubmit?: true } | undefined> {
     const locator = resolveLocator(this._page(session, opts?.page), selector);
-    // Capture the element's accessible name before the click fires. Short
-    // timeout + catch(): if the element isn't resolvable fast, we fall
-    // through to the click itself (which has a longer await-resolve).
-    // Name resolution order matches WAI-ARIA a11y-name computation in the
-    // common cases: explicit aria-label → visible text → title → placeholder.
-    let name: string | null;
-    try {
-      /* eslint-disable
-         @typescript-eslint/no-explicit-any,
-         @typescript-eslint/no-unsafe-assignment,
-         @typescript-eslint/no-unsafe-member-access,
-         @typescript-eslint/no-unsafe-call,
-         @typescript-eslint/no-unsafe-return */
-      name = await locator.evaluate(
-        (el: any): string | null => {
-          const ariaLabel = el.getAttribute?.('aria-label');
-          if (typeof ariaLabel === 'string' && ariaLabel.trim().length > 0) return ariaLabel.trim();
-          const text = el.textContent;
-          if (typeof text === 'string' && text.trim().length > 0) return text.trim();
-          const title = el.getAttribute?.('title');
-          if (typeof title === 'string' && title.trim().length > 0) return title.trim();
-          if (typeof el.placeholder === 'string' && el.placeholder.trim().length > 0) {
-            return el.placeholder.trim();
-          }
-          return null;
+    // Read the label and submit semantics in the same pre-click snapshot.
+    // A neutral submit on a text form does not label a choice of value.
+    const target = await locator
+      .evaluate(
+        (element: unknown) => {
+          // DOM types are unavailable in the Node build. This runs in the page.
+          type Control = {
+            type?: string;
+            tagName?: string;
+            disabled?: boolean;
+            readOnly?: boolean;
+          };
+          const el = element as Control & {
+            name?: string;
+            textContent?: string;
+            form?: { elements: ArrayLike<Control> };
+            getAttribute(name: string): string | null;
+          };
+          const name = [
+            el.getAttribute('aria-label'),
+            el.textContent,
+            el.getAttribute('title'),
+            el.getAttribute('placeholder'),
+          ]
+            .map((value) => value?.trim())
+            .find(Boolean);
+          const textFormSubmit =
+            el.type === 'submit' &&
+            !el.name &&
+            !!el.form &&
+            Array.from(el.form.elements).some(
+              (control) =>
+                !control.disabled &&
+                !control.readOnly &&
+                (control.tagName === 'TEXTAREA' ||
+                  (control.tagName === 'INPUT' &&
+                    ['text', 'search', 'url', 'email', 'tel', 'number'].includes(
+                      control.type ?? '',
+                    ))),
+            );
+          return {
+            ...(name ? { name } : {}),
+            ...(textFormSubmit ? { textFormSubmit: true as const } : {}),
+          };
         },
         undefined,
         { timeout: 500 },
-      );
-      /* eslint-enable
-         @typescript-eslint/no-explicit-any,
-         @typescript-eslint/no-unsafe-assignment,
-         @typescript-eslint/no-unsafe-member-access,
-         @typescript-eslint/no-unsafe-call,
-         @typescript-eslint/no-unsafe-return */
-    } catch {
-      name = null;
-    }
+      )
+      .catch(() => undefined);
     await locator.click({ timeout: 5000 });
-    return name ? { name } : undefined;
+    return target && Object.keys(target).length ? target : undefined;
   }
 
   async type(
@@ -2333,7 +2395,7 @@ export class PlaywrightDriver extends BrowserDriver {
     selector: string,
     text: string,
     opts?: { replace?: boolean } & PageOpts,
-  ): Promise<void> {
+  ): Promise<'appended' | undefined> {
     const locator = resolveLocator(this._page(session, opts?.page), selector);
     if (opts?.replace) {
       // Explicit clear-and-fill — form corrections, password resets.
@@ -2367,6 +2429,7 @@ export class PlaywrightDriver extends BrowserDriver {
     await locator.focus({ timeout: 5000 });
     await locator.press('End', { timeout: 5000 });
     await locator.pressSequentially(text, { delay: 0, timeout: 10_000 });
+    return 'appended';
   }
 
   async fillEditor(
@@ -2876,29 +2939,36 @@ export class PlaywrightDriver extends BrowserDriver {
     needle: string,
     limit = 20,
     opts?: PageOpts,
-  ): Promise<Array<{ selector: string; attr?: string; value: string }>> {
+  ): Promise<Array<{ selector: string; attr?: string; value: string; disabled?: boolean }>> {
     // The closure body runs in Chromium's context via page.evaluate, where
     // `document` / Element / Attr are native globals. tsconfig deliberately
     // excludes the DOM lib (this is a node project), so we pass the
     // browser-side function as a string and keep the TypeScript boundary narrow
-    // at { needle, limit } → Array<{ selector, attr?, value }>.
+    // at { needle, limit } → matching elements.
     return await withPageOpTimeout(
       this._page(session, opts?.page).evaluate(
         `((needle, limit) => {
         const out = [];
         const truncate = (s) => s.length > 200 ? s.slice(0, 200) + '…' : s;
         const buildSelector = (el) => {
-          const tag = el.tagName.toLowerCase();
+          const tag = CSS.escape(el.tagName.toLowerCase());
           const nm = el.getAttribute('name');
-          if (nm && (tag === 'meta' || tag === 'input')) return tag + '[name="' + nm + '"]';
+          if (nm && (tag === 'meta' || tag === 'input')) return tag + '[name="' + CSS.escape(nm) + '"]';
           const id = el.getAttribute('id');
-          if (id) return '#' + id;
+          if (id) return '#' + CSS.escape(id);
           for (const a of Array.from(el.attributes)) {
             if (a.name.startsWith('data-') && a.value.length < 80) {
-              return tag + '[' + a.name + '="' + a.value + '"]';
+              return tag + '[' + CSS.escape(a.name) + '="' + CSS.escape(a.value) + '"]';
             }
           }
           return tag;
+        };
+        const isDisabled = (el) => {
+          // :disabled follows HTML fieldset and first-legend inheritance. Match inner
+          // text on the control too, without treating a whole disabled fieldset as inert.
+          if (el.matches(':disabled') || el.closest('button:disabled, input:disabled, select:disabled, textarea:disabled, optgroup:disabled, option:disabled')) return true;
+          const aria = el.closest('[aria-disabled="true" i], [aria-disabled="false" i]');
+          return aria?.getAttribute('aria-disabled').toLowerCase() === 'true';
         };
         const nodes = Array.from(document.querySelectorAll('*'));
         for (const el of nodes) {
@@ -2906,14 +2976,14 @@ export class PlaywrightDriver extends BrowserDriver {
           let attrHit = false;
           for (const attr of Array.from(el.attributes)) {
             if (attr.value.includes(needle)) {
-              out.push({ selector: buildSelector(el), attr: attr.name, value: truncate(attr.value) });
+              out.push({ selector: buildSelector(el), attr: attr.name, value: truncate(attr.value), disabled: isDisabled(el) });
               attrHit = true;
               break;
             }
           }
           if (attrHit) continue;
           if (el.children.length === 0 && el.textContent && el.textContent.includes(needle)) {
-            out.push({ selector: buildSelector(el), value: truncate(el.textContent.trim()) });
+            out.push({ selector: buildSelector(el), value: truncate(el.textContent.trim()), disabled: isDisabled(el) });
           }
         }
         return out;
@@ -3063,6 +3133,7 @@ export class PlaywrightDriver extends BrowserDriver {
     expression: string,
     options: {
       timeoutMs: number;
+      diagnosticScriptLabel?: string;
       args?: Record<string, unknown>;
       frame?: string;
     } & PageOpts,
@@ -3085,10 +3156,12 @@ export class PlaywrightDriver extends BrowserDriver {
       async ({
         expr,
         blockBody,
+        label,
         args,
       }: {
         expr: string;
         blockBody: boolean;
+        label?: string;
         args: Record<string, unknown> | undefined;
       }) => {
         const globalAny = globalThis as unknown as {
@@ -3097,10 +3170,19 @@ export class PlaywrightDriver extends BrowserDriver {
         const body = blockBody
           ? `return (async () => { ${expr} })();`
           : `return (async () => (${expr}))();`;
-        const runner = new globalAny.Function('args', body);
+        const markedBody =
+          label && /^klura-verify-[a-f0-9-]{36}\.js$/.test(label)
+            ? `${body}\n//# sourceURL=${label}`
+            : body;
+        const runner = new globalAny.Function('args', markedBody);
         return await (runner(args) as Promise<unknown>);
       },
-      { expr: expression, blockBody: useBlockBody, args: options.args },
+      {
+        expr: expression,
+        blockBody: useBlockBody,
+        args: options.args,
+        label: options.diagnosticScriptLabel,
+      },
     );
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
@@ -3405,6 +3487,38 @@ export class PlaywrightDriver extends BrowserDriver {
 
   async getAccessibilityTree(session: Session, opts?: PageOpts): Promise<string> {
     const page = this._page(session, opts?.page);
+    // Native accessibility snapshots may include the current value of an
+    // editable control. If a credential input is present (or cannot be
+    // inspected), use the inert serializer, which records names/roles but
+    // never reads input.value.
+    const credentialInputPresent = await page
+      .locator('input[type="password"]')
+      .count()
+      .then((count) => count > 0)
+      .catch(() => true);
+    if (credentialInputPresent) {
+      try {
+        const html = await this.getPageHtml(session, opts);
+        const tree = await this.htmlToAriaLikeTree(session, html);
+        session.accessibilitySnapshot = {
+          source: 'static_dom',
+          at: Date.now(),
+          warning:
+            'A password input is present; klura used an inert DOM snapshot so live credential values are not exposed.',
+        };
+        return tree;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        session.accessibilitySnapshot = {
+          source: 'unavailable',
+          at: Date.now(),
+          warning: `A password input is present and the credential-safe DOM snapshot failed: ${message}`,
+        };
+        throw new Error(`get_accessibility_tree: ${session.accessibilitySnapshot.warning}`, {
+          cause: error,
+        });
+      }
+    }
     try {
       const tree = await withPageOpTimeout(
         page.locator(':root').ariaSnapshot(),
@@ -3673,8 +3787,24 @@ export class PlaywrightDriver extends BrowserDriver {
     await withPageOpTimeout(page.mouse.wheel(dx, dy), 'scroll:wheel');
   }
 
-  viewportSize(session: Session): { width: number; height: number } {
-    return this._page(session).viewportSize() ?? { width: 1280, height: 720 };
+  async viewportSize(
+    session: Session,
+    opts?: PageOpts,
+  ): Promise<{ width: number; height: number }> {
+    const page = this._page(session, opts?.page);
+    if (!opts?.page || opts.page === MAIN_PAGE) {
+      return page.viewportSize() ?? { width: 1280, height: 720 };
+    }
+    return await withPageOpTimeout(
+      page.evaluate(() => {
+        const { innerWidth, innerHeight } = globalThis as unknown as {
+          innerWidth: number;
+          innerHeight: number;
+        };
+        return { width: innerWidth, height: innerHeight };
+      }),
+      'popup_viewport_size',
+    );
   }
 
   async setViewport(session: Session, width: number, height: number): Promise<void> {
@@ -3727,9 +3857,9 @@ export class PlaywrightDriver extends BrowserDriver {
       ws.on('framereceived', (data: { payload: string | Buffer }) => {
         try {
           onFrame({
-            url,
+            url: redactCredentialUrl(url),
             direction: 'received',
-            payload: data.payload.toString(),
+            payload: String(redactCredentialValue(data.payload.toString())),
             timestamp: Date.now(),
           });
         } catch {
@@ -3739,9 +3869,9 @@ export class PlaywrightDriver extends BrowserDriver {
       ws.on('framesent', (data: { payload: string | Buffer }) => {
         try {
           onFrame({
-            url,
+            url: redactCredentialUrl(url),
             direction: 'sent',
-            payload: data.payload.toString(),
+            payload: String(redactCredentialValue(data.payload.toString())),
             timestamp: Date.now(),
           });
         } catch {

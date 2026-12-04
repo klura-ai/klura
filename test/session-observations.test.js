@@ -11,9 +11,26 @@ const {
   clearForSession,
   _resetForTests,
   deriveLinkUrlObservations,
+  datedListingHint,
   harvestLinkUrlObservations,
   getAllParamObservations,
 } = await import('../dist/response/session-observations.js');
+
+test('dated listing hints count visible complete links and contain no site values', () => {
+  const origin = 'https://events.example.test', url = origin+'/calendar';
+  const card = href => '<a href="'+href+'"><h3>Private-looking label</h3><time datetime="2027-06-15"></time></a>';
+  const doc = {url,isNavigation:true,method:'GET',status:200,responseMimeType:'text/html',
+    responseBodyFormat:'text',documentCredentialHeaders:'absent',responseBody_truncated:true,
+    responseBody:card('/a')+card('/b')+card('/c')+card('/a')+'<div hidden>'+card('/d')+'</div>'+
+      card('https://external.example/x')+card('/incomplete').replace('</a>','')};
+  const hint=datedListingHint([doc],url,origin);
+  assert.equal(hint.distinct_links,3);
+  assert.ok(!JSON.stringify(hint).includes('Private-looking'));
+  for (const bad of [{status:403},{documentCredentialHeaders:'present'},{responseBody:card('/one')}]) {
+    assert.equal(datedListingHint([doc,{...doc,...bad}],url,origin),undefined);
+  }
+  assert.equal(datedListingHint([doc],url,'https://other.example'),undefined);
+});
 
 function candidate(overrides = {}) {
   return {
@@ -263,4 +280,102 @@ test('harvestLinkUrlObservations: page_link + url_variance for same value both k
   assert.equal(cat.length, 2);
   assert.ok(cat.every((o) => o.source.kind === 'page_link'));
   clearForSession(sid);
+});
+
+test('ordered anonymous examples surface matching labelled links from the whole page', async () => {
+  const { matchingPublicOrderLinks } = await import('../dist/response/session-observations.js');
+  const origin = 'https://directory.test';
+  const links = [
+    ['Uppsala', 'https://other.test/stores'],
+    ['Uppsala', 'https://user@directory.test/private'],
+    ['Uppsala', '/store?x-api-key=private'],
+    ['Uppsala', '/store#route?access_token=private'],
+    ['Uppsala', 'blob:https://directory.test/public'],
+    ['Uppsalavägen', '/wrong-word'],
+    ['Uppsala Centrum', '/centre'],
+    ['Uppsala Centrum', '/centre'],
+    ['Uppsala Nord', '/north'],
+    ['Umeå', '/umea'],
+  ];
+  const tree = links.map(([label, url]) => '- link "' + label + '":\n  - /url: ' + url).join('\n');
+  const inputs = [{town:'uppsala'}, {town:'Umeå'}];
+  assert.deepStrictEqual(matchingPublicOrderLinks(tree, origin + '/stores', origin, inputs), [
+    {example_index:0, label:'Uppsala Centrum', url:origin + '/centre'},
+    {example_index:0, label:'Uppsala Nord', url:origin + '/north'},
+    {example_index:1, label:'Umeå', url:origin + '/umea'},
+  ]);
+  assert.deepStrictEqual(matchingPublicOrderLinks(tree, 'https://other.test', origin, inputs), []);
+  assert.deepStrictEqual(matchingPublicOrderLinks(tree, origin, origin, [{password:'Uppsala'}]), []);
+});
+
+test('archived navigation hints only use complete public links within the original origin', async () => {
+  const { matchingArchivedOrderLinks } = await import('../dist/response/session-observations.js');
+  const origin = 'https://directory.test';
+  const row = {url:origin+'/stores/',responseMimeType:'text/html',responseBodyFormat:'text',responseBody_truncated:true,
+    responseBody:'<base href="/se/"><a href="north">North <b>Shop</b></a><div hidden><a href="hidden">North</a></div>' +
+      '<a href="https://other.test/x">North</a><a href="?api_key=fixture">North</a><a href="cut">North'};
+  const examples = [{town:'north'}];
+  assert.deepStrictEqual(matchingArchivedOrderLinks(row,origin,examples), [
+    {example_index:0,label:'North Shop',url:origin+'/se/north',markup:'in_source'},
+    {example_index:0,label:'North',url:origin+'/se/hidden',markup:'hidden_in_source'},
+  ]);
+  assert.deepStrictEqual(matchingArchivedOrderLinks({...row,responseMimeType:'application/json'},origin,examples),[]);
+  assert.deepStrictEqual(matchingArchivedOrderLinks({...row,url:'https://other.test/stores'},origin,examples),[]);
+});
+
+test('archived link lookup can select an exact results page without mixing other inputs', async () => {
+  const {savedOrderLinkHints}=await import('../dist/response/session-observations.js');
+  const origin='https://news.example', startUrl=origin+'/', resultsUrl=origin+'/search?q=Swift';
+  const document=(url,body)=>({url,responseMimeType:'text/html',responseBodyFormat:'text',responseBody:body});
+  const order={origin,startUrl,capability:'search',examples:{search:[{q:'Swift'}]},captures:()=>[
+    document(startUrl,'<a href="/about">About us</a>'),
+    document(resultsUrl,'<a href="/story">Swift wins an award</a>'),
+  ]};
+  assert.deepEqual(savedOrderLinkHints(order),[]);
+  assert.deepEqual(savedOrderLinkHints(order,resultsUrl).map(row=>row.url),[origin+'/story']);
+  assert.throws(()=>savedOrderLinkHints(order,origin+'/search?q=Other'),/No recorded public document/);
+});
+
+test('resuming a search surfaces complete first-party anchors with their actual source, bounded across examples',async()=>{
+  const {savedOrderResumeLinks}=await import('../dist/response/session-observations.js');
+  const origin='https://news.example', startUrl=origin+'/';
+  const doc=(url,body)=>({url,responseMimeType:'text/html',responseBodyFormat:'text',responseBody:body,responseBody_truncated:true});
+  const order={origin,startUrl,capability:'search',examples:{search:[{query:'Taylor'},{query:'Dolly'}]},captures:()=>[
+    doc(startUrl,'<a href="/item">Taylor same item</a>'),
+    doc(origin+'/search?name=Dolly','<a href="/album">Dolly album</a>'),
+    doc(origin+'/search?name=Taylor','<a href="/item">Taylor same item</a><a href="/top">Taylor headline</a><a href="/partial">Taylor unfinished'),
+  ]};
+  const earlier = order.captures();
+  let snapshots = 0;
+  order.captures = () => {
+    snapshots++;
+    return [...earlier, doc(origin+'/top','<h1>Taylor headline</h1>'), ...Array.from({length:8},(_,i)=>doc(origin+'/more/'+i,'<p>Details</p>'))];
+  };
+  assert.deepEqual(savedOrderResumeLinks(order).map(({example_index,url,document_url})=>[example_index,url,document_url]),[
+    [0,origin+'/item',origin+'/search?name=Taylor'], [1,origin+'/album',origin+'/search?name=Dolly'], [0,origin+'/top',origin+'/search?name=Taylor'],
+  ]);
+  assert.equal(savedOrderResumeLinks(order).find(link=>link.url===origin+'/top').detail_capture,'clipped');
+  assert.equal(savedOrderResumeLinks(order)[0].detail_capture,undefined);
+  assert.equal(snapshots,1);
+});
+
+test('legacy clipped HTML only contributes anchors whose closing tag was recorded',async()=>{
+  const {matchingArchivedOrderLinks}=await import('../dist/response/session-observations.js');
+  const origin='https://news.example';
+  const doc={url:origin+'/',responseMimeType:'text/html',responseBodyFormat:'text',
+    responseBody:'<a href="/good">Dolly live</a><a href="/cut">Dolly new\n…[responseBody clipped at 60 bytes; original was 100]'};
+  assert.deepEqual(matchingArchivedOrderLinks(doc,origin,[{q:'Dolly'}]).map(link=>link.url),[origin+'/good']);
+});
+
+test('archived directory links expose a repeated row selector without its attribute values', async () => {
+  const { matchingArchivedOrderLinks } = await import('../dist/response/session-observations.js');
+  const origin = 'https://directory.example';
+  const rows = '<li data-api-key="dummy-a" data-id="private-source-a"><a href="/a">North</a></li>'+
+    '<li data-api-key="dummy-b" data-id="private-source-b"><a href="/b">South</a></li>';
+  const doc = {url:origin+'/stores',responseMimeType:'text/html',responseBodyFormat:'text',responseBody:'<ul>'+rows+'</ul>'};
+  const links = matchingArchivedOrderLinks(doc,origin,[{town:'North'},{town:'South'}]);
+  assert.deepEqual(links.map(r=>r.row_selector_hint),['li[data-id]','li[data-id]']);
+  assert.doesNotMatch(JSON.stringify(links),/dummy-|private-source|api-key/);
+  const singleton = {...doc,responseBody:'<li data-id="private-source-a"><a href="/a">North</a></li>'};
+  assert.equal(matchingArchivedOrderLinks(singleton,origin,[{town:'North'}])[0].row_selector_hint,undefined);
 });

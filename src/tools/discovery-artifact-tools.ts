@@ -1,4 +1,6 @@
 import { pool } from '../runtime-state';
+import { currentPhase } from '../phases/registry';
+import { draftForNote, readDrafts } from '../working-dir/read-draft';
 import { wrapAgentExpression } from '../response/js-eval-wrapper';
 import { recordObservedCapability as recordObservedCapabilityLogbook } from '../working-dir/logbook';
 import {
@@ -371,12 +373,18 @@ export async function saveVerifiedExpression(
 export interface GetDiscoveryArtifactFieldArgs {
   platform: string;
   capability: string;
-  field: 'tool_call_trace' | 'observations' | 'resume_pointers' | 'recommended_next_steps';
+  field:
+    | 'tool_call_trace'
+    | 'observations'
+    | 'resume_pointers'
+    | 'recommended_next_steps'
+    | 'read_drafts';
 }
 
 /**
  * Fetch one named field from the on-disk discovery artifact when `list_platform_skills`
  * / `start_session` / `execute` elided it with an `_elided_fields` marker.
+ * Use `read_drafts` for exact public preview source retained before an interruption.
  * Mirrors `get_network_log {full: true}`: default responses stay inside the MCP
  * budget, agent opts into detail on demand.
  */
@@ -387,6 +395,8 @@ export function getDiscoveryArtifactField(args: GetDiscoveryArtifactFieldArgs): 
   if (!args.platform || !args.capability) {
     throw new Error('platform, capability, and field are required');
   }
+  if (args.field === 'read_drafts')
+    return { field: args.field, value: readDrafts(args.platform, args.capability) };
   const artifact: DiscoveryArtifact | null = readArtifactFromDisk(args.platform, args.capability);
   if (!artifact) {
     throw new Error(`no discovery artifact on disk for ${args.platform}:${args.capability}`);
@@ -426,7 +436,7 @@ export const TOOL_DEFS: ToolDef[] = [
             'other',
           ],
           description:
-            'Descriptive category. `function_hint`: "the encoder appears to be at window.X.Y". `module_path`: webpack/require path confirmed. `field_rotation`: how a session-scoped field changes per send. `byte_layout`: wire-format breakdown. `verified_expression`: a string-form note about an expression that worked (pair with `save_verified_expression` for the runnable form). `open_question`: something you didn\'t have time to confirm. `other`: catch-all.',
+            'Descriptive category. `function_hint`: "the encoder appears to be at window.X.Y". `module_path`: webpack/require path confirmed. `field_rotation`: how a session-scoped field changes per send. `byte_layout`: wire-format breakdown. `verified_expression`: a note about an expression that worked. On the same public discovery page its latest record-list preview can also be retained as a private read draft. `open_question`: something you didn\'t have time to confirm. `other`: catch-all.',
         },
         body: {
           type: 'string',
@@ -441,14 +451,36 @@ export const TOOL_DEFS: ToolDef[] = [
       },
       required: ['session_id', 'capability', 'kind', 'body'],
     },
-    handler: (args: any) =>
-      addDiscoveryNote({
-        session_id: args.session_id,
-        capability: args.capability,
-        kind: args.kind,
-        body: args.body,
-        verified: args.verified,
-      }),
+    handler: async (raw) => {
+      const args = raw as AddDiscoveryNoteArgs;
+      const note = addDiscoveryNote(args);
+      if (args.kind !== 'verified_expression' || args.verified === false) return note;
+      const session = pool.getSession(args.session_id);
+      try {
+        const draft = await draftForNote(session, args.capability, () =>
+          pool.driverFor(session.id).getUrl(session),
+        );
+        if (!draft) return note;
+        const phase = currentPhase(session);
+        return {
+          ...note,
+          read_draft: draft,
+          phase,
+          ...(phase === 'drive' && {
+            next_step:
+              'If discovery covers the requested inputs, call end_drive now. Follow the returned phase before submitting a strategy.',
+          }),
+          ...(phase === 'triage' && {
+            next_step: 'Submit the triage plan using the retained observations.',
+          }),
+        };
+      } catch {
+        return {
+          ...note,
+          read_draft_error: 'The note was kept. The preview source could not be retained.',
+        };
+      }
+    },
   },
 
   {
@@ -551,7 +583,7 @@ export const TOOL_DEFS: ToolDef[] = [
     name: TOOL_NAMES.getDiscoveryArtifactField,
     phasePolicy: { category: 'universal' },
     description:
-      'Fetch a single named field from an on-disk discovery artifact when `list_platform_skills` / `start_session` / `execute` elided it due to the MCP output budget. Check the `_elided_fields` marker on the inlined artifact to see which fields to request via this tool. Mirrors `get_network_log {full: true}`: default responses stay inside the budget, you opt into detail on demand. `field` is one of: `tool_call_trace`, `observations`, `resume_pointers`, `recommended_next_steps`.',
+      'Fetch a single named field from an on-disk discovery artifact when `list_platform_skills` / `start_session` / `execute` elided it due to the MCP output budget. Check the `_elided_fields` marker on the inlined artifact to see which fields to request via this tool. Use `read_drafts` for exact public preview source retained before an interruption. Mirrors `get_network_log {full: true}`: default responses stay inside the budget, you opt into detail on demand. `field` is one of: `tool_call_trace`, `observations`, `resume_pointers`, `recommended_next_steps`, `read_drafts`.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -559,7 +591,13 @@ export const TOOL_DEFS: ToolDef[] = [
         capability: { type: 'string' },
         field: {
           type: 'string',
-          enum: ['tool_call_trace', 'observations', 'resume_pointers', 'recommended_next_steps'],
+          enum: [
+            'tool_call_trace',
+            'observations',
+            'resume_pointers',
+            'recommended_next_steps',
+            'read_drafts',
+          ],
         },
       },
       required: ['platform', 'capability', 'field'],

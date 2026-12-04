@@ -180,7 +180,7 @@ export abstract class BrowserDriver {
     session: Session,
     selector: string,
     opts?: PageOpts,
-  ): Promise<{ name?: string } | undefined>;
+  ): Promise<{ name?: string; textFormSubmit?: true } | undefined>;
   /**
    * Type `text` into the element resolved by `selector`.
    *
@@ -197,7 +197,7 @@ export abstract class BrowserDriver {
     selector: string,
     text: string,
     opts?: { replace?: boolean } & PageOpts,
-  ): Promise<void>;
+  ): Promise<'appended' | undefined>;
   abstract select(
     session: Session,
     selector: string,
@@ -279,7 +279,7 @@ export abstract class BrowserDriver {
     needle: string,
     limit?: number,
     opts?: PageOpts,
-  ): Promise<Array<{ selector: string; attr?: string; value: string }>>;
+  ): Promise<Array<{ selector: string; attr?: string; value: string; disabled?: boolean }>>;
 
   /**
    * Run a fetch() from inside the page context so the browser's cookies, sec-*
@@ -383,6 +383,7 @@ export abstract class BrowserDriver {
     expression: string,
     options: {
       timeoutMs: number;
+      diagnosticScriptLabel?: string;
       args?: Record<string, unknown>;
       frame?: string;
     } & PageOpts,
@@ -527,6 +528,16 @@ export abstract class BrowserDriver {
    * drivers that want custom behavior (e.g. remote driver proxying to a
    * different buffer) can override.
    */
+  /**
+   * Drop the session's cookies for one host and its subdomains, so the next
+   * document request to it carries no site state and is answered by the site
+   * rather than the HTTP cache. Drivers without a cookie jar of their own keep
+   * the default no-op.
+   */
+  clearHostCookies(_session: Session, _host: string): Promise<void> {
+    return Promise.resolve();
+  }
+
   getInterceptedWebSocketFrames(session: Session): Promise<WebSocketFrame[]> {
     return Promise.resolve(session.wsFrames ?? []);
   }
@@ -759,7 +770,10 @@ export abstract class BrowserDriver {
     deltaY: number,
     opts?: PageOpts,
   ): Promise<void>;
-  abstract viewportSize(session: Session): { width: number; height: number };
+  abstract viewportSize(
+    session: Session,
+    opts?: PageOpts,
+  ): { width: number; height: number } | Promise<{ width: number; height: number }>;
 
   /**
    * Resize the session's browser viewport to the given dimensions. Used by the

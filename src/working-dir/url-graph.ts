@@ -59,7 +59,7 @@ function looksSessionIsh(name: string, value: string): boolean {
  * Invalid inputs are returned verbatim — the graph stores whatever string the
  * capture emitted; callers shouldn't crash because of a malformed URL.
  */
-export function normalizeUrlForGraph(url: string): string {
+export function normalizeUrlForGraph(url: string, preserveTrailingSlash = false): string {
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -71,7 +71,7 @@ export function normalizeUrlForGraph(url: string): string {
   const host = parsed.host.toLowerCase();
 
   let pathname = parsed.pathname;
-  if (pathname.length > 1 && pathname.endsWith('/')) {
+  if (!preserveTrailingSlash && pathname.length > 1 && pathname.endsWith('/')) {
     pathname = pathname.slice(0, -1);
   }
 
@@ -142,6 +142,11 @@ export function foldNavigationsIntoUrlGraph(
       if (iso > node.last_visited) node.last_visited = iso;
       if (iso < node.first_visited) node.first_visited = iso;
       if (nav.title && !node.title) node.title = nav.title;
+    }
+    if (iso === node.last_visited) {
+      const observed = normalizeUrlForGraph(nav.url, true);
+      if (observed !== normalized) node.observed_url = observed;
+      else delete node.observed_url;
     }
     if (!seenInSession.has(normalized)) {
       node.session_count += 1;

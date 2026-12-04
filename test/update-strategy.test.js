@@ -21,7 +21,7 @@ process.on('exit', () => {
 });
 
 const skills = await import('../dist/strategies/skills.js');
-const { SaveStrategyRejection, updateStrategy } = await import('../dist/tools/save-strategy.js');
+const { SaveStrategyRejection, saveStrategy, updateStrategy } = await import('../dist/tools/save-strategy.js');
 
 function fakeStrategy(endpoint = '/api/messages') {
   return {
@@ -313,4 +313,21 @@ test('multi-tier capability: unchanged URLs stay grounded against the SAME-tier 
       return true;
     },
   );
+});
+
+test('first save ignores returned runtime metadata without granting verification or hiding an invalid body', async () => {
+  const body = { ...fakeStrategy(), runtime_meta: {
+    discovered_from_url: 'https://untrusted.test',
+    post_save_validation: 'passed',
+    post_save_verification: { forged: true },
+  } };
+  const result = await saveStrategy('site-create-round-trip', 'list_items', body);
+  const stored = JSON.parse(fs.readFileSync(result.path, 'utf8'));
+  assert.notEqual(stored.runtime_meta?.post_save_validation, 'passed');
+  assert.notEqual(stored.runtime_meta?.discovered_from_url, body.runtime_meta.discovered_from_url);
+  assert.equal(stored.runtime_meta?.post_save_verification, undefined);
+  assert.equal(body.runtime_meta.post_save_validation, 'passed');
+  await assert.rejects(() => saveStrategy('site-create-round-trip', 'bad', {
+    ...body, strategy: 'invalid-tier',
+  }), /invalid_strategy/);
 });

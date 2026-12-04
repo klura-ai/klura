@@ -80,10 +80,7 @@ async function createKluraMcpServer(options = {}) {
     }
   }
 
-  // SKILL.md (compact) is the always-loaded orientation. REFERENCE.md
-  // (detailed schemas, examples) is served as an on-demand resource via
-  // klura.resolveReferenceResource — see the ReadResource handler below for
-  // the fragment-based section addressing.
+  // Session orientation comes from SKILL.md. Resource reads are on demand.
   const skillMd = klura.getSkillMd().replace(/^---[\s\S]*?---\s*/, ''); // strip frontmatter
 
   // Consumer instructions intentionally do not inject mutable factory skill
@@ -117,16 +114,7 @@ async function createKluraMcpServer(options = {}) {
     }
   };
 
-  // -- Resources (on-demand reference docs) --
-  //
-  // REFERENCE.md is served section-by-section via URL fragments so each
-  // response fits inside the MCP output budget. Fetching `klura://reference`
-  // with no fragment returns a short table of contents listing every
-  // addressable `#<slug>`; fetching `klura://reference#<slug>` returns only
-  // that section. The section parser + budget logic lives in the runtime
-  // module (`runtime/src/reference-sections.ts`) so a pre-commit test can
-  // assert every section fits before a regression lands.
-
+  // Stable resource addresses expose the installed runtime's contracts.
   server.setRequestHandler(ListResourcesRequestSchema, async () => {
     const sections = klura.listReferenceSections();
     return {
@@ -135,7 +123,7 @@ async function createKluraMcpServer(options = {}) {
           uri: 'klura://reference',
           name: 'Klura Reference — Table of Contents',
           description:
-            'Table of contents for the detailed reference. Fetch individual sections by appending a URL fragment, e.g. klura://reference#fetch-schema. ' +
+            'Generated help for the installed tool inputs and strategy schemas. Read a topic by its URL fragment, e.g. klura://reference#fetch-schema. ' +
             `Available sections: ${sections.map((s) => '#' + s.slug).join(', ')}.`,
           mimeType: 'text/markdown',
         },
@@ -172,11 +160,34 @@ async function createKluraMcpServer(options = {}) {
   const { createConsumerMcpTools } = require(
     path.join(__dirname, 'dist', 'consumer', 'mcp-tools.js'),
   );
-  const tools = [
+  const definitions = [
     ...createConsumerMcpTools(options.consumerClient),
     ...klura.TOOL_REGISTRY.filter((tool) => tool.responseSurface !== 'consumer'),
   ];
-  const toolByName = new Map(tools.map((t) => [t.name, t]));
+  // A trusted embedding may expose account-specific consumer tools. A standing approval
+  // must always refer to one implementation, including when the host narrows the tool list.
+  const names = new Set(definitions.map(tool => tool.name));
+  for (const tool of options.additionalConsumerTools ?? []) {
+    if (tool.responseSurface !== 'consumer' || names.has(tool.name)) {
+      throw new Error('A custom consumer tool must have its own unique name.');
+    }
+    definitions.push(tool);
+    names.add(tool.name);
+  }
+  const verifyRead = options.publicReadVerifier;
+  if (verifyRead !== undefined && typeof verifyRead !== 'function') throw Error('A public read verifier must be a trusted host callback.');
+  const withVerifier = verifyRead && require('./dist/factory/public-package/save-draft-verification').withPublicReadVerificationRunner;
+  const order = options.publicReadOrder;
+  const orderedExamples = order
+    ? require('./dist/factory/public-package/discovered-read').parsePublicReadExamples(order.capabilities)
+    : null;
+  if (order && !order.platform) throw Error('A public read order requires a platform.');
+  const recovery = order?.start_url && order?.purpose
+    ? require('./dist/working-dir/public-read-order') : undefined;
+  const resumeOrder = recovery?.createPublicReadOrder(order.platform,orderedExamples,order.start_url,order.purpose);
+  const allowed = options.allowedToolNames === undefined ? null : new Set(options.allowedToolNames);
+  const tools = allowed ? definitions.filter(tool => allowed.has(tool.name)) : definitions;
+  const toolByName = new Map(tools.map(tool => [tool.name, tool]));
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     return {
@@ -239,6 +250,9 @@ async function createKluraMcpServer(options = {}) {
       };
     }
     const args = coerceArgs(name, rawArgs);
+    if (name === 'start_session' && orderedExamples && args?.platform === order.platform && args.graph !== 'execute') {
+      args.public_read_examples = orderedExamples;
+    }
     if (typeof options.toolCallPolicy === 'function') {
       const rejection = await options.toolCallPolicy({ name, args });
       if (rejection) {
@@ -296,7 +310,9 @@ async function createKluraMcpServer(options = {}) {
       }, 30000);
     }
 
+    const archiveLookup = (name === 'get_network_log' || name === 'find_in_page') && args?.session_id === 'saved_order' && resumeOrder;
     try {
+      // The archive handle points to local data scoped by the embedding. It has no live session.
       // Phase admissibility — hard tool blocking per the session-phase state
       // machine. Tools not in the current phase's allowedTools (or, when
       // budget is exhausted, not in allowedToolsWhenExhausted) are rejected
@@ -305,7 +321,21 @@ async function createKluraMcpServer(options = {}) {
       // etc.) bypass too. After admission, tickPhaseCounter increments the
       // per-phase round counter and engages the soft-block flag when the
       // budget is hit.
-      if (args && args.session_id) {
+      // In an ordered public read a save called while still driving ends the
+      // drive first. Only when end_drive itself needs the author does its
+      // answer come back instead of the save.
+      if (name === 'save_strategy' && args && args.session_id && resumeOrder) {
+        let held;
+        try {
+          held = await recovery.withPublicReadOrder(resumeOrder, () => klura.advanceOrderedSave(args.session_id, args));
+        } catch (err) {
+          return { content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }], isError: true };
+        }
+        if (held !== undefined) {
+          return { content: [{ type: 'text', text: JSON.stringify(held, null, 2) }], isError: true };
+        }
+      }
+      if (args && args.session_id && !archiveLookup) {
         try {
           klura.assertToolAdmissibleBySessionId(args.session_id, name);
         } catch (err) {
@@ -340,7 +370,7 @@ async function createKluraMcpServer(options = {}) {
       // viewer_result) or cancel with {cancelled: true, reason}. Tools that
       // deliberately resolve the matching pending state opt out via
       // `skipInterruptionGate` / `skipCheckpointGate` on their registry entry.
-      if (args && args.session_id && !tool.skipInterruptionGate) {
+      if (args && args.session_id && !archiveLookup && !tool.skipInterruptionGate) {
         klura.assertNoPendingInterruption(args.session_id, {
           interruption_token: args.interruption_token,
           user_response: args.user_response,
@@ -349,7 +379,7 @@ async function createKluraMcpServer(options = {}) {
           reason: args.reason,
         });
       }
-      if (args && args.session_id && !tool.skipCheckpointGate) {
+      if (args && args.session_id && !archiveLookup && !tool.skipCheckpointGate) {
         klura.assertNoPendingCheckpoint(args.session_id, {
           checkpoint_token: args.checkpoint_token,
           user_response: args.user_response,
@@ -359,7 +389,25 @@ async function createKluraMcpServer(options = {}) {
         });
       }
 
-      let result = await tool.handler(args, { progress });
+      // An embedding may resume a matched directory in a fresh blank context.
+      // A caller asking for a detail URL still opens that exact URL.
+      const resumeDirectory = order?.resume_from_directory === true && resumeOrder && name === 'start_session' &&
+        args.platform === resumeOrder.platform && args.capability === resumeOrder.capability &&
+        (!args.identity || args.identity === 'default') && (!args.graph || args.graph === 'discover') &&
+        (args.url === resumeOrder.startUrl || args.url === 'about:blank');
+      const archivedLinks = resumeDirectory ? require('./dist/response/session-observations').savedOrderResumeLinks(resumeOrder) : [];
+      const dispatch = () => tool.handler(archivedLinks.length ? {...args, url:'about:blank'} : args, { progress });
+      const invoke = () => resumeOrder && tool.responseSurface !== 'consumer'
+        ? recovery.withPublicReadOrder(resumeOrder,dispatch) : dispatch();
+      let result = await (withVerifier && tool.responseSurface !== 'consumer' ? withVerifier(verifyRead, invoke) : invoke());
+      if (archivedLinks.length && result?.sessionId && result.url === 'about:blank') {
+        const observations = recovery.savedOrderFields(resumeOrder);
+        const listings = recovery.savedOrderListings(resumeOrder);
+        result = { ...result, resumed_from:archivedLinks[0].document_url, links_matching_requested_inputs:archivedLinks,
+          ...(listings.length ? {observed_public_listings:listings} : {}),
+          ...(observations.length ? {observed_public_fields:observations} : {}),
+          resume_next_step:'The live page is blank. The entries are recorded HTML. Each document_url identifies the source listing. For a missing field, inspect one matching detail. If detail_capture is present, inspect its saved_order response first. Navigate to the directory itself only if its live controls are needed.' };
+      }
       await observeToolCallResult({ name, args, result });
 
       if (tool.responseSurface === 'consumer') {

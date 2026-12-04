@@ -1,4 +1,23 @@
+import { isDeepStrictEqual } from 'node:util';
+import { createHash } from 'node:crypto';
+import { assertJsonValue } from '../public/contracts/json';
+import { parseBoundedRecord } from '../public/contracts/common';
+import { addressCarriesInput } from '../factory/public-package/ordered-read-evidence';
+import type { JsonValueV1 } from '../public/contracts/json';
+import {
+  observeRetainedDocument,
+  rememberPreviewProblem,
+  rememberRetainedDocument,
+} from '../response/retained-document';
+import { activePublicReadOrder } from '../working-dir/public-read-order';
 import { pool } from '../runtime-state';
+import {
+  clearPreview,
+  draftCapability,
+  keepSessionReadDraft,
+  readDraftForPage,
+  rememberRecordPreview,
+} from '../working-dir/read-draft';
 import { ensureAccumulator, ringPush, digestSelector } from '../strategies/discovery-artifact';
 import {
   windowJsSource,
@@ -13,11 +32,19 @@ import {
   type SendEncoderResponse,
 } from '../response/send-encoder-shape';
 import { guardLargeResult, MAX_TOOL_OUTPUT_CHARS } from '../response/response-size';
+import { containsCredential, redactCredentialValue } from '../gate/credential-secrets';
 import { wrapAgentExpression } from '../response/js-eval-wrapper';
 import { recordObservations } from '../response/observation-trace';
+import { currentPhase } from '../phases/registry';
 import { maybeFireSurfaceChanged } from '../phases/surface-changed';
 import { checkpointCaptureJournal } from '../phases/drive/build-capture-events';
+import {
+  describeCapturedExample,
+  unavailableDocumentReason,
+  type DocumentExample,
+} from './js-eval-document-example';
 import type { CheckpointEnvelope } from '../checkpoints';
+import type { Session } from '../drivers/types/session';
 
 export interface GetJsSourceArgs {
   session_id: string;
@@ -342,9 +369,89 @@ export async function listLoadedScriptsTool(
   return { scripts: out };
 }
 
+// Explicit retention follows the same submitted reader through this one order.
+const orderedPreviewReaders = new WeakMap<Session, { orderKey: string; expression: string }>();
+const lastListPreview = new WeakMap<
+  Session,
+  { id: string; input: Record<string, unknown>; digest: string }
+>();
+
+function previewLists(result: unknown): Array<readonly [string, unknown[]]> {
+  if (Array.isArray(result)) return [['', result] as const];
+  if (result && typeof result === 'object') {
+    return Object.entries(result).filter((entry): entry is [string, unknown[]] =>
+      Array.isArray(entry[1]),
+    );
+  }
+  return [];
+}
+
+function comparePreviewRows(
+  session: Session,
+  id: string,
+  input: Record<string, unknown>,
+  result: unknown,
+): string | undefined {
+  // A caller label may change even when the actual records all stay the same.
+  const lists = previewLists(result);
+  const only = lists[0];
+  if (lists.length !== 1 || !only?.[1].length) return;
+  const previous = lastListPreview.get(session);
+  const digest = createHash('sha256').update(JSON.stringify(only)).digest('hex');
+  lastListPreview.set(session, { id, input: structuredClone(input), digest });
+  if (
+    previous?.id === id &&
+    previous.digest === digest &&
+    !isDeepStrictEqual(previous.input, input)
+  ) {
+    return 'Two different inputs to this retained reader returned identical records. Preview arguments do not navigate the page. Compare the records with the captured source for each input before treating both examples as verified.';
+  }
+}
+
+async function drainSurfaceMap(
+  session: Session,
+  driver: ReturnType<typeof pool.driverFor>,
+): Promise<CheckpointEnvelope | undefined> {
+  let surfaceCheckpoint: CheckpointEnvelope | undefined;
+  try {
+    const pending = await driver.consumePendingNavs(session);
+    if (pending.length > 0) {
+      if (!session.domNavigations) session.domNavigations = [];
+      for (const p of pending) {
+        session.domNavigations.push({
+          at: p.at,
+          url: p.url,
+          ...(p.title ? { title: p.title } : {}),
+          via: 'nav',
+        });
+      }
+      const newest = pending[pending.length - 1];
+      if (newest) {
+        surfaceCheckpoint = await maybeFireSurfaceChanged(session, newest.url);
+      }
+    }
+    const forms = await driver.captureFormSummary(session);
+    if (forms.length > 0) {
+      if (!session.domFormsObserved) session.domFormsObserved = [];
+      for (const f of forms) session.domFormsObserved.push(f);
+    }
+  } catch {
+    // Surface-map is diagnostic — never fail js_eval because of it.
+  }
+  return surfaceCheckpoint;
+}
+
+function flatPrefix(value: string, maxChars: number): string {
+  if (value.length <= maxChars) return value;
+  return Buffer.from(value.slice(0, maxChars), 'utf8').toString('utf8');
+}
+
 export interface JsEvalArgs {
+  keep_read_draft?: boolean;
   session_id: string;
-  expression: string;
+  expression?: string;
+  read_draft_id?: string;
+  args?: Record<string, unknown>;
   timeout_ms?: number;
   /** Optional char offset into the serialized result. Use when a previous
    *  call returned `result_truncated:true` with `result_total_chars` and
@@ -376,15 +483,119 @@ export async function jsEval(args: JsEvalArgs): Promise<
   | { ok: false; error: string }
 > {
   if (!args.session_id) throw new Error('session_id is required');
-  if (typeof args.expression !== 'string' || args.expression.length === 0) {
-    throw new Error('expression is required (non-empty string)');
+  const session = pool.getSession(args.session_id);
+  clearPreview(session);
+  const driver = pool.driverFor(args.session_id);
+  const capability = draftCapability(session);
+  let expression = args.expression;
+  if (args.read_draft_id !== undefined) {
+    const draft = readDraftForPage(session, args.read_draft_id, await driver.getUrl(session));
+    if (expression !== undefined && expression !== draft.expression)
+      throw Error('The supplied expression does not match the retained read draft.');
+    expression = draft.expression;
   }
-  if (args.expression.length > 4096) {
-    throw new Error('expression must be ≤ 4096 chars');
+  if (typeof expression !== 'string' || !expression.length)
+    throw Error('expression or read_draft_id is required');
+  if (expression.length > 4096) throw Error('expression must be ≤ 4096 chars');
+  if (args.args !== undefined) {
+    const input = parseBoundedRecord(args.args, 'js_eval.args', 32);
+    assertJsonValue(input, 'js_eval.args', 12);
+    if (JSON.stringify(input).length > 8192 || containsCredential(input))
+      throw Error('Expected bounded public example arguments.');
   }
   const timeoutMs = Math.min(Math.max(args.timeout_ms ?? 5000, 50), 30_000);
-  const session = pool.getSession(args.session_id);
-  const driver = pool.driverFor(args.session_id);
+  const initialNavigation = session.domNavigations?.at(-1);
+  const order = activePublicReadOrder();
+  // The ordered example a page stands for: its address is the example (a
+  // document URL input), carries the example's values (a templated address), or
+  // is a fixed page on the origin previewed with the example as `args`.
+  const orderedExample = (
+    url: string,
+    anyArgs = false,
+  ): { input: JsonValueV1; perInput: boolean } | undefined => {
+    if (
+      !order ||
+      !capability ||
+      order.key !== session.publicReadOrderKey ||
+      order.capability !== capability ||
+      order.platform !== session.platform
+    )
+      return;
+    const examples = (order.examples[capability] ?? []).filter(
+      (input) => input !== null && typeof input === 'object' && !Array.isArray(input),
+    );
+    const given = (input: JsonValueV1): boolean =>
+      anyArgs || args.args === undefined || isDeepStrictEqual(input, args.args);
+    const inAddress = examples.find(
+      (input) =>
+        given(input) &&
+        ((Object.keys(input as object).length === 1 && Object.values(input as object)[0] === url) ||
+          addressCarriesInput(url, order.origin, input)),
+    );
+    if (inAddress) return { input: inAddress, perInput: false };
+    // A document URL input names its own page; it is never an argument to another one.
+    const asArgs =
+      args.args !== undefined && url.startsWith(order.origin + '/')
+        ? examples.find(
+            (input) =>
+              isDeepStrictEqual(input, args.args) &&
+              !Object.values(input as object).some(
+                (value) => typeof value === 'string' && URL.canParse(value),
+              ),
+          )
+        : undefined;
+    return asArgs ? { input: asArgs, perInput: true } : undefined;
+  };
+  const isOrderedPage = (url: string): boolean => orderedExample(url) !== undefined;
+  // Keys of args beyond an example they otherwise equal.
+  const extraArgKeys = (example: JsonValueV1 | undefined): string[] => {
+    const given = args.args as Record<string, JsonValueV1> | undefined;
+    if (!given || !example || typeof example !== 'object' || Array.isArray(example)) return [];
+    const own = example as Record<string, JsonValueV1>;
+    if (!Object.entries(own).every(([key, value]) => isDeepStrictEqual(given[key], value)))
+      return [];
+    return Object.keys(given).filter((key) => !Object.hasOwn(own, key));
+  };
+  const previous = orderedPreviewReaders.get(session);
+  let draftPage: string | undefined;
+  if (args.keep_read_draft) {
+    if (!capability)
+      throw Error(
+        'Declare one capability in an anonymous discovery session before keeping a read draft.',
+      );
+    draftPage = await driver.getUrl(session);
+    if (!URL.canParse(draftPage) || new URL(draftPage).protocol !== 'https:')
+      throw Error('Open the HTTPS document before keeping a read draft.');
+  } else if (
+    args.keep_read_draft === undefined &&
+    previous &&
+    previous.orderKey === order?.key &&
+    previous.expression === expression &&
+    initialNavigation &&
+    isOrderedPage(initialNavigation.url) &&
+    (await driver.getUrl(session).catch(() => undefined)) === initialNavigation.url
+  ) {
+    draftPage = initialNavigation.url;
+  }
+  // The document a page address was loaded from. A same-document route change
+  // (pushState, hash) leaves the loaded document in place under a new address;
+  // it still stands for the same ordered example.
+  const loadedDocument = (page: string): Session['intercepted'][number] | undefined => {
+    const exact = session.intercepted.filter((r) => r.isNavigation && r.url === page).at(-1);
+    if (exact) return exact;
+    // A page may rewrite its own query or hash right after loading (the
+    // recorded navigation then already shows the rewritten address). The
+    // newest loaded document is still the one on screen when its path matches.
+    if (!orderedExample(page)) return undefined;
+    const newest = session.intercepted.filter((r) => r.isNavigation && r.method === 'GET').at(-1);
+    const samePath = (a: string, b: string): boolean =>
+      URL.canParse(a) &&
+      URL.canParse(b) &&
+      new URL(a).origin === new URL(b).origin &&
+      new URL(a).pathname === new URL(b).pathname;
+    return newest && samePath(newest.url, page) ? newest : undefined;
+  };
+  const initialDocument = draftPage ? loadedDocument(draftPage) : undefined;
   // Upper bound on the eval result retained per call for close-time literal
   // matching. The auto-promote pass matches short captured request values
   // against this string, so a bounded prefix carries every realistic baked
@@ -392,7 +603,7 @@ export async function jsEval(args: JsEvalArgs): Promise<
   // large-payload evals (a full bundle dump is never useful templating fuel).
   // 200-deep ring × this cap bounds total retained result text.
   const MAX_RETAINED_RESULT_STRING_CHARS = 64_000;
-  const wrapped = wrapAgentExpression(args.expression);
+  const wrapped = wrapAgentExpression(expression);
   // Push the call into the accumulator first so failure / timeout still bumps
   // the counter (used by end-drive nag-suppression). Capture the
   // expression text in-memory so the close-time auto-promote pass can match
@@ -400,14 +611,19 @@ export async function jsEval(args: JsEvalArgs): Promise<
   // artifact-disk write.
   const evalAccumulator = ensureAccumulator(session).jsEvalCalls;
   const evalEntry: (typeof evalAccumulator)[number] = {
-    expression_digest: digestSelector(args.expression),
+    expression_digest: digestSelector(expression),
     at: new Date().toISOString(),
-    expression: args.expression,
+    expression: expression,
   };
   ringPush(evalAccumulator, evalEntry);
   const t0 = Date.now();
   try {
-    const result = await driver.evaluateExpression(session, wrapped, { timeoutMs });
+    const result = redactCredentialValue(
+      await driver.evaluateExpression(session, wrapped, {
+        timeoutMs,
+        ...(args.args === undefined ? {} : { args: args.args }),
+      }),
+    );
     if (typeof result === 'string' && result.length > 0) {
       // String-shaped result is candidate templating fuel for the close-time
       // auto-promote pass. Object / array / number results are skipped — the
@@ -416,10 +632,7 @@ export async function jsEval(args: JsEvalArgs): Promise<
       // accumulator without limit. `slice` alone yields a V8 SlicedString that
       // pins the full source buffer, so copy the prefix into a fresh flat
       // string (Buffer round-trip) and let the large source be collected.
-      evalEntry.result_string =
-        result.length > MAX_RETAINED_RESULT_STRING_CHARS
-          ? Buffer.from(result.slice(0, MAX_RETAINED_RESULT_STRING_CHARS), 'utf8').toString('utf8')
-          : result;
+      evalEntry.result_string = flatPrefix(result, MAX_RETAINED_RESULT_STRING_CHARS);
     }
     const guarded = guardLargeResult(result, args.result_offset, args.result_length, 'js_eval');
     // Record string keys/values from the eval result into the session's
@@ -435,39 +648,135 @@ export async function jsEval(args: JsEvalArgs): Promise<
     // `window.location.href = '/checkout'` on a /search page), fire the
     // surface_changed checkpoint so the agent re-triages — the same
     // checkpoint that fires when navigation rides perform_action.
-    let surfaceCheckpoint: CheckpointEnvelope | undefined;
-    try {
-      const pending = await driver.consumePendingNavs(session);
-      if (pending.length > 0) {
-        if (!session.domNavigations) session.domNavigations = [];
-        for (const p of pending) {
-          session.domNavigations.push({
-            at: p.at,
-            url: p.url,
-            ...(p.title ? { title: p.title } : {}),
-            via: 'nav',
-          });
+    const phaseBeforeNavigation = currentPhase(session);
+    const surfaceCheckpoint = await drainSurfaceMap(session, driver);
+    let draft;
+    let draftProblem;
+    let documentExample: DocumentExample | undefined;
+    if (
+      !draftPage &&
+      !surfaceCheckpoint &&
+      args.keep_read_draft !== false &&
+      evalAccumulator.at(-1) === evalEntry
+    )
+      rememberRecordPreview(session, expression, result, initialNavigation);
+    if (draftPage && capability) {
+      try {
+        if (
+          surfaceCheckpoint ||
+          (await driver.getUrl(session)) !== draftPage ||
+          draftCapability(session) !== capability ||
+          !result ||
+          typeof result !== 'object' ||
+          Object.keys(result).length === 0 ||
+          ('ok' in result && result.ok === false) ||
+          Object.hasOwn(result, 'error') ||
+          Object.hasOwn(result, 'err')
+        ) {
+          throw Error('The preview needs a nonempty record or list on the same discovery page.');
         }
-        const newest = pending[pending.length - 1];
-        if (newest) {
-          surfaceCheckpoint = await maybeFireSurfaceChanged(session, newest.url);
+        draft = keepSessionReadDraft(session, capability, draftPage, expression, initialNavigation);
+        if (
+          order &&
+          isOrderedPage(draftPage) &&
+          initialNavigation?.url === draftPage &&
+          initialNavigation === session.domNavigations?.at(-1)
+        ) {
+          const doc = loadedDocument(draftPage);
+          const sample =
+            doc && doc === initialDocument && observeRetainedDocument(doc, draft.id, result);
+          if (doc && sample) {
+            const example = orderedExample(draftPage);
+            rememberRetainedDocument(
+              session,
+              doc,
+              sample,
+              example?.perInput ? example.input : undefined,
+            );
+            orderedPreviewReaders.set(session, { orderKey: order.key, expression: expression });
+            documentExample = { url: draftPage, status: 'captured' };
+            rememberPreviewProblem(session, undefined);
+            describeCapturedExample(session, order, draft.id, example?.perInput, documentExample);
+          } else {
+            documentExample = {
+              url: draftPage,
+              status: 'unavailable',
+              reason: unavailableDocumentReason(doc, initialDocument, result),
+            };
+            rememberPreviewProblem(session, {
+              url: draftPage,
+              reason: documentExample.reason ?? '',
+            });
+          }
+        } else if (
+          order &&
+          args.args !== undefined &&
+          extraArgKeys(orderedExample(draftPage, true)?.input).length
+        ) {
+          // The page is an ordered example and args hold that example plus
+          // keys of their own, which makes the preview evidence for none.
+          // Say so here: a later save can only report that no preview was kept.
+          const example = orderedExample(draftPage, true)?.input ?? null;
+          const reason =
+            'args ' +
+            JSON.stringify(args.args) +
+            ' add ' +
+            extraArgKeys(example).join(', ') +
+            ' to the ordered example ' +
+            JSON.stringify(example) +
+            ', so this preview is not evidence. Pass args exactly ' +
+            'as that example, with no extra keys; a reader sets its own defaults (for example a page size).';
+          documentExample = { url: draftPage, status: 'unavailable', reason };
+          rememberPreviewProblem(session, { url: draftPage, reason });
         }
+      } catch (error) {
+        draftProblem = error instanceof Error ? error.message : 'Could not store the read draft.';
       }
-      const forms = await driver.captureFormSummary(session);
-      if (forms.length > 0) {
-        if (!session.domFormsObserved) session.domFormsObserved = [];
-        for (const f of forms) session.domFormsObserved.push(f);
-      }
-    } catch {
-      // Surface-map is diagnostic — never fail js_eval because of it.
     }
     // Durability checkpoint: a js_eval that fired XHRs / drove a SPA nav has now
     // enriched the capture buffers; snapshot them so a crash before end_drive
     // still recovers this RE work. No-op on graphs that don't journal.
     await checkpointCaptureJournal(session);
+    const previewId = draft?.id ?? args.read_draft_id;
+    const recordsHint =
+      previewId &&
+      args.args &&
+      capability &&
+      !surfaceCheckpoint &&
+      !draftProblem &&
+      Number(guarded.result_total_chars ?? 0) <= 65536
+        ? comparePreviewRows(session, previewId, args.args, result)
+        : undefined;
     return {
       ok: true,
       ...guarded,
+      ...(result === undefined
+        ? {
+            result_hint:
+              'The expression ran and returned undefined. For data, use a single value expression or explicitly return a value from each relevant branch of a statement block.',
+          }
+        : {}),
+      ...(phaseBeforeNavigation !== currentPhase(session)
+        ? {
+            phase: currentPhase(session),
+            ...(!surfaceCheckpoint && currentPhase(session) === 'triage'
+              ? {
+                  next_step:
+                    'Navigation entered a new surface. Use submit_triage_plan for this surface before another browser action.',
+                }
+              : {}),
+          }
+        : {}),
+      ...(draft ? { read_draft: draft } : {}),
+      ...(recordsHint ? { preview_comparison: recordsHint } : {}),
+      ...(documentExample ? { document_example: documentExample } : {}),
+      ...(draft && guarded.result_truncated
+        ? {
+            result_hint:
+              'Only the displayed result is shortened. The retained read draft contains the complete expression.',
+          }
+        : {}),
+      ...(draftProblem ? { read_draft_error: draftProblem } : {}),
       duration_ms: Date.now() - t0,
       ...(surfaceCheckpoint ? { _checkpoint: surfaceCheckpoint } : {}),
     };
@@ -518,8 +827,7 @@ export interface InstallPageInitScriptArgs {
  * Returns a `handle` the agent can pass to `remove_page_init_script` to
  * disable the wrapper. Note: Playwright does not expose a removal API on
  * `addInitScript`, so removal sets a session-scoped flag the wrapper checks
- * inside its install body — see `runtime/REFERENCE.md` for the canonical
- * fetch-wrapper template that respects this.
+ * inside its install body.
  */
 export async function installPageInitScript(
   args: InstallPageInitScriptArgs,
@@ -706,15 +1014,49 @@ export const TOOL_DEFS: ToolDef[] = [
       type: 'object',
       properties: {
         session_id: { type: 'string' },
-        expression: { type: 'string', description: 'JS expression. Async OK (runtime awaits).' },
+        result_offset: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Starting character of the displayed result. The expression is unchanged.',
+        },
+        result_length: {
+          type: 'integer',
+          minimum: 1,
+          description:
+            'Maximum characters to display. Use this with keep_read_draft to retain the complete reader while previewing a short result.',
+        },
+        keep_read_draft: {
+          type: 'boolean',
+          description:
+            'Set true to retain a public read expression locally. In an ordered public read each preview is evidence for one example: on that example\'s own page (its address is the input or carries it), or on one fixed page with `args` set to that example when the page lists every record and the reader selects rows from `args`. The reader returns named text or integer fields, or one list of such records, and every value must occur in the page HTML. Running the identical expression on another ordered document in this anonymous session also retains its preview. Set false to skip retention for that call. Find the saved source in get_discovery_artifact_field(field:"read_drafts").',
+        },
+        expression: {
+          type: 'string',
+          description:
+            'A single JS value expression, or statements with an explicit return. A bare value inside an if/else block is discarded. Async OK. Access sample input as args, e.g. args.month.',
+        },
+        args: {
+          type: 'object',
+          additionalProperties: true,
+          description:
+            'Public sample values exposed as args, as in a saved js-eval prerequisite. Use different inputs with the identical reader.',
+        },
+        read_draft_id: {
+          type: 'string',
+          description:
+            'Instead of expression, reuse a retained read draft on the same origin and capability. Supply args for this preview.',
+        },
         timeout_ms: { type: 'number', description: 'Max wall-clock ms. Default 5000, max 30000.' },
       },
-      required: ['session_id', 'expression'],
+      required: ['session_id'],
     },
     handler: (args: any) =>
       jsEval({
+        keep_read_draft: args.keep_read_draft,
         session_id: args.session_id,
         expression: args.expression,
+        args: args.args,
+        read_draft_id: args.read_draft_id,
         timeout_ms: args.timeout_ms,
         result_offset: args.result_offset,
         result_length: args.result_length,

@@ -1,3 +1,4 @@
+import { listingGroups } from './public-read-rows';
 // Per-session accumulator for lookup-shaped candidates detected by
 // `lookup-classifier.ts`. Populated PASSIVELY as the agent navigates — every
 // captured HTTP request is classified, and if it shape-matches a lookup, a
@@ -23,6 +24,12 @@ import type { LookupCandidate } from './lookup-classifier';
 import type { InterceptedRequest } from '../drivers/types/network';
 import type { PerformActionRecord } from '../drivers/types/session';
 import { correlateUiAction, type UiSource } from './action-correlator';
+import { load } from 'cheerio';
+import type { AnyNode, Element } from 'domhandler';
+import { captureBodyWasClipped } from './captured-body';
+import type { PublicReadOrder } from '../working-dir/public-read-order';
+import { isSecretLeafKey, redactEmbeddedKeys } from '../gate/credential-secrets';
+import type { JsonValueV1 } from '../public/contracts/json';
 import { enumerateStringParams } from './param-enumeration';
 
 const PER_SESSION_CAP = 500;
@@ -306,9 +313,11 @@ export function harvestUrlVarianceObservations(
  * Matching is on the structural `- /url:` token the runtime itself emits, not
  * page prose (respects `runtime/docs/principles.md` §"Crisp vs fuzzy").
  */
-export function deriveLinkUrlObservations(rawTree: string, baseUrl: string): ParamObservation[] {
-  if (typeof rawTree !== 'string' || rawTree.length === 0) return [];
-  const out: ParamObservation[] = [];
+function* pageLinks(
+  rawTree: string,
+  baseUrl: string,
+): Generator<{ label: string; url: URL }, void, undefined> {
+  if (typeof rawTree !== 'string' || rawTree.length === 0) return;
   const linkRe = /^(\s*)-\s+link\s+"((?:[^"\\]|\\.)*)"/;
   const urlRe = /^(\s*)-\s+\/url:\s+(\S.*)$/;
   let lastLink: { indent: number; name: string } | null = null;
@@ -321,7 +330,9 @@ export function deriveLinkUrlObservations(rawTree: string, baseUrl: string): Par
     const um = urlRe.exec(line);
     // Pair a `/url:` with its enclosing link (the most recent link at lesser
     // indent — ariaSnapshot emits /url: as a direct child of the link).
-    if (!um || !lastLink || (um[1] ?? '').length <= lastLink.indent) continue;
+    if (!lastLink) continue;
+    if (line.trim() && line.search(/\S/) <= lastLink.indent) lastLink = null;
+    if (!um || !lastLink) continue;
     const href = (um[2] ?? '').trim();
     let parsed: URL;
     try {
@@ -329,12 +340,322 @@ export function deriveLinkUrlObservations(rawTree: string, baseUrl: string): Par
     } catch {
       continue; // relative href with no base, javascript:/mailto:/fragment, etc.
     }
+    yield { label: lastLink.name, url: parsed };
+  }
+}
+
+type LinkMarkup = 'in_source' | 'hidden_in_source';
+interface OrderLinkCandidate {
+  label: string;
+  url: URL;
+  markup?: LinkMarkup;
+  nearby?: () => string | undefined;
+  rowSelector?: () => string | undefined;
+}
+export interface OrderLink {
+  example_index: number;
+  label: string;
+  url: string;
+  markup?: LinkMarkup;
+  nearby_text?: string;
+  row_selector_hint?: string;
+}
+export interface DatedListingHint {
+  distinct_links: number;
+  selector: string;
+  next_step: string;
+}
+
+/** Cheerio node types are string enum members; compare their text value. */
+const isTagNode = (node: AnyNode | undefined): node is Element =>
+  (node?.type as string | undefined) === 'tag';
+
+export function matchingPublicOrderLinks(
+  rawTree: string,
+  pageUrl: string,
+  origin: string,
+  examples: JsonValueV1[],
+): OrderLink[] {
+  if (!URL.canParse(pageUrl) || new URL(pageUrl).origin !== origin) return [];
+  return selectOrderLinks(pageLinks(rawTree, pageUrl), origin, examples);
+}
+
+// A clipped document may still contain complete anchors. These are hints for
+// navigation only. Never use parser-inferred closing tags as captured evidence.
+export function savedOrderLinkHints(order: PublicReadOrder, archivedUrl?: string): OrderLink[] {
+  const page = order.captures().find((row) => row.url === (archivedUrl ?? order.startUrl));
+  if (archivedUrl !== undefined && !page)
+    throw Error('No recorded public document has this exact address in the current order.');
+  return page
+    ? matchingArchivedOrderLinks(page, order.origin, order.examples[order.capability] ?? [])
+    : [];
+}
+
+type ResumeLink = OrderLink & {
+  document_url: string;
+  detail_capture?: 'recorded' | 'clipped';
+};
+
+// Each order has an immutable archive snapshot. Parse its listings once, even
+// when the worker asks for the same links through different tools.
+const resumeLinksByOrder = new WeakMap<PublicReadOrder, ResumeLink[]>();
+export function savedOrderResumeLinks(order: PublicReadOrder): ResumeLink[] {
+  const cached = resumeLinksByOrder.get(order);
+  if (cached) return cached;
+  const examples = order.examples[order.capability] ?? [];
+  const documents = order.captures();
+  const byUrl = new Map(documents.map((doc) => [doc.url, doc]));
+  const groups = examples.map(() => new Map<string, ResumeLink>());
+  // A listing may precede many detail visits. Bound the result size without
+  // discarding that earlier listing or reopening it on the live site.
+  for (const doc of [...documents].reverse()) {
+    if (groups.every((group) => group.size >= 3)) break;
+    const listing = doc.observed_public_listing;
+    const selected =
+      listing &&
+      Number.isInteger(listing.example_index) &&
+      examples[listing.example_index] !== undefined
+        ? listingGroups(listing).flatMap((group) =>
+            group.anchors
+              .slice(0, 3)
+              .map(({ label, url }) => ({ label, url, example_index: group.example_index })),
+          )
+        : [];
+    const candidates = selected.length
+      ? selected
+      : matchingArchivedOrderLinks(doc, order.origin, examples);
+    for (const link of candidates) {
+      const group = groups[link.example_index];
+      if (!group || group.size >= 3 || group.has(link.url)) continue;
+      const detail = byUrl.get(link.url);
+      group.set(link.url, {
+        ...link,
+        document_url: doc.url,
+        ...(detail
+          ? { detail_capture: captureBodyWasClipped(detail) ? 'clipped' : 'recorded' }
+          : {}),
+      });
+    }
+  }
+  // Offer every represented input before extra alternatives for the same input.
+  const lists = groups.map((group) => [...group.values()]);
+  const links = [0, 1, 2]
+    .flatMap((index) => lists.flatMap((list) => list[index] ?? []))
+    .slice(0, 6);
+  resumeLinksByOrder.set(order, links);
+  return links;
+}
+
+/** Structural hint for dated listings. Only use the current anonymous
+ * document and expose selectors, never the links or text as verified data. */
+export function datedListingHint(
+  records: readonly InterceptedRequest[],
+  url: string,
+  origin: string,
+): DatedListingHint | undefined {
+  if (!URL.canParse(url) || new URL(url).origin !== origin) return;
+  const doc = records.filter((record) => record.isNavigation && record.url === url).at(-1);
+  if (
+    !doc ||
+    doc.method !== 'GET' ||
+    doc.status !== 200 ||
+    doc.documentCredentialHeaders !== 'absent' ||
+    doc.responseBodyFormat !== 'text' ||
+    !/^text\/html(?:\s*;|$)/i.test(doc.responseMimeType ?? '') ||
+    typeof doc.responseBody !== 'string' ||
+    !/<time\b/i.test(doc.responseBody)
+  )
+    return;
+  const clipped = captureBodyWasClipped(doc);
+  const $ = load(doc.responseBody, { sourceCodeLocationInfo: clipped });
+  const links = new Set<string>();
+  const baseHref = $('base[href]').first().attr('href') ?? url;
+  if (!URL.canParse(baseHref, url)) return;
+  const baseUrl = new URL(baseHref, url);
+  for (const el of $('a[href]:has(time[datetime]):has(h2,h3,h4)').toArray()) {
+    const a = $(el);
+    if (
+      a.closest('template,noscript,[hidden],[aria-hidden="true"],[inert],form').length ||
+      (clipped && !el.sourceCodeLocation?.endTag)
+    )
+      continue;
+    const href = a.attr('href')?.trim();
+    if (!href || href.startsWith('#') || !URL.canParse(href, baseUrl)) continue;
+    const target = new URL(href, baseUrl);
+    if (target.origin === origin && !target.username && !target.password) links.add(target.href);
+  }
+  if (links.size >= 3)
+    return {
+      distinct_links: links.size,
+      selector: 'a[href]:has(time[datetime]):has(h2,h3,h4)',
+      next_step:
+        'These links in the captured HTML contain headings and dates. Inspect whether this group matches the requested listing and filter before exploring embedded application data.',
+    };
+}
+
+export function matchingArchivedOrderLinks(
+  document: InterceptedRequest,
+  origin: string,
+  examples: JsonValueV1[],
+): OrderLink[] {
+  if (
+    !URL.canParse(document.url) ||
+    new URL(document.url).origin !== origin ||
+    !/^text\/html(?:\s*;|$)/i.test(document.responseMimeType ?? '') ||
+    document.responseBodyFormat !== 'text' ||
+    typeof document.responseBody !== 'string'
+  )
+    return [];
+  const clipped = captureBodyWasClipped(document);
+  const $ = load(document.responseBody, { sourceCodeLocationInfo: true });
+  let base: URL;
+  try {
+    base = new URL($('base[href]').first().attr('href') ?? document.url, document.url);
+  } catch {
+    return [];
+  }
+  $('script,style,template,noscript,[inert]').remove();
+  function* links(): Generator<OrderLinkCandidate, void, undefined> {
+    for (const element of $('a[href]').toArray()) {
+      if (clipped && !element.sourceCodeLocation?.endTag) continue;
+      const anchor = $(element);
+      const href = anchor.attr('href')?.trim();
+      if (!href || href.startsWith('#')) continue;
+      let url: URL;
+      try {
+        url = new URL(href, base);
+      } catch {
+        continue;
+      }
+      const label = (anchor.attr('aria-label') || anchor.text()).replace(/\s+/g, ' ').trim();
+      const markup = anchor.closest('[hidden],[aria-hidden="true"]').length
+        ? ('hidden_in_source' as const)
+        : ('in_source' as const);
+      // A short list item or table row often holds the facts adjacent to a
+      // result link. Read plain text only, and only from complete elements.
+      const nearby = (): string | undefined => {
+        const row = anchor.closest('li,tr');
+        const location = row[0]?.sourceCodeLocation;
+        if (
+          !row.length ||
+          (clipped && !(location && 'endTag' in location && location.endTag)) ||
+          row.find('a').length > 5 ||
+          row.find('form').length
+        )
+          return undefined;
+        const text = row
+          .find('*')
+          .addBack()
+          .contents()
+          .toArray()
+          .filter((node) => (node.type as string) === 'text')
+          .map((node) => $(node).text())
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        return text && text !== label && text.length <= 320 ? redactEmbeddedKeys(text) : undefined;
+      };
+      // Expose a repeated DOM shape from the actual record. Never include
+      // attribute values, and do not use the selector as completeness proof.
+      const rowSelector = (): string | undefined => {
+        const row = anchor.closest('li,tr');
+        const element = row[0];
+        if (!isTagNode(element) || row.closest('form').length || row.find('form').length) return;
+        const location = element.sourceCodeLocation;
+        if (clipped && !(location && 'endTag' in location && location.endTag)) return;
+        for (const name of Object.keys(element.attribs)) {
+          if (!/^data-[a-z][a-z-]{0,40}$/.test(name) || isSecretLeafKey(name.slice(5))) continue;
+          const selector = element.name + '[' + name + ']';
+          // Distinct attribute values distinguish a repeated record from
+          // layout flags that every sibling shares unchanged.
+          if (
+            row
+              .siblings(selector)
+              .toArray()
+              .some(
+                (sibling) =>
+                  isTagNode(sibling) &&
+                  sibling.attribs[name] &&
+                  sibling.attribs[name] !== element.attribs[name],
+              )
+          )
+            return selector;
+        }
+      };
+      yield { label, url, markup, nearby, rowSelector };
+    }
+  }
+  return selectOrderLinks(links(), origin, examples);
+}
+
+function selectOrderLinks(
+  candidates: Iterable<OrderLinkCandidate>,
+  origin: string,
+  examples: JsonValueV1[],
+): OrderLink[] {
+  const links: OrderLink[] = [];
+  const words = (text: string): string =>
+    text
+      .normalize('NFC')
+      .toLowerCase()
+      .match(/[\p{L}\p{N}]+/gu)
+      ?.join(' ') ?? '';
+  const terms = examples.map((example) => {
+    const entries =
+      example && typeof example === 'object' && !Array.isArray(example)
+        ? Object.entries(example)
+            .filter(([key]) => !isSecretLeafKey(key))
+            .map(([, value]) => value)
+        : [example];
+    return entries
+      .filter((value): value is string => typeof value === 'string' && value.length <= 80)
+      .map(words)
+      .filter((value) => value.length >= 3);
+  });
+  for (const { label, url, markup, nearby, rowSelector } of candidates) {
+    const fragment = url.hash.slice(1);
+    const fragmentParams = new URLSearchParams(fragment.slice(fragment.indexOf('?') + 1));
+    if (
+      !['https:', 'http:'].includes(url.protocol) ||
+      [...fragmentParams.keys()].some(isSecretLeafKey) ||
+      url.origin !== origin ||
+      url.username ||
+      url.password ||
+      url.href.length > 400 ||
+      label.length > 140 ||
+      [...url.searchParams.keys()].some(isSecretLeafKey)
+    )
+      continue;
+    const name = ' ' + words(label) + ' ';
+    for (const [index, values] of terms.entries()) {
+      if (!values.some((term) => name.includes(' ' + term + ' '))) continue;
+      const group = links.filter((link) => link.example_index === index);
+      if (group.length >= 3 || group.some((link) => link.url === url.href)) continue;
+      const nearbyText = nearby?.();
+      const selector = rowSelector?.();
+      links.push({
+        example_index: index,
+        label,
+        url: url.href,
+        ...(selector ? { row_selector_hint: selector } : {}),
+        ...(markup ? { markup } : {}),
+        ...(nearbyText ? { nearby_text: nearbyText } : {}),
+      });
+      if (links.length === 6) return links;
+    }
+  }
+  return links;
+}
+
+export function deriveLinkUrlObservations(rawTree: string, baseUrl: string): ParamObservation[] {
+  const out: ParamObservation[] = [];
+  for (const { label, url: parsed } of pageLinks(rawTree, baseUrl)) {
     for (const [name, value] of parsed.searchParams) {
       if (!name || !value) continue;
       out.push({
         param_name: name,
         value,
-        source: { kind: 'page_link', label: lastLink.name },
+        source: { kind: 'page_link', label },
         observed_at: Date.now(),
       });
     }
@@ -468,6 +789,7 @@ export function deriveUiClickObservations(
   ui: UiSource,
   requestIndex: number,
 ): ParamObservation[] {
+  if (ui.kind === 'form') return [];
   const recentTypedValues = new Set<string>();
   for (const rec of history) {
     if (rec.action !== 'type' && rec.action !== 'fill_editor') continue;

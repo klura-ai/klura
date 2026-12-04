@@ -10,14 +10,15 @@ import './runtime-state';
 // benchmark, ClawHub skill) should resolve via `require('@klura/runtime').SKILL_MD_PATH`
 // rather than guessing relative paths.
 export const SKILL_MD_PATH = path.join(__dirname, '..', 'SKILL.md');
-export const REFERENCE_MD_PATH = path.join(__dirname, '..', 'REFERENCE.md');
+/** Compatibility path for clients that open the generated resource index as a file. */
+export const REFERENCE_MD_PATH = path.join(__dirname, 'reference-index.md');
 
 /** Read SKILL.md from the installed @klura/runtime package. */
 export function getSkillMd(): string {
   return fs.readFileSync(SKILL_MD_PATH, 'utf-8');
 }
 
-/** Read REFERENCE.md from the installed @klura/runtime package. */
+/** Return the generated index of help topics for this installation. */
 export function getReferenceMd(): string {
   return fs.readFileSync(REFERENCE_MD_PATH, 'utf-8');
 }
@@ -92,6 +93,7 @@ export {
   computeReverseEngineerHandoff,
 } from './phases/drive/drive-to-triage-handoff';
 export { endDrive } from './phases/drive/end-drive-orchestrator';
+export { advanceOrderedSave } from './phases/ordered-save-advance';
 
 // Session-scope — the single owner of per-session teardown. Subsystems (and
 // plugin / scenario authors) holding session-keyed state register a named

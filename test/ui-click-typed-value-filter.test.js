@@ -247,3 +247,13 @@ test('typed-then-suffix-edit: filter does NOT skip if the typed value differs fr
   assert.equal(obs.length, 1);
   assert.equal(obs[0].value, 'Hey Adam, long time no chat.');
 });
+
+test('neutral text-form submit does not turn a prefilled lookup into an enum or inherit an earlier choice', () => {
+  const entry = { method: 'GET', url: 'https://catalog.test/lookup?label=A41', timestamp: 1050 };
+  const button = { at: 1000, action: 'click', locators: { name: 'Look up' } };
+  const history = [{ ...button, at: 900, locators: { name: 'Some earlier choice' } }];
+  assert.deepEqual(harvestUiClickObservationsForEntry(entry, [...history, { ...button, textFormSubmit: true }], 2), []);
+  const [choice] = harvestUiClickObservationsForEntry(entry, [...history, button], 2);
+  assert.equal(choice.value, 'A41');
+  assert.equal(choice.source.label, 'Look up');
+});

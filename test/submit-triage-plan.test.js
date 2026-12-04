@@ -24,6 +24,60 @@ function patchPool(session) {
   };
 }
 
+test('a public inspection explains a missing return without treating empty results as errors', async t => {
+  const {jsEval} = await import('../dist/tools/js-tools.js');
+  const {runInNewContext} = await import('node:vm');
+  const session = triageSession();
+  t.after(patchPool(session));
+  let evaluations = 0;
+  t.mock.method(pool, 'driverFor', () => ({
+    evaluateExpression: async (_session, code) => {
+      evaluations++;
+      return runInNewContext(code, {document:{title:'Meetup'}});
+    },
+    consumePendingNavs: async () => [],
+    captureFormSummary: async () => [],
+  }));
+  const probe = expression => jsEval({session_id:session.id,expression});
+  const omitted = await probe('const title = document.title; if (title) { title; }');
+  assert.equal(omitted.ok, true);
+  assert.match(omitted.result_hint, /returned undefined/);
+  for (const [code, expected] of [['return document.title','Meetup'], ['null',null], ['false',false], ['[]',[]]]) {
+    const value = await probe(code);
+    assert.equal(JSON.stringify(value.result), JSON.stringify(expected));
+    assert.equal(value.result_hint, undefined);
+  }
+  assert.equal(evaluations,5);
+});
+
+test('retained list previews distinguish a changed input label from changed records', async t => {
+  const {jsEval} = await import('../dist/tools/js-tools.js');
+  const url='https://events.example.test/berlin';
+  const session=triageSession({urls:[url]});
+  session.declaredCapabilities=[{capability:'list_events'}];
+  session.graph='discover';
+  session.status='active';
+  t.after(patchPool(session));
+  let title='Berlin meetup',calls=0;
+  t.mock.method(pool,'driverFor',()=>({
+    getUrl:async()=>url,
+    evaluateExpression:async(_session,_code,{args})=>{calls++;return {city:args.city,events:[{title}]};},
+    consumePendingNavs:async()=>[],captureFormSummary:async()=>[],
+  }));
+  const first=await jsEval({session_id:session.id,expression:'({city:args.city,events:window.events})',
+    keep_read_draft:true,args:{city:'berlin'}});
+  assert.ok(first.read_draft?.id);
+  const next=city=>jsEval({session_id:session.id,read_draft_id:first.read_draft.id,args:{city}});
+  assert.equal((await next('berlin')).preview_comparison,undefined);
+  const mismatch=await next('stockholm');
+  assert.match(mismatch.preview_comparison,/identical records/);
+  assert.equal(mismatch.result.city,'stockholm');
+  assert.equal(mismatch.result.events[0].title,'Berlin meetup');
+  title='Oslo meetup';
+  assert.equal((await next('oslo')).preview_comparison,undefined);
+  assert.equal(calls,4);
+});
+
 function triageSession({
   urls = ['https://shop.example.com/checkout'],
   cookieNames = [],
@@ -230,6 +284,68 @@ test('tier_above_inferred_floor: page-script declared but fetch inferred → war
   }
 });
 
+test('an ordered read with a retained preview on its current page can move directly to save verification', async (t) => {
+  const {jsEval} = await import('../dist/tools/js-tools.js');
+  const {createPublicReadOrder,withPublicReadOrder} = await import('../dist/working-dir/public-read-order.js');
+  const url = 'https://shop.example.com/books/1';
+  const session = triageSession({urls:[url]});
+  Object.assign(session,{status:'active',graph:'discover',declaredCapabilities:[{capability:'get_book',args:{url}}]});
+  const nextUrl = 'https://shop.example.com/books/2';
+  const order = createPublicReadOrder(session.platform,{get_book:[{url},{url:nextUrl}]},url,'Read the published title.');
+  const titles = ['Book One','Book Two'];
+  session.intercepted.push(...[url,nextUrl].map((url,i)=>({url,method:'GET',status:200,isNavigation:true,timestamp:i+1,
+    responseBodyFormat:'text',responseBody:'<title>'+titles[i]+'</title>',
+    responseMimeType:'text/html',documentCredentialHeaders:'absent',headers:{}})));
+  session.publicReadOrderKey = order.key;
+  const restore = patchPool(session);
+  t.after(restore);
+  let page = 0, evalCalls = 0;
+  t.mock.method(pool,'driverFor',()=>({
+    getUrl:async()=>[url,nextUrl][page],evaluateExpression:async()=>{evalCalls++;return {title:titles[page]};},
+    consumePendingNavs:async()=>[],captureFormSummary:async()=>[],
+  }));
+  const previewPage = () => withPublicReadOrder(order, () =>
+    jsEval({session_id:session.id,expression:'({title:document.title})',keep_read_draft:true}));
+  const mismatched = await withPublicReadOrder(order, () =>
+    jsEval({session_id:session.id,expression:'({title:document.title})',args:{url:nextUrl},keep_read_draft:true}));
+  assert.equal(mismatched.document_example,undefined);
+  assert.equal(session.intercepted.at(-1).observed_retained_document,undefined);
+  const preview = await previewPage();
+  assert.deepEqual(preview.document_example,{url,status:'captured',next_step:'Preview the same expression for each remaining ' +
+    'ordered example (on its own page), then call save_strategy with only platform, capability and session_id.'});
+  assert.ok(preview.read_draft?.id);
+  const triage = () => submitTriagePlan({session_id:session.id,capability:'get_book',...plan({expected_tier:'page-script'})});
+  const accepted = await withPublicReadOrder(order,triage);
+  assert.deepEqual(accepted.retained_read_draft,{id:preview.read_draft.id,
+    document_navigation:{document_url_input:'url',url:'https://shop.example.com/books/:digits'}});
+  assert.equal(accepted.suggested_save_arguments,undefined);
+  page = 1;
+  session.domNavigations.push({url:nextUrl,at:Date.now(),via:'nav'});
+  const repeat = (overrides = {}, activeOrder = order) => withPublicReadOrder(activeOrder, () =>
+    jsEval({session_id:session.id, expression:'({title:document.title})', ...overrides}));
+  assert.equal((await repeat({keep_read_draft:false})).document_example, undefined);
+  assert.equal((await repeat({expression:'({title: document.title})'})).document_example, undefined);
+  assert.equal((await repeat({}, {...order, key:'another-order'})).document_example, undefined);
+  const before = evalCalls;
+  const secondPreview = await repeat();
+  assert.equal(evalCalls,before+1);
+  assert.equal(secondPreview.read_draft.id,preview.read_draft.id);
+  assert.match(secondPreview.document_example.next_step,/already captured/);
+  const ready = await withPublicReadOrder(order,triage);
+  assert.deepEqual(secondPreview.document_example.save_arguments,ready.suggested_save_arguments);
+  assert.deepEqual(ready.suggested_save_arguments,{session_id:session.id,platform:session.platform,
+    capability:'get_book',read_draft_id:preview.read_draft.id,observed_page_url:'{{url}}'});
+  session.intercepted.at(-1).responseSetCookie = true;
+  assert.deepEqual((await withPublicReadOrder(order,triage)).retained_read_draft,{id:preview.read_draft.id});
+  assert.ok(accepted.message.includes(preview.read_draft.id));
+  assert.doesNotMatch(accepted.message,/try fetch FIRST/);
+  assert.equal(accepted.save_authoring_contract.inferred_tier,'fetch');
+  assert.ok(!(accepted.triage_warnings ?? []).some(w=>w.kind==='tier_above_inferred_floor'));
+  assert.match((await triage()).message,/try fetch FIRST/);
+  session.domNavigations.push({...session.domNavigations[0],url:url+'0'});
+  assert.match((await withPublicReadOrder(order,triage)).message,/try fetch FIRST/);
+});
+
 test('tier_above_inferred_floor: fetch declared + fetch inferred → no warning', async () => {
   const session = triageSession();
   const restore = patchPool(session);
@@ -429,4 +545,145 @@ test('per-surface history: re-submitting the same surface rotates the prior into
   } finally {
     restore();
   }
+});
+
+test('js_eval keeps one public reader across sample inputs and restricts reuse to its origin and capability', async t => {
+  const {TOOL_DEFS}=await import('../dist/tools/js-tools.js');
+  const {readDrafts}=await import('../dist/working-dir/read-draft.js');
+  const tool=TOOL_DEFS.find(t=>t.name==='js_eval');
+  const url='https://calendar.example.test/meetings';
+  const session=triageSession({urls:[url]});
+  Object.assign(session,{status:'active',graph:'discover',declaredCapabilities:[{capability:'list_meetings'}]});
+  t.after(patchPool(session));
+  let page=url;
+  const calls=[];
+  t.mock.method(pool,'driverFor',()=>({
+    getUrl:async()=>page,
+    evaluateExpression:async(_session,source,opts)=>{calls.push({source,input:opts.args});return [{month:opts.args.month}];},
+    consumePendingNavs:async()=>[],captureFormSummary:async()=>[],
+  }));
+  const expression='[{month:args.month}]';
+  const run=args=>tool.handler({session_id:session.id,...args});
+  const first=await run({expression,args:{month:'2027-02'},keep_read_draft:true});
+  assert.deepEqual(first.result,[{month:'2027-02'}]);
+  const read_draft_id=first.read_draft.id;
+  const second=await run({read_draft_id,args:{month:'2027-07'}});
+  assert.deepEqual(second.result,[{month:'2027-07'}]);
+  assert.equal(calls[0].source,calls[1].source);
+  assert.equal(readDrafts(session.platform,'list_meetings')[0].expression,expression);
+  await assert.rejects(run({expression:'[]',read_draft_id}),/does not match/);
+  await assert.rejects(run({read_draft_id,args:{password:'fixture'}}),/public example/);
+  await assert.rejects(run({read_draft_id,args:[]}),/must be an object/);
+  page='https://unrelated.example.test/meetings';
+  await assert.rejects(run({read_draft_id}),/does not match/);
+  page=url;session.declaredCapabilities=[{capability:'list_other'}];
+  await assert.rejects(run({read_draft_id}),/does not match/);
+  assert.equal(calls.length,2);
+});
+
+test('a reader previewed with each example as args on one fixed page is ready to save', async (t) => {
+  const {jsEval} = await import('../dist/tools/js-tools.js');
+  const {createPublicReadOrder,withPublicReadOrder} = await import('../dist/working-dir/public-read-order.js');
+  const url = 'https://shop.example.com/calendar/';
+  const session = triageSession({urls:[url]});
+  const examples = [{month:'2027-01'},{month:'2027-02'}];
+  Object.assign(session,{status:'active',graph:'discover',declaredCapabilities:[{capability:'list_events',args:examples[0]}]});
+  const order = createPublicReadOrder(session.platform,{list_events:examples},url,'List events in a month.');
+  session.intercepted.push({url,method:'GET',status:200,isNavigation:true,timestamp:1,responseBodyFormat:'text',
+    responseBody:'<ul><li><b>Alpha Congress</b> <i>12 januari 2027</i></li><li><b>Beta Meeting</b> <i>3 februari 2027</i></li></ul>',
+    responseMimeType:'text/html',documentCredentialHeaders:'absent',headers:{}});
+  session.publicReadOrderKey = order.key;
+  t.after(patchPool(session));
+  const rows = {'2027-01':{events:[{title:'Alpha Congress',dates:'12 januari 2027'}]},
+    '2027-02':{events:[{title:'Beta Meeting',dates:'3 februari 2027'}]}};
+  let month;
+  t.mock.method(pool,'driverFor',()=>({
+    getUrl:async()=>url,evaluateExpression:async()=>rows[month],consumePendingNavs:async()=>[],captureFormSummary:async()=>[],
+  }));
+  const preview = input => {
+    month = input.month;
+    return withPublicReadOrder(order, () => jsEval({session_id:session.id,
+      expression:'({events:rowsFor(args.month)})',args:input,keep_read_draft:true}));
+  };
+  const first = await preview(examples[0]);
+  assert.equal(first.document_example.status,'captured');
+  assert.match(first.document_example.next_step,/remaining ordered example \(same page, args set to that example\)/);
+  // An input that is not an ordered example is a preview, not evidence.
+  month = '2027-01';
+  const stray = await withPublicReadOrder(order, () => jsEval({session_id:session.id,
+    expression:'({events:rowsFor(args.month)})',args:{month:'2027-03'},keep_read_draft:true}));
+  assert.equal(stray.document_example,undefined);
+  const second = await preview(examples[1]);
+  assert.match(second.document_example.next_step,/already captured\. Call save_strategy with only platform, capability and session_id/);
+});
+
+test('a preview on an example page with args other than that example says it is not evidence', async (t) => {
+  const {jsEval} = await import('../dist/tools/js-tools.js');
+  const {createPublicReadOrder,withPublicReadOrder} = await import('../dist/working-dir/public-read-order.js');
+  const url = 'https://shop.example.com/stockholm';
+  const session = triageSession({urls:[url]});
+  const examples = [{city:'stockholm'},{city:'berlin'}];
+  Object.assign(session,{status:'active',graph:'discover',declaredCapabilities:[{capability:'list_events',args:examples[0]}]});
+  const order = createPublicReadOrder(session.platform,{list_events:examples},url,'List events in a city.');
+  session.intercepted.push({url,method:'GET',status:200,isNavigation:true,timestamp:1,responseBodyFormat:'text',
+    responseBody:'<ul><li>Alpha Congress</li></ul>',responseMimeType:'text/html',documentCredentialHeaders:'absent',headers:{}});
+  session.domNavigations = [{at:1,url,via:'nav'}];
+  session.publicReadOrderKey = order.key;
+  t.after(patchPool(session));
+  t.mock.method(pool,'driverFor',()=>({
+    getUrl:async()=>url,evaluateExpression:async()=>({events:[{title:'Alpha Congress'}]}),consumePendingNavs:async()=>[],captureFormSummary:async()=>[],
+  }));
+  const reply = await withPublicReadOrder(order, () => jsEval({session_id:session.id,
+    expression:'({events:[...document.querySelectorAll("li")].map(li=>({title:li.textContent}))})',
+    args:{city:'stockholm',limit:25},keep_read_draft:true}));
+  assert.equal(reply.document_example.status,'unavailable');
+  assert.match(reply.document_example.reason,/add limit to the ordered example \{"city":"stockholm"\}.*no extra keys/);
+});
+
+test('a same-document route change does not detach a fixed page from its loaded document', async (t) => {
+  const {jsEval} = await import('../dist/tools/js-tools.js');
+  const {createPublicReadOrder,withPublicReadOrder} = await import('../dist/working-dir/public-read-order.js');
+  const url = 'https://shop.example.com/calendar/';
+  const session = triageSession({urls:[url]});
+  const examples = [{month:'2027-01'},{month:'2027-02'}];
+  Object.assign(session,{status:'active',graph:'discover',declaredCapabilities:[{capability:'list_events',args:examples[0]}]});
+  const order = createPublicReadOrder(session.platform,{list_events:examples},url,'List events in a month.');
+  session.intercepted.push({url,method:'GET',status:200,isNavigation:true,timestamp:1,responseBodyFormat:'text',
+    responseBody:'<ul><li><b>Alpha Congress</b></li></ul>',responseMimeType:'text/html',documentCredentialHeaders:'absent',headers:{}});
+  session.publicReadOrderKey = order.key;
+  // A consent click rewrote the address without loading a new document.
+  session.domNavigations = [...(session.domNavigations ?? []).filter(nav => nav.url !== url + '?'),
+    {at:1,url,via:'nav'},{at:2,url:url+'?',via:'pushState'}];
+  t.after(patchPool(session));
+  t.mock.method(pool,'driverFor',()=>({
+    getUrl:async()=>url+'?',evaluateExpression:async()=>({events:[{title:'Alpha Congress'}]}),
+    consumePendingNavs:async()=>[],captureFormSummary:async()=>[],
+  }));
+  const first = await withPublicReadOrder(order, () => jsEval({session_id:session.id,
+    expression:'({events:rowsFor(args.month)})',args:examples[0],keep_read_draft:true}));
+  assert.equal(first.document_example.status,'captured');
+});
+
+test('a query rewrite after loading an example address keeps its loaded document', async (t) => {
+  const {jsEval} = await import('../dist/tools/js-tools.js');
+  const {createPublicReadOrder,withPublicReadOrder} = await import('../dist/working-dir/public-read-order.js');
+  const base = 'https://shop.example.com/calendar/';
+  const loaded = base + '?month=2027-01';
+  const session = triageSession({urls:[loaded]});
+  const examples = [{month:'2027-01'},{month:'2027-02'}];
+  Object.assign(session,{status:'active',graph:'discover',declaredCapabilities:[{capability:'list_events',args:examples[0]}]});
+  const order = createPublicReadOrder(session.platform,{list_events:examples},base,'List events in a month.');
+  session.intercepted.push({url:loaded,method:'GET',status:200,isNavigation:true,timestamp:1,responseBodyFormat:'text',
+    responseBody:'<ul><li><b>Alpha Congress</b></li></ul>',responseMimeType:'text/html',documentCredentialHeaders:'absent',headers:{}});
+  session.publicReadOrderKey = order.key;
+  // The recorded navigation already shows the rewritten address.
+  session.domNavigations = [{at:1,url:base+'?',via:'nav'}];
+  t.after(patchPool(session));
+  t.mock.method(pool,'driverFor',()=>({
+    getUrl:async()=>base+'?',evaluateExpression:async()=>({events:[{title:'Alpha Congress'}]}),
+    consumePendingNavs:async()=>[],captureFormSummary:async()=>[],
+  }));
+  const first = await withPublicReadOrder(order, () => jsEval({session_id:session.id,
+    expression:'({events:rowsFor(args.month)})',args:examples[0],keep_read_draft:true}));
+  assert.equal(first.document_example.status,'captured');
 });

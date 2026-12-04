@@ -225,7 +225,7 @@ export function validateResponseShape(data: Record<string, unknown>, tier: strin
   ) {
     throw new Error(
       `invalid_strategy: ${tier} response.format = "html" requires a non-empty "extract" object. ` +
-        `Example: {response: {format: "html", extract: {title: {selector: "h1"}, orders: {selector: ".order-row", multiple: true}}}}`,
+        `Example: {response: {format: "html", extract: {title: {selector: "h1"}, orders: {selector: ".order-row", multiple: true}}}}. A public read of that title uses public_read.fields: {title: "/title"}.`,
     );
   }
 

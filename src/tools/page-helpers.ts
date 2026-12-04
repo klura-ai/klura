@@ -1,3 +1,5 @@
+import { activePublicReadOrder } from '../working-dir/public-read-order';
+import { savedOrderLinkHints } from '../response/session-observations';
 import { pool } from '../runtime-state';
 import { ensureAccumulator, ringPush, digestSelector } from '../strategies/discovery-artifact';
 import { truncateString, ATTRIBUTE_VALUE_BUDGET } from '../response/response-size';
@@ -70,6 +72,7 @@ export async function findInPage(
     selector: string;
     attr?: string;
     value: string;
+    disabled?: boolean;
     value_truncated?: true;
     value_total_chars?: number;
   }>;
@@ -172,11 +175,16 @@ export const TOOL_DEFS: ToolDef[] = [
     name: TOOL_NAMES.findInPage,
     phasePolicy: { category: 'read_only_diagnostic' },
     description:
-      "Scan the current page for elements whose text content or any attribute value contains `needle`. Returns up to `limit` matches with a usable CSS selector, the matching attribute (if any), and a truncated value preview. **Use this to trace opaque values you see in captured request bodies back to the DOM that rendered them.** When `get_network_log` shows a POST body with a value you didn't provide (internal IDs, nonces, opaque tokens), call `find_in_page` with that value — you'll usually get back the `<meta>` tag, hidden `<input>`, or `data-*` attribute the web app read it from. Then turn that selector into a `page-extract` prereq. If the exact value isn't found, try progressively: shorter substrings (numeric or alphanumeric fragments from inside the value), then the base64-decoded form, then a decoded substring. Many web apps encode a visible numeric ID into an opaque API ID via a deterministic transform (base64, hex, hash) — when you find the numeric on the page but the opaque form in the body, write a small generator that re-applies the transform.",
+      "Scan the current page for elements whose text content or any attribute value contains `needle`. Returns up to `limit` matches with a usable CSS selector, the matching attribute (if any), and a truncated value preview. The built-in browser reports native or ARIA disabled state in `disabled`, including on text inside a control. **Use this to trace opaque values you see in captured request bodies back to the DOM that rendered them.** When `get_network_log` shows a POST body with a value you didn't provide (internal IDs, nonces, opaque tokens), call `find_in_page` with that value — you'll usually get back the `<meta>` tag, hidden `<input>`, or `data-*` attribute the web app read it from. Then turn that selector into a `page-extract` prereq. If the exact value isn't found, try progressively: shorter substrings (numeric or alphanumeric fragments from inside the value), then the base64-decoded form, then a decoded substring. Many web apps encode a visible numeric ID into an opaque API ID via a deterministic transform (base64, hex, hash) — when you find the numeric on the page but the opaque form in the body, write a small generator that re-applies the transform.",
     inputSchema: {
       type: 'object',
       properties: {
         session_id: { type: 'string' },
+        archived_url: {
+          type: 'string',
+          description:
+            'With session_id saved_order, search the matching links in this exact previously recorded document. Defaults to the order start page.',
+        },
         needle: {
           type: 'string',
           description:
@@ -186,6 +194,33 @@ export const TOOL_DEFS: ToolDef[] = [
       },
       required: ['session_id', 'needle'],
     },
-    handler: (args: any) => findInPage(args.session_id, args.needle, args.limit),
+    handler: (args: any) => {
+      const order = args.session_id === 'saved_order' && activePublicReadOrder();
+      if (!order) {
+        if (args.archived_url !== undefined)
+          throw Error('archived_url requires session_id saved_order on a public discovery order.');
+        return findInPage(args.session_id, args.needle, args.limit);
+      }
+      const needle = String(args.needle).normalize('NFC').toLowerCase().trim();
+      if (!needle) throw Error('A non-empty search term is required.');
+      const all = savedOrderLinkHints(order, args.archived_url).filter((link) =>
+        [link.label, link.nearby_text].some((text) =>
+          text?.normalize('NFC').toLowerCase().includes(needle),
+        ),
+      );
+      const limit = Math.max(
+        1,
+        Math.min(args.limit ?? FIND_IN_PAGE_DEFAULT_LIMIT, FIND_IN_PAGE_HARD_MAX),
+      );
+      return {
+        source: 'archived_order_links',
+        ...(args.archived_url ? { document_url: args.archived_url } : {}),
+        matches: all.slice(0, limit),
+        total_returned: Math.min(all.length, limit),
+        matches_truncated: all.length > limit,
+        next_step:
+          'These are recorded directory entries. To inspect missing details, start an anonymous session on the matching public link. For other captured content use get_network_log with saved_order.',
+      };
+    },
   },
 ];

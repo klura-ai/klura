@@ -12,12 +12,24 @@ export interface LoadedScript {
 }
 
 export interface InterceptedRequest {
+  /** Classification of the actual header names on a direct browser document request. */
+  documentCredentialHeaders?: 'absent' | 'present' | 'unconfirmed';
+  responseSetCookie?: boolean;
+  observed_public_listing?: import('../../response/public-read-rows').ListingObservation;
+  observed_public_json_rows?: import('../../response/published-json-rows').PublishedRowObservation;
+  observed_retained_document?: import('../../response/retained-document').RetainedDocumentObservation;
+  observed_public_fields?: import('../../response/public-read-fields').ObservedPublicFields[];
+  diagnosticScriptLabel?: string;
   method: string;
   url: string;
   headers: Record<string, string>;
   postData: unknown;
   status: number | null;
   responseBody: unknown;
+  /** Media type reported by the browser for the response. */
+  responseMimeType?: string;
+  /** Representation the capture driver retained after credential filtering. */
+  responseBodyFormat?: 'json' | 'text' | 'base64';
   /** Unix-ms timestamp when the request fired. Stamped at capture time
    *  (Network.requestWillBeSent). Essential for multi-capability
    *  sessions: the agent correlates this with `get_action_history`
@@ -53,10 +65,11 @@ export interface InterceptedRequest {
    * sees the slice in `responseBody`, its character range via `_slice_start` /
    * `_slice_end`, the original size via `_total_chars`, and a human-readable
    * pointer in `_hint` for fetching the next chunk or pivoting to
-   * `find_in_page`. Never present on the live intercepted array maintained by
-   * the driver.
+   * `find_in_page`. Also set when the driver clipped its stored body before shaping.
    */
   responseBody_truncated?: boolean;
+  /** Tool detail only. The capture itself ended early, independently of display pagination. */
+  responseBody_capture_truncated?: true;
   responseBody_total_chars?: number;
   /** Character offset the current responseBody slice starts at. 0 for the
    *  default head-slice. */
@@ -131,7 +144,7 @@ export interface NetworkLogOptions {
   /** Override default page size. Summary default 50 (max 200); detail-list
    *  default 5 (max 20). */
   page_size?: number;
-  /** Byte offset into the responseBody for `{i, full:true}` detail mode. Use
+  /** UTF-16 code-unit offset into the responseBody for `{i, full:true}` detail mode. Use
    *  when a response body is larger than the tool-output budget: the first
    *  call returns the head with `responseBody_truncated: true` and a
    *  `responseBody_total_chars` count; follow up with `{i, full:true,
@@ -144,6 +157,25 @@ export interface NetworkLogOptions {
 }
 
 export interface NetworkLogResponse {
+  observed_public_listings?: ReturnType<
+    typeof import('../../working-dir/public-read-order').savedOrderListings
+  >;
+  observed_public_fields?: Array<
+    Omit<import('../../response/public-read-fields').ObservedPublicFields, 'values'> & {
+      url: string;
+      values?: import('../../response/public-read-fields').ObservedPublicFields['values'];
+    }
+  >;
+  links_matching_requested_inputs?: Array<{
+    example_index: number;
+    label: string;
+    url: string;
+    markup?: 'in_source' | 'hidden_in_source';
+    nearby_text?: string;
+    row_selector_hint?: string;
+    document_url?: string;
+    detail_capture?: 'recorded' | 'clipped';
+  }>;
   requests: NetworkLogSummary[] | InterceptedRequest[] | InterceptedRequest;
   /**
    * Captured WebSocket frames, always included in summary / detail-lite modes
@@ -171,6 +203,17 @@ export interface NetworkLogResponse {
   page_size: number;
   total_pages: number;
   has_more: boolean;
+  /** Merge into the previous call's arguments to fetch the next HTTP page. */
+  next_page_override?: { page: number };
+  /** Merge into the same indexed HTTP call to continue its captured response body. */
+  next_body_override?: { body_offset: number };
+  /** Sampled names on the first object and its immediate children, for discovery. */
+  response_body_sampled_fields?: {
+    at: string;
+    keys: string[];
+    child_keys: Record<string, string[]>;
+  };
+  next_page_hint?: string;
   /**
    * - `summary`: compact per-request metadata, no headers or bodies.
    * - `detail`: a single verbatim entry fetched via `{i, full: true}` or

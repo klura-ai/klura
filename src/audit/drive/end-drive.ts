@@ -768,7 +768,15 @@ export function buildEndDrivePayload(
     persistCallCount: number;
     actionCallCount: number;
   },
-  opts: { platform?: string; triageWouldFire: boolean },
+  opts: {
+    platform?: string;
+    triageWouldFire: boolean;
+    /** The runtime is ending the drive so an ordered public read can be saved
+     *  in the same call. The save is the persistence, and the other captured
+     *  endpoints are not this order's concern, so neither "unsaved work"
+     *  Detector has anything to ask the author. */
+    orderedSave?: boolean;
+  },
 ): EndDrivePayload {
   // Resolve graph config locally so the payload stays self-contained — the
   // payload is the contract between the orchestrator and the audit detectors,
@@ -794,11 +802,9 @@ export function buildEndDrivePayload(
     if (typeof r.status === 'number' && r.status >= 400) httpFailureCount += 1;
   }
   const platform = opts.platform ?? session.platform ?? '';
-  const unsavedHotXhrEndpoints = collectUnsavedHotXhrEndpoints(
-    session.intercepted,
-    session.savedCapabilities,
-    platform,
-  );
+  const unsavedHotXhrEndpoints = opts.orderedSave
+    ? []
+    : collectUnsavedHotXhrEndpoints(session.intercepted, session.savedCapabilities, platform);
   // Filter abandoned attempts: an entry "clears" if there is a successful
   // save for the same capability AFTER the abandonment timestamp. The agent
   // recovered — no gate fires.

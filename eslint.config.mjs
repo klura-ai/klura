@@ -129,6 +129,24 @@ export default tseslint.config(
     },
   },
   {
+    // Ordered public-read row readers stay one module: the build identity in
+    // scripts/write-build-info.js excludes this file by name as authoring-only,
+    // and a split would move part of it into the hashed runtime set.
+    files: ['src/response/public-read-rows.ts'],
+    rules: {
+      'max-lines': 'off',
+    },
+  },
+  {
+    // Platform package export: preparation, member evidence, smoke fixtures
+    // and their remedies share one export run's state; the steps are already
+    // separate helpers, and a split would thread that state through modules.
+    files: ['src/factory/public-package/platform-export.ts'],
+    rules: {
+      'max-lines': 'off',
+    },
+  },
+  {
     // Remote viewer: HTTP server + tab-strip wiring + screencast fan-out
     // sit in one file because they share session state. Splitting would
     // mostly thread the same Session refs through new module boundaries.

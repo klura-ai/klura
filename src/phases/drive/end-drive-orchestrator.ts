@@ -33,7 +33,7 @@ import { endDriveAudit, buildEndDrivePayload } from '../../audit/drive/end-drive
 import { collectRecurringCoveredReads } from '../../audit/drive/xhr-noise';
 import { collectDataLoadCandidates } from '../../strategies/synthesize-on-close/data-loads';
 import { verifySavedStrategy } from '../../strategies/verify-saved-strategy';
-import { collectParamExamples } from '../../strategies/probe-helpers';
+import { paramExampleValues } from '../../strategies/probe-helpers';
 import { findUnsatisfiedPlaceholders } from '../../tools/save-strategy';
 import { isMutatingStrategy } from '../../gate/save-warnings-mutating-verification';
 import { rejectionToErrorMessage } from '../../audit';
@@ -110,7 +110,8 @@ async function maybeDumpCapturedLogs(
  *  end_drive re_persistence Detector (full rationale: shouldRunRePersistence
  *  in audit/drive/end-drive.ts). Code-inspection / breakpoint / frame-eval
  *  tools + full-body get_network_log (inline `<script>` source ≈ get_js_source);
- *  filter-only network reads don't count. `js_eval` is counted separately
+ *  filter-only network reads don't count, nor full reads in an ordered public
+ *  read session. `js_eval` is counted separately
  *  (countJsEvalCalls) — the everyday DOM-read tool, not an RE signal alone. */
 function countHeavyReToolCalls(session: ReturnType<typeof pool.getSession>): number {
   const acc = session.artifactAccumulator;
@@ -121,7 +122,9 @@ function countHeavyReToolCalls(session: ReturnType<typeof pool.getSession>): num
     acc.searchJsSourceCalls.length +
     acc.readJsFunctionCalls.length +
     acc.evaluateOnFrameCalls.length +
-    acc.getNetworkLogCalls.filter((c) => c.full).length
+    // An ordered public read reads whole public documents as its evidence;
+    // the order on disk already records what is being read, so nothing is orphaned.
+    (session.publicReadOrderKey ? 0 : acc.getNetworkLogCalls.filter((c) => c.full).length)
   );
 }
 
@@ -346,7 +349,7 @@ export async function verifyAutoSynthesizedFallbacks(
     const args: Record<string, unknown> =
       declared?.args && Object.keys(declared.args).length > 0
         ? declared.args
-        : collectParamExamples(saved as never);
+        : paramExampleValues(saved as never);
     const unsatisfied = findUnsatisfiedPlaceholders(saved, args);
     if (unsatisfied.size > 0) {
       skip('auto_synth_verification_args_unsatisfied', {
@@ -392,6 +395,8 @@ export async function endDrive(
     auditAnswers?: Record<string, unknown>;
     /** Acks for Detector-emitted warnings (kind → reason). */
     acks?: Record<string, string>;
+    /** Set by the runtime when it ends the drive for an ordered public read's save. */
+    orderedSave?: boolean;
   } = {},
   ctx: { progress?: (params: { stage: string }) => void } = {},
 ): Promise<
@@ -489,8 +494,13 @@ export async function endDrive(
   const triageWouldFire = platform ? wouldReverseEngineerHandoffFire(session, platform) : false;
   const auditPayload = buildEndDrivePayload(
     session,
-    { heavyReCallCount, jsEvalCallCount, persistCallCount, actionCallCount },
-    { platform, triageWouldFire },
+    {
+      heavyReCallCount: opts.orderedSave ? 0 : heavyReCallCount,
+      jsEvalCallCount,
+      persistCallCount,
+      actionCallCount,
+    },
+    { platform, triageWouldFire, orderedSave: opts.orderedSave },
   );
   const auditResult = endDriveAudit.process(
     auditPayload,

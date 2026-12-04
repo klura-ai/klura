@@ -23,7 +23,7 @@ process.on('exit', () => {
 });
 
 const { pool } = await import('../dist/runtime-state/index.js');
-const { saveStrategy, SaveStrategyRejection } = await import('../dist/tools/save-strategy.js');
+const { TOOL_DEFS, saveStrategy, SaveStrategyRejection } = await import('../dist/tools/save-strategy.js');
 const { registerSaveConfirmationDecider, unregisterSaveConfirmationDecider } = await import(
   '../dist/audit/lift/save-confirmation-decider.js'
 );
@@ -108,4 +108,35 @@ test('decider reject on the tools path: verdict surfaces without a spurious agen
     pool.getSession = originalGetSession;
     pool.driverFor = originalDriverFor;
   }
+});
+
+test('an MCP checklist retry retains the exact draft and all approval checks', async (t) => {
+  const save = TOOL_DEFS.find(d => d.name === 'save_strategy').handler;
+  const update = TOOL_DEFS.find(d => d.name === 'update_strategy').handler;
+  t.mock.method(pool, 'getSession', () => ({...fakeSession}));
+  t.mock.method(pool, 'driverFor', () => fakeDriver);
+  registerSaveConfirmationDecider({name:'deny-compact-save',decide:() => ({decision:'reject',quote:'declined'})});
+  t.after(() => unregisterSaveConfirmationDecider('deny-compact-save'));
+  const target = {session_id: SESSION_ID, platform: PLATFORM, capability: CAPABILITY};
+  const strategy = strategyPayload();
+  const before = structuredClone(strategy);
+  const error = await save({...target, strategy}).catch(err => err);
+  assert.ok(error.auditToken);
+  assert.deepEqual(strategy, before);
+  strategy.endpoint = '/changed';
+  const retry = {...target, audit_token:error.auditToken, audit_answers:{
+    literal_provenance:{endpoint:'static'}, observed_siblings:{},
+  }};
+  for (const changed of [{session_id:'other'}, {capability:'other'}, {platform:'other'}, {audit_token:'unknown'}]) {
+    await assert.rejects(() => save({...retry,...changed}), /needs the full strategy/);
+  }
+  await assert.rejects(() => update(retry), /needs the full strategy/);
+  const attempts = await Promise.allSettled([save(retry), save(retry)]);
+  assert.ok(attempts.every(attempt => attempt.status === 'rejected'));
+  assert.match(attempts[0].reason.message, /Go back to LIFT/);
+  assert.match(attempts[1].reason.message, /already processing/);
+  assert.doesNotMatch(attempts[0].reason.message, /payload_changed|changed since/);
+  const {consumeToken} = await import('../dist/gate/store.js');
+  consumeToken(error.auditToken);
+  await assert.rejects(() => save(retry), /needs the full strategy/);
 });

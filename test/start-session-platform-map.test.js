@@ -249,3 +249,23 @@ test('7 forms_seen → form sample capped at 5 with action+method+fields', () =>
     assert.deepEqual(f.fields, ['a', 'b']);
   }
 });
+
+test('the graph keeps one node and presents the last observed path spelling for discovery', () => {
+  const platform = 'pm-observed-path';
+  const base = Date.now();
+  const plain = 'https://site.example/item';
+  function capture(id, ms, url) {
+    ingestCaptureEvents(platform,id,[metaEvent(id,platform),{at:base+ms,session_id:id,platform,
+      kind:'dom_navigation',payload:{url,via:'nav'}}]);
+  }
+  capture('sess_first',10,plain+'/?sid=secret&page=2');
+  capture('sess_older',1,plain+'?page=2');
+  const node = loadLogbook(platform).url_graph.nodes[0];
+  assert.equal(node.url,plain+'?page=2');
+  assert.equal(node.observed_url,plain+'/?page=2');
+  assert.deepEqual(buildPlatformMapSummary(platform).url_graph.sample,[plain+'/?page=2']);
+  capture('sess_latest',20,plain+'?page=2');
+  const summary = buildPlatformMapSummary(platform);
+  assert.equal(summary.url_graph.size,1);
+  assert.deepEqual(summary.url_graph.sample,[plain+'?page=2']);
+});

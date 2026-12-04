@@ -1,3 +1,5 @@
+import { publicDocumentFieldChoices } from '../response/public-read-fields';
+import { activePublicReadOrder } from '../working-dir/public-read-order';
 import { pool, tokenCache } from '../runtime-state';
 import { didYouMeanSuffix } from '../utils/string-distance';
 import { asPlatformSlug } from '../validators';
@@ -25,7 +27,11 @@ import {
   type StrategyTier,
 } from '../strategies/policy';
 import { buildPlatformMapSummary, type PlatformMapSummary } from '../response/platform-map-summary';
-import { harvestLinkUrlObservations } from '../response/session-observations';
+import {
+  datedListingHint,
+  harvestLinkUrlObservations,
+  matchingPublicOrderLinks,
+} from '../response/session-observations';
 import { detectOriginBlocked, isResolvableChallengeShape } from '../phases/origin-blocked-detector';
 import { recordOriginBlockedObservation } from '../phases/origin-blocked-observations';
 import { ESCALATION_ABORT_KINDS } from './abort_session';
@@ -54,6 +60,7 @@ import {
   DEFAULT_A11Y_BUDGET,
   MAX_TOOL_OUTPUT_CHARS,
 } from '../response/response-size';
+import { parsePublicReadExamples } from '../factory/public-package/discovered-read';
 import type { Session, SessionOptions } from '../drivers/types/session';
 import { graphConfig } from '../phases/registry';
 import { dispatch } from '../phases/state-machine';
@@ -335,6 +342,9 @@ export interface StartSessionResult {
   a11yTree: string;
   a11y_total_chars: number;
   a11y_truncated: boolean;
+  public_document_fields?: Awaited<ReturnType<typeof publicDocumentFieldChoices>>;
+  links_matching_requested_inputs?: ReturnType<typeof matchingPublicOrderLinks>;
+  dated_listing_hint?: ReturnType<typeof datedListingHint>;
   /**
    * Present only when the browser's native accessibility snapshot was
    * degraded or unavailable. A `static_dom` source means the returned tree is
@@ -541,6 +551,7 @@ interface StartSessionOptions {
   identity?: string;
   capability?: string;
   args?: Record<string, string>;
+  public_read_examples?: unknown;
   /**
    * Active graph — selects the FSM topology + per-graph configuration.
    *   'discover' (default): drive→triage→lift→closed. Goal-directed
@@ -1780,10 +1791,53 @@ function compactAutoExecuteA11y(result: StartSessionResult, session: Session): v
   result.a11y_truncated = true;
 }
 
+function buildSessionOptions(
+  opts: StartSessionOptions,
+  identity: string | undefined,
+  deviceProfile: DeviceProfile,
+  resuming: boolean,
+): SessionOptions {
+  const sessionOpts: SessionOptions = resuming ? { freshContext: true } : {};
+
+  // Apply device profile settings
+  if (deviceProfile.userAgent) sessionOpts.userAgent = deviceProfile.userAgent;
+  sessionOpts.viewport = deviceProfile.viewport;
+  if (deviceProfile.hasTouch) sessionOpts.hasTouch = true;
+  if (deviceProfile.isMobile) sessionOpts.isMobile = true;
+  if (deviceProfile.deviceScaleFactor)
+    sessionOpts.deviceScaleFactor = deviceProfile.deviceScaleFactor;
+
+  // Load (platform, identity)-scoped storage state (cookies). Default
+  // identity (omitted) reads <platform>.json — historical path; named
+  // identities read <platform>--<identity>.json.
+  if (opts.platform) {
+    const statePath = resuming ? null : skills.loadStorageStatePath(opts.platform, identity);
+    if (statePath) sessionOpts.storageState = statePath;
+    // Pass platform + identity through so warm-pool implementations (local and
+    // docker) can key cached backends by both. Pools that don't support warm
+    // reuse ignore these fields.
+    sessionOpts.platform = opts.platform;
+    if (identity) sessionOpts.identity = identity;
+  }
+  if (opts.storageState) {
+    sessionOpts.storageState = opts.storageState;
+  }
+  return sessionOpts;
+}
+
 export async function startSession(
   url: string,
   opts: StartSessionOptions = {},
 ): Promise<StartSessionResult> {
+  const publicExamples =
+    opts.public_read_examples === undefined
+      ? undefined
+      : parsePublicReadExamples(opts.public_read_examples);
+  if (
+    publicExamples &&
+    (opts.graph === 'execute' || (opts.identity && opts.identity !== 'default') || !opts.platform)
+  )
+    throw Error('public_read_examples requires a platform and anonymous discovery or mapping.');
   applyPermanentPolicyFromStart(opts);
 
   // Recover capture journals orphaned by a prior session that never reached
@@ -1840,33 +1894,24 @@ export async function startSession(
     return executeOnlyFastPath(opts, url, identity, deviceProfile);
   }
 
-  const sessionOpts: SessionOptions = {};
-
-  // Apply device profile settings
-  if (deviceProfile.userAgent) sessionOpts.userAgent = deviceProfile.userAgent;
-  sessionOpts.viewport = deviceProfile.viewport;
-  if (deviceProfile.hasTouch) sessionOpts.hasTouch = true;
-  if (deviceProfile.isMobile) sessionOpts.isMobile = true;
-  if (deviceProfile.deviceScaleFactor)
-    sessionOpts.deviceScaleFactor = deviceProfile.deviceScaleFactor;
-
-  // Load (platform, identity)-scoped storage state (cookies). Default
-  // identity (omitted) reads <platform>.json — historical path; named
-  // identities read <platform>--<identity>.json.
-  if (opts.platform) {
-    const statePath = skills.loadStorageStatePath(opts.platform, identity);
-    if (statePath) sessionOpts.storageState = statePath;
-    // Pass platform + identity through so warm-pool implementations (local and
-    // docker) can key cached backends by both. Pools that don't support warm
-    // reuse ignore these fields.
-    sessionOpts.platform = opts.platform;
-    if (identity) sessionOpts.identity = identity;
-  }
-  if (opts.storageState) {
-    sessionOpts.storageState = opts.storageState;
-  }
+  const order = activePublicReadOrder();
+  const resumeOrder =
+    publicExamples &&
+    order?.platform === opts.platform &&
+    order?.capability === opts.capability &&
+    (order?.origin === new URL(url).origin || url === 'about:blank')
+      ? order
+      : undefined;
+  if (resumeOrder && opts.storageState)
+    throw Error('A resumable public discovery requires an empty browser profile.');
+  const sessionOpts = buildSessionOptions(opts, identity, deviceProfile, resumeOrder !== undefined);
 
   const session = await pool.createSession(sessionOpts);
+  if (publicExamples) session.publicReadExamples = publicExamples;
+  if (resumeOrder) {
+    session.publicReadOrderKey = resumeOrder.key;
+    session.publicReadOrderOrigin = resumeOrder.origin;
+  }
   if (opts.platform) session.platform = opts.platform;
   if (identity) session.identity = identity;
   session.device = deviceProfile.name ?? 'default';
@@ -1904,7 +1949,7 @@ export async function startSession(
   // in performAction.
   await captureAndAppendForms(session, driver);
 
-  const rawTree = await captureStartAccessibilityTree(driver, session);
+  let rawTree = await captureStartAccessibilityTree(driver, session);
   // `trimmed` + `currentUrl` may be re-snapped below if the initial
   // detection fires on a JS-challenge shape that auto-resolves.
   let trimmed = trimA11yTree(rawTree, DEFAULT_A11Y_BUDGET);
@@ -1942,6 +1987,7 @@ export async function startSession(
   if (originBlocked && isResolvableChallengeShape(originBlocked, trimmed.tree, navStatus)) {
     await new Promise((r) => setTimeout(r, CHALLENGE_RESOLVE_WAIT_MS));
     const rawTreeAfter = await captureStartAccessibilityTree(driver, session);
+    rawTree = rawTreeAfter;
     const trimmedAfter = trimA11yTree(rawTreeAfter, DEFAULT_A11Y_BUDGET);
     const currentUrlAfter = await driver.getUrl(session).catch(() => currentUrl);
     harvestLinkUrlObservations(session.id, rawTreeAfter, currentUrlAfter);
@@ -1992,10 +2038,39 @@ export async function startSession(
     nav_status: navStatus,
     visibility_anomalies: visibilityAnomalies,
   };
+  if (resumeOrder && !originBlocked && navStatus !== null && navStatus >= 200 && navStatus < 300) {
+    const examples = resumeOrder.examples[resumeOrder.capability] ?? [];
+    const links = matchingPublicOrderLinks(rawTree, currentUrl, resumeOrder.origin, examples);
+    if (links.length) result.links_matching_requested_inputs = links;
+    const listing = datedListingHint(session.intercepted, currentUrl, resumeOrder.origin);
+    if (listing) result.dated_listing_hint = listing;
+    const fields = await publicDocumentFieldChoices(session, driver, resumeOrder, currentUrl).catch(
+      () => undefined,
+    );
+    if (fields) result.public_document_fields = fields;
+  }
   attachAccessibilitySnapshotDiagnostic(result, session);
   if (originBlocked) {
     result.origin_blocked = originBlocked;
     recordOriginBlockedObservation(session, originBlocked);
+  }
+  // The capture writer admits a document only when its top-level navigation
+  // and its HTTP response agree. Preserve the actual anonymous landing even
+  // if the worker stops before taking another browser action.
+  if (
+    resumeOrder &&
+    !originBlocked &&
+    currentUrl !== url &&
+    URL.canParse(currentUrl) &&
+    new URL(currentUrl).origin === resumeOrder.origin &&
+    session.graph === 'discover' &&
+    navStatus !== null &&
+    navStatus >= 200 &&
+    navStatus < 300
+  ) {
+    if (session.domNavigations.at(-1)?.url !== currentUrl)
+      session.domNavigations.push({ at: Date.now(), url: currentUrl, via: 'nav' });
+    await checkpointCaptureJournal(session);
   }
   if (opts.platform && opts.graph !== 'execute') {
     populatePlatformResponseFields(result, opts.platform);
@@ -2213,6 +2288,12 @@ export const TOOL_DEF: ToolDef = {
         description:
           'Per-capability argument map: {paramName: literalValue}. These are the user-supplied values the agent will type (e.g. {text: "hello", recipient: "Bob"}). Used at auto-execute time to run the saved strategy, and at end_drive time to template captured traffic into a reusable strategy body.',
       },
+      public_read_examples: {
+        type: 'object',
+        additionalProperties: { type: 'array', minItems: 1, maxItems: 5 },
+        description:
+          'Public discovery test inputs by capability. Supply named input objects, or single values for a one-parameter read. Each must be observed before saving the public GET. Only include inputs intended for the package.',
+      },
       policy: {
         type: 'object',
         description:
@@ -2274,6 +2355,7 @@ export const TOOL_DEF: ToolDef = {
       platform: args.platform,
       capability: args.capability,
       args: args.args,
+      public_read_examples: args.public_read_examples,
       policy: args.policy,
       graph: args.graph,
       identity: args.identity,

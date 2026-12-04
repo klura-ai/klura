@@ -17,6 +17,7 @@
 
 import type { BrowserDriver } from '../../drivers/interface';
 import type { Session } from '../../drivers/types/session';
+import { activePublicReadOrder } from '../../working-dir/public-read-order';
 import { synthesizeFetchFromCaptures } from './fetch';
 import { synthesizeRecordedPaths } from './recorded-path';
 import type { AutoSynthResult, SaveMarker, SynthDiagnosticEntry } from './types';
@@ -45,7 +46,25 @@ export async function synthesizeFallbacksOnClose(
     return out;
   }
 
-  const saveMarkers = buildSaveMarkers(session);
+  // An ordered public read is saved only by save_strategy from the evidence
+  // its session retained. Synthesizing it from whatever request carried the
+  // example value would bypass that rule and can land a telemetry call.
+  const ordered = session.publicReadOrderKey ? activePublicReadOrder() : undefined;
+  const orderedCapability = (capability: string): boolean =>
+    Boolean(session.publicReadOrderKey) &&
+    (!ordered || (ordered.key === session.publicReadOrderKey && ordered.capability === capability));
+  const allMarkers = buildSaveMarkers(session);
+  const saveMarkers = allMarkers.filter((marker) => !orderedCapability(marker.capability));
+  for (const marker of allMarkers) {
+    if (orderedCapability(marker.capability)) {
+      diag.push({
+        pass: 'synth_fetch',
+        capability: marker.capability,
+        phase: 'skip',
+        outcome: 'ordered_public_read',
+      });
+    }
+  }
   diag.push({
     pass: 'synth_fetch',
     phase: 'start',

@@ -71,6 +71,47 @@ function patchPool(session) {
   };
 }
 
+test('unresolved end_drive offers the admitted triage step from captured evidence without reading the handbook', async (t) => {
+  const { checkAdmissibility } = await import('../dist/phases/registry.js');
+  const session = fakeSessionShell({
+    sessionId: 'sess_handoff_evidence',
+    platform: 'handoff-test',
+    capability: 'list_items',
+  });
+  const url = 'https://catalog.example.test/items';
+  session.intercepted.push({
+    url,
+    method: 'GET',
+    status: 304,
+    responseBody: '',
+  });
+  const readFileSync = fs.readFileSync;
+  let referenceReads = 0;
+  t.mock.method(fs, 'readFileSync', function (file, ...args) {
+    if (path.basename(String(file)) === 'REFERENCE.md') referenceReads++;
+    return readFileSync.call(this, file, ...args);
+  });
+  const restore = patchPool(session);
+  try {
+    const result = await endDrive(session.id, {});
+    assert.equal(referenceReads, 0);
+    assert.equal(result.ok, false);
+    assert.equal(session.phase, 'triage');
+    assert.equal(result.next_phase, 'triage');
+    assert.ok(Object.keys(result).indexOf('message') < Object.keys(result).indexOf('unresolved_capabilities'));
+    assert.equal(result.unresolved_capabilities[0].capability, 'list_items');
+    assert.equal(result.captures.http_requests, 1);
+    assert.ok(result.triage_authoring_contract.captured_urls_sample.includes(url));
+    const nextTool = /Next tool: `([^`]+)`/.exec(result.message)?.[1];
+    assert.equal(nextTool, 'submit_triage_plan');
+    assert.equal(checkAdmissibility(session, nextTool).ok, true);
+    assert.ok(result.message.includes('list_items'));
+    assert.ok(result.message.length < 1000, `unexpected handoff size: ${result.message.length}`);
+  } finally {
+    restore();
+  }
+});
+
 test('end_drive without opts.platform falls back to session.platform → LIFT handoff fires', async () => {
   const session = fakeSessionShell({
     sessionId: 'sess_fallback_1',
@@ -148,6 +189,50 @@ test('end_drive without platform on a no-platform session terminates cleanly (no
       undefined,
       'no LIFT handoff when neither caller nor session names a platform',
     );
+  } finally {
+    restore();
+  }
+});
+
+test('a save called while driving an ordered public read ends the drive itself', async () => {
+  const { advanceOrderedSave } = await import('../dist/phases/ordered-save-advance.js');
+  const { checkAdmissibility } = await import('../dist/phases/registry.js');
+  const { withPublicReadOrder } = await import('../dist/working-dir/public-read-order.js');
+  const order = { key: 'order-advance', platform: 'advance-test', origin: 'https://catalog.example.test',
+    capability: 'list_items', examples: { list_items: [{ q: 'a' }, { q: 'b' }] }, captures: () => [] };
+  const session = fakeSessionShell({ sessionId: 'sess_ordered_advance', platform: order.platform, capability: order.capability });
+  session.publicReadExamples = order.examples;
+  session.publicReadOrderKey = order.key;
+  const restore = patchPool(session);
+  try {
+    // Outside the order, and for another session's order, nothing moves.
+    assert.equal(await advanceOrderedSave(session.id), undefined);
+    assert.equal(await withPublicReadOrder({ ...order, key: 'another' }, () => advanceOrderedSave(session.id)), undefined);
+    assert.equal(checkAdmissibility(session, 'save_strategy').ok, false);
+    // A save whose evidence is incomplete answers with the next step and keeps the session driving,
+    // where that step (opening a page) can still be taken.
+    await assert.rejects(withPublicReadOrder(order, () => advanceOrderedSave(session.id,
+      { platform: order.platform, capability: order.capability, session_id: session.id })), /evidence_incomplete/);
+    assert.equal(checkAdmissibility(session, 'save_strategy').ok, false);
+    assert.equal(checkAdmissibility(session, 'perform_action').ok, true);
+    // Reading the ordered documents in full is the evidence, not unpersisted reverse engineering.
+    const at = new Date().toISOString();
+    session.artifactAccumulator = { ...(session.artifactAccumulator ?? {}), setBreakpointCalls: [], getJsSourceCalls: [],
+      searchJsSourceCalls: [], readJsFunctionCalls: [], evaluateOnFrameCalls: [], jsEvalCalls: [],
+      getNetworkLogCalls: [{ filter_digest: 'a', full: true, at }, { filter_digest: 'b', full: true, at }] };
+    // Other endpoints the page called are not this order's concern either.
+    session.intercepted.push({ url: 'https://catalog.example.test/api/store-locator?near=a', method: 'GET', status: 200,
+      resourceType: 'xhr', headers: {}, responseHeaders: { 'content-type': 'application/json' }, responseBody: '{"stores":[{"id":1}]}' });
+    const { endDrive } = await import('../dist/phases/drive/end-drive-orchestrator.js');
+    const asked = await endDrive(session.id, {});
+    assert.match(JSON.stringify(asked), /unsaved_xhr_endpoints/);
+    assert.equal(checkAdmissibility(session, 'save_strategy').ok, false);
+    assert.equal(await withPublicReadOrder(order, () => advanceOrderedSave(session.id)), undefined);
+    assert.equal(session.phase, 'triage');
+    assert.equal(checkAdmissibility(session, 'save_strategy').ok, true);
+    // Already past drive: no second end_drive.
+    assert.equal(await withPublicReadOrder(order, () => advanceOrderedSave(session.id)), undefined);
+    assert.equal(session.phase, 'triage');
   } finally {
     restore();
   }

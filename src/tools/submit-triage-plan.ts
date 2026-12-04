@@ -1,3 +1,5 @@
+import { retainedDocumentSave } from '../factory/public-package/discovered-page';
+import { retainedDocumentForCapture } from '../response/retained-document';
 // `submit_triage_plan` — the agent's exit from triage. Persists a defense-
 // surface plan (per `surface_label`) to the per-platform / per-capability
 // logbook, fires the `triage_plan` checkpoint, and transitions to LIFT.
@@ -23,6 +25,11 @@
 
 import { z } from 'zod';
 import { pool } from '../runtime-state';
+import { publicDocument } from '../response/public-read-rows';
+import { isSecretLeafKey } from '../gate/credential-secrets';
+import { documentPattern } from '../factory/public-package/document-pattern';
+import { activePublicReadOrder, type PublicReadOrder } from '../working-dir/public-read-order';
+import { retainedReadDraftId } from '../working-dir/read-draft';
 import { updateLogbook } from '../working-dir/logbook';
 import type { TriagePlan, DefenseSurface } from '../working-dir/schema';
 import { dispatch } from '../phases/state-machine';
@@ -160,6 +167,57 @@ function deriveObservedAtUrls(session: Session): string[] {
   return ordered;
 }
 
+// This suggests a navigation for a retained DOM reader. The normal save audit
+// and installed verifier still decide whether the package can use the route.
+function observedDocumentInput(
+  order: PublicReadOrder,
+  session: Session,
+): { document_url_input: string; url: string } | undefined {
+  const examples = order.examples[order.capability] ?? [];
+  const urls: string[] = [];
+  let name: string | undefined;
+  for (const example of examples) {
+    if (!example || typeof example !== 'object' || Array.isArray(example)) return;
+    const [entry, extra] = Object.entries(example);
+    if (!entry || extra || (name && entry[0] !== name) || typeof entry[1] !== 'string') return;
+    name = entry[0];
+    urls.push(entry[1]);
+  }
+  if (
+    !name ||
+    !/^[a-zA-Z]\w{0,63}$/.test(name) ||
+    isSecretLeafKey(name) ||
+    ['constructor', 'prototype'].includes(name) ||
+    urls.length < 2
+  )
+    return;
+  for (const url of urls) {
+    const doc = session.intercepted.filter((r) => r.url === url && r.isNavigation).at(-1);
+    if (!publicDocument(doc) || doc?.documentCredentialHeaders !== 'absent') return;
+  }
+  const pattern = documentPattern(order.origin, urls);
+  if (pattern) return { document_url_input: name, url: pattern };
+}
+
+function retainedReaderHint(
+  retainedSave: boolean,
+  draftId: string | undefined,
+  hasNavigation: boolean,
+): string | undefined {
+  if (retainedSave)
+    return 'Use suggested_save_arguments with this session_id in save_strategy. Klura already has both the reader and its ordered examples. ';
+  if (!draftId) return undefined;
+  const route = hasNavigation
+    ? 'Use retained_read_draft.document_navigation for the js-eval prerequisite to open the caller’s document and evaluate the retained expression there. '
+    : 'For a caller-supplied document URL, the page must vary with the input. A fixed home page or one fixed example cannot establish that route. ';
+  return (
+    'A browser reader returned data on this page and its source is retained as read_draft_id ' +
+    draftId +
+    '. If the result covers the requested fields, submit that reader for save verification after any required approval. ' +
+    route
+  );
+}
+
 export interface SubmitTriagePlanResult {
   ok: true;
   phase: 'lift';
@@ -183,6 +241,10 @@ export interface SubmitTriagePlanResult {
    *  attempt — no audit-cycle thrash. The audit stays as the safety
    *  net for what the agent missed. */
   save_authoring_contract?: SaveAuthoringContract;
+  retained_read_draft?: {
+    id: string;
+    document_navigation?: { document_url_input: string; url: string };
+  };
   /** Detector warnings the audit emitted that the agent acked through.
    *  Present when the audit committed despite emitting one or more
    *  `ackReason: 'required'` issues — the runtime echoes the resolved
@@ -250,7 +312,35 @@ export async function submitTriagePlan(rawArgs: unknown): Promise<SubmitTriagePl
   // page-script even with no cookie present.
   const inferredTier = inferTier(session.intercepted);
   const tierAboveFloor = tierRank(args.expected_tier) > tierRank(inferredTier);
-  if (tierAboveFloor) {
+  const order = activePublicReadOrder();
+  const draftId =
+    args.expected_tier === 'page-script' &&
+    order &&
+    order.key === session.publicReadOrderKey &&
+    order.platform === platform &&
+    order.capability === args.capability
+      ? retainedReadDraftId(session, args.capability)
+      : undefined;
+  const navigation = draftId && order ? observedDocumentInput(order, session) : undefined;
+  const retainedSave =
+    draftId && order && navigation
+      ? retainedDocumentSave(
+          order,
+          session.intercepted.map((doc) => ({
+            ...doc,
+            observed_retained_document: retainedDocumentForCapture(session, doc),
+          })),
+        )
+      : undefined;
+  const retainedDraft = draftId
+    ? { id: draftId, ...(navigation ? { document_navigation: navigation } : {}) }
+    : undefined;
+  const retainedHint = retainedReaderHint(
+    retainedSave !== undefined,
+    draftId,
+    navigation !== undefined,
+  );
+  if (tierAboveFloor && !retainedHint) {
     triageWarnings.push({
       kind: 'tier_above_inferred_floor',
       message:
@@ -454,13 +544,18 @@ export async function submitTriagePlan(rawArgs: unknown): Promise<SubmitTriagePl
     ok: true,
     phase: 'lift',
     next_phase: 'lift',
+    ...(retainedSave
+      ? { suggested_save_arguments: { ...retainedSave, session_id: session.id } }
+      : {}),
+    ...(retainedDraft ? { retained_read_draft: retainedDraft } : {}),
     message:
       `Triage plan committed and approved — entering LIFT for surface \`${args.surface_label}\`. ` +
       ackInstructionLine +
       `${liftBudgetLine} ` +
-      (tierAboveFloor
-        ? `Your triage said expected_tier=${args.expected_tier}; the captures infer a lighter ${inferredTier} floor — try ${inferredTier} FIRST, fall back to ${args.expected_tier} only if it doesn't work. `
-        : `Tier suggestion (${args.expected_tier}) is informational; aim T0 (fetch) → T1 (page-script) → T2 (recorded-path) in order anyway. `) +
+      (retainedHint ??
+        (tierAboveFloor
+          ? `Your triage said expected_tier=${args.expected_tier}; the captures infer a lighter ${inferredTier} floor — try ${inferredTier} FIRST, fall back to ${args.expected_tier} only if it doesn't work. `
+          : `Tier suggestion (${args.expected_tier}) is informational; aim T0 (fetch) → T1 (page-script) → T2 (recorded-path) in order anyway. `)) +
       `RE-active tools (try_generator, set_breakpoint, evaluate_on_frame, install_page_init_script) ` +
       `are now unlocked. ` +
       `If reality contradicts the verdict (e.g. T0 (fetch) attempts silently 403 on a "looks clean" surface), ` +

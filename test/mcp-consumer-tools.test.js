@@ -153,6 +153,28 @@ test('consumer MCP tools reject unknown input structurally and preserve bounded 
   assert.deepEqual(waitOptions, { after_state_version: 8, wait_timeout_ms: 0 });
 });
 
+test('describe_installed_package sends one local inspection request and rejects execution fields', async () => {
+  const { KluraConsumerClientV1 } = require('../dist/consumer/client.js');
+  const requests = [];
+  const client = new KluraConsumerClientV1({
+    invoke_daemon: async (route, body) => {
+      requests.push({ route, body });
+      return { kind: 'consumer_failure', code: 'package_not_installed' };
+    },
+  });
+  const tool = createConsumerMcpTools(client).find((entry) => entry.name === TOOL_NAMES.describeInstalledPackage);
+  assert.deepEqual(tool.annotations, { readOnlyHint: true, openWorldHint: false });
+  const selector = { package_id: 'local-shop' };
+  await tool.handler(selector);
+  await tool.handler({ ...selector, capability: 'save_favorite' });
+  const unexpected = await tool.handler({ ...selector, session_name: 'personal' });
+  assert.equal(unexpected.code, 'invalid_options');
+  assert.deepEqual(requests, [
+    { route: '/consumer/installed/describe', body: { ...selector, capability: null } },
+    { route: '/consumer/installed/describe', body: { ...selector, capability: 'save_favorite' } },
+  ]);
+});
+
 test('start_scrape_run publishes its options contract and rejects bad bounds before the client', async () => {
   let startCalls = 0;
   const tools = createConsumerMcpTools({
@@ -449,6 +471,36 @@ test('MCP server advertises the packaged runtime version and exact build identit
       `klura runtime build ${runtimeBuildInfo.build_id}`,
     );
   } finally {
+    await server.close();
+  }
+});
+
+test('a locally embedded tool cannot replace an existing name or dispatch an unlisted tool', async () => {
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+  const tool = { name: 'private_action', description: 'A scoped example.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: false }, responseSurface: 'consumer',
+    handler: async () => ({ kind: 'scoped_result' }) };
+  await assert.rejects(createKluraMcpServer({ additionalConsumerTools: [
+    { ...tool, name: 'call_package_action' },
+  ] }), /unique name/);
+  const server = await createKluraMcpServer({ additionalConsumerTools: [tool],
+    allowedToolNames: ['private_action'], consumerClient: {
+      callAction: async () => assert.fail('hidden action was dispatched'),
+    } });
+  const client = new Client({ name: 'scoped-test', version: '1' });
+  const [left, right] = InMemoryTransport.createLinkedPair();
+  try {
+    await server.connect(right);
+    await client.connect(left);
+    const listed = await client.listTools();
+    assert.deepEqual(listed.tools.map(t => t.name), ['private_action']);
+    assert.equal(listed.tools[0].annotations.readOnlyHint, false);
+    assert.equal((await client.callTool({ name: 'private_action', arguments: {} })).structuredContent.kind, 'scoped_result');
+    assert.equal((await client.callTool({ name: 'call_package_action', arguments: {} })).isError, true);
+  } finally {
+    await client.close();
     await server.close();
   }
 });

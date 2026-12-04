@@ -57,3 +57,7 @@ test('perform_action schema declares both `text` and `value` (CiC convention)', 
     'schema must keep `value` for backwards compatibility',
   );
 });
+
+test('a model can request replacement of a prefilled value in the MCP schema', () => {
+  assert.equal(getPerformAction().inputSchema.properties.replace.type, 'boolean');
+});

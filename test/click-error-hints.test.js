@@ -25,9 +25,9 @@ test('extracts cookie-policy-dialog interceptor from real playwright trace', () 
   const hint = buildOverlayInterceptHint(trace);
   assert.ok(hint);
   assert.match(hint, /cookie-policy-dialog/);
-  assert.match(hint, /Dismiss the overlay first/);
-  assert.match(hint, /key_press.*Escape/);
-  assert.match(hint, /Do NOT call `start_remote_session`/);
+  assert.match(hint, /regular dismissible banner or dialog/);
+  assert.match(hint, /action: "key_press", selector: "", text: "Escape"/);
+  assert.match(hint, /security verification.*with a human or report the blocker/);
 });
 
 test('extracts arbitrary overlay element name from trace', () => {

@@ -1,3 +1,30 @@
+import { previewProblem, retainedDocumentForCapture } from '../response/retained-document';
+import { jsonRowsSchema, publishedRowsForCapture } from '../response/published-json-rows';
+import { listingForCapture, observedRowsSchema } from '../response/public-read-rows';
+import { discoverObservedPage } from '../factory/public-package/discovered-page';
+import {
+  DERIVED_READERS,
+  type DerivedReader,
+  evidenceRejection,
+  orderedReadEvidence,
+} from '../factory/public-package/ordered-read-evidence';
+import type { ReadDraftInput } from '../factory/public-package/saved-read-review';
+import { fieldsForCapture } from '../response/public-read-fields';
+import { observedBrowserExamples } from '../factory/public-package/observed-browser-examples';
+import {
+  activePublicReadOrder,
+  publicReadCaptures,
+  type PublicReadOrder,
+} from '../working-dir/public-read-order';
+import { parseExportReview } from '../factory/public-package/export-review';
+import {
+  discoverPublicRead,
+  namedPublicReadExamples,
+} from '../factory/public-package/discovered-read';
+import type { InterceptedRequest } from '../drivers/types/network';
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { lookupToken } from '../gate/store';
 import { pool } from '../runtime-state';
 import {
   asNonEmptyBoundedString,
@@ -7,8 +34,9 @@ import {
 } from '../validators';
 import { checkpointEvent, invokeCheckpointAndGate, type CheckpointEnvelope } from '../checkpoints';
 import { probeStrategySelectors } from '../strategies/probe';
-import { collectParamExamples } from '../strategies/probe-helpers';
+import { paramExampleValues } from '../strategies/probe-helpers';
 import { isMutatingStrategy } from '../gate/save-warnings-mutating-verification';
+import { isSecretLeafKey } from '../gate/credential-secrets';
 import {
   verifySavedStrategy,
   verifyStrategyCandidate,
@@ -50,11 +78,11 @@ import {
 import { enumerateStringParams, readCurrentUrl } from './_internals';
 import { collectScannedFields } from '../strategies/validate/helpers';
 import { assessReadCandidateEligibility } from '../strategies/read-candidate-eligibility';
+import { readDrafts } from '../working-dir/read-draft';
 import {
   reviewedReadDraftInput,
-  verifyReviewedReadDraft,
+  stageAndVerifyReviewedRead,
 } from '../factory/public-package/save-draft-verification';
-import { rejectAgentEmittedRuntimeMeta } from '../strategies/validate/notes';
 import type { LiteralClassification, ObservedSiblingItem } from '../gate/save-audit';
 import { collectUnsavedHotXhrEndpoints } from '../audit/drive/xhr-noise';
 import { detectAuthGatedWithoutAuthPrereq } from '../gate/save-warnings';
@@ -137,9 +165,25 @@ function pathMatchesTemplate(urlPath: string, template: readonly string[]): bool
  *  already caps the endpoint count. */
 const MAX_CHECKLIST_URL_CHARS = 200;
 
+// A reviewed call example counts only as an object carrying this input and a result.
+function isObservedExampleFor(example: unknown, input: unknown): boolean {
+  if (!example || typeof example !== 'object') return false;
+  const { input: exampleInput, data } = example as { input?: unknown; data?: unknown };
+  return isDeepStrictEqual(exampleInput, input) && data !== undefined;
+}
+
 function truncateForChecklist(value: string): string {
   if (typeof value !== 'string' || value.length <= MAX_CHECKLIST_URL_CHARS) return value;
-  return `${value.slice(0, MAX_CHECKLIST_URL_CHARS)}…[${value.length} chars]`;
+  const fingerprint = createHash('sha256').update(value).digest('hex').slice(0, 12);
+  return `${value.slice(0, MAX_CHECKLIST_URL_CHARS)}…[${value.length} chars; sha256:${fingerprint}]`;
+}
+
+function fullPathForChecklist(sampleUrl: string, fallback: string): string {
+  try {
+    return new URL(sampleUrl).pathname;
+  } catch {
+    return fallback;
+  }
 }
 
 export function collectObservedSiblingsForAudit(
@@ -158,10 +202,11 @@ export function collectObservedSiblingsForAudit(
   const out: ObservedSiblingItem[] = [];
   for (const endpoint of hot) {
     if (own.some((t) => pathMatchesTemplate(endpoint.urlPath, t))) continue;
+    const fullPath = fullPathForChecklist(endpoint.sampleUrl, endpoint.urlPath);
     out.push({
       method: endpoint.method,
       url: truncateForChecklist(endpoint.sampleUrl),
-      key: `${endpoint.method} ${truncateForChecklist(endpoint.urlPath)}`,
+      key: `${endpoint.method} ${truncateForChecklist(fullPath)}`,
     });
   }
   return out;
@@ -172,7 +217,11 @@ export function collectObservedSiblingsForAudit(
  *  continue to work; the runner unwraps `err.timings` to capture cost data. */
 export class SaveStrategyRejection extends Error {
   timings: SaveStrategyTimings;
-  constructor(message: string, timings: SaveStrategyTimings) {
+  constructor(
+    message: string,
+    timings: SaveStrategyTimings,
+    readonly auditToken?: string,
+  ) {
     super(message);
     this.name = 'SaveStrategyRejection';
     this.timings = timings;
@@ -532,6 +581,15 @@ export async function saveStrategyFromCapture(args: {
     if (parsedFields) {
       for (const [k, v] of Object.entries(parsedFields)) {
         if (k.length === 0 || v.length === 0) continue;
+        // Credential inputs are never promoted into caller examples or
+        // save-audit contracts. The capture retains the field shape with a
+        // redacted value; the author must model authentication separately.
+        if (isSecretLeafKey(k)) {
+          if (!cleanups.includes('omitted credential fields from the captured request body')) {
+            cleanups.push('omitted credential fields from the captured request body');
+          }
+          continue;
+        }
         // Skip if the field name collides with an auto-lifted query param —
         // its templating already covers this name.
         if (liftedParams[k]) continue;
@@ -758,6 +816,11 @@ export async function saveStrategy(
     token?: string;
     answers?: import('../strategies/skills').AuditAnswers;
     previousStrategy?: Strategy;
+    publicRead?: unknown;
+    observedPageDraft?: ReadDraftInput;
+    observedNavigationUrl?: string;
+    observedRows?: unknown;
+    observedJsonRows?: unknown;
   },
 ): Promise<{
   ok: true;
@@ -792,9 +855,9 @@ export async function saveStrategy(
   const timings = newTimings();
   // Helper to throw `invalid_strategy:` errors with timings attached so the
   // runner can read where time went on rejected attempts.
-  const rejectWithTimings = (message: string): never => {
+  const rejectWithTimings = (message: string, auditToken?: string): never => {
     timings.total_ms = Date.now() - t0;
-    throw new SaveStrategyRejection(message, { ...timings });
+    throw new SaveStrategyRejection(message, { ...timings }, auditToken);
   };
 
   // Funnel for SURFACED audit rejections. Renders the envelope, then applies
@@ -823,6 +886,7 @@ export async function saveStrategy(
         rejection,
         renderedMessage: rendered,
       }),
+      rejection.token,
     );
   };
 
@@ -860,27 +924,52 @@ export async function saveStrategy(
     }
   }
 
-  // `runtime_meta` is runtime-owned. Reject any agent-emitted value before
-  // stamping our own fields.
-  try {
-    rejectAgentEmittedRuntimeMeta(data as Record<string, unknown>);
-  } catch (e) {
-    if (e instanceof Error) rejectWithTimings(e.message);
-    throw e;
+  const submittedBody: unknown = data;
+  if (submittedBody === null || typeof submittedBody !== 'object' || Array.isArray(submittedBody)) {
+    rejectWithTimings('invalid_strategy: strategy must be a complete strategy object.');
+  }
+  // A body returned by get_strategy may include proofs or observations.
+  // Discard the entire caller-supplied block before any audit reads it.
+  if (Object.hasOwn(data, 'runtime_meta')) {
+    data = { ...data };
+    delete data.runtime_meta;
   }
 
   // ---- Build observation inputs (shared by validators, audit, probe) ----
   // Single `getInterceptedRequests` read; reuse for capturedUrls,
   // capturedEndpointPaths, and ws-frame verification.
   let observedUrlsForAudit: readonly string[] = [];
+  let observedRequests: readonly InterceptedRequest[] = [];
   let sessionForAudit: import('../drivers/types/session').Session | null = null;
   let capturedEndpointPaths: Set<string> | undefined;
   if (sessionId) {
     try {
       const session = pool.getSession(sessionId);
       const driver = pool.driverFor(session.id);
-      const captured = await driver.getInterceptedRequests(session).catch(() => []);
-      const capturedUrls = captured
+      const current = await driver.getInterceptedRequests(session).catch(() => null);
+      const captured = current ?? [];
+      if (
+        current &&
+        data.strategy === 'page-script' &&
+        session.publicReadOrderKey &&
+        activePublicReadOrder()?.key === session.publicReadOrderKey
+      ) {
+        const annotated = current.map((r) => ({
+          ...r,
+          observed_public_listing: listingForCapture(session, r),
+          observed_public_fields: fieldsForCapture(session, r),
+        }));
+        observedRequests = publicReadCaptures(session, annotated, capability);
+      } else {
+        observedRequests =
+          current &&
+          audit?.publicRead !== undefined &&
+          data.strategy === 'fetch' &&
+          data.method === 'GET'
+            ? publicReadCaptures(session, current, capability)
+            : captured;
+      }
+      const capturedUrls = observedRequests
         .map((r) => (typeof r.url === 'string' ? r.url : null))
         .filter((u): u is string => !!u);
       const visited = Array.isArray(session.visitedUrls) ? session.visitedUrls : [];
@@ -994,6 +1083,15 @@ export async function saveStrategy(
   // (`/users/{{recipient}}/reply`) is grounded by matching the session's
   // captured URLs against the endpoint template here. See
   // derivePathSegmentObservations.
+  const resolveDerivedAnswers =
+    audit?.publicRead !== undefined ||
+    audit?.observedPageDraft !== undefined ||
+    Boolean(
+      data.strategy === 'page-script' &&
+      sessionForAudit?.publicReadOrderKey &&
+      sessionForAudit.publicReadOrderKey === activePublicReadOrder()?.key &&
+      observedRequests.some((request) => request.observed_public_fields?.length),
+    );
   if (observedParamValues && sessionForAudit) {
     const dataObj = data as Record<string, unknown>;
     const endpoint = typeof dataObj.endpoint === 'string' ? dataObj.endpoint : '';
@@ -1020,6 +1118,7 @@ export async function saveStrategy(
     }
   }
   const auditEvidence: SaveEvidence = {
+    observedNavigationUrl: audit?.observedNavigationUrl,
     sessionId: sessionId ?? '',
     session: sessionForAudit,
     observedSiblings: collectObservedSiblingsForAudit(sessionForAudit, platform, data),
@@ -1102,6 +1201,7 @@ export async function saveStrategy(
       strategy: data,
       evidence: auditEvidence,
       auditInput: {
+        resolveDerivedAnswers,
         token: audit?.token,
         answers: buildAuditAnswers(),
         acks: {},
@@ -1162,6 +1262,7 @@ export async function saveStrategy(
       strategy: data,
       evidence: auditEvidence,
       auditInput: {
+        resolveDerivedAnswers,
         token: audit?.token,
         answers: buildAuditAnswers(),
         acks: resolvedAcks,
@@ -1215,7 +1316,140 @@ export async function saveStrategy(
   // Runs ONLY when (a) audit pre-check committed, AND (b) the strategy
   // carries probe-able prereqs. Most rejected-attempt paths never reach
   // this block.
-  if (hasProbeablePrereqs(data)) {
+  // The reviewed package executes this read through its compiled consumer
+  // strategy or replays its exact evidence. A second selector probe would
+  // visit the same page before the package verification below.
+  let reviewedDraft =
+    sessionId && !audit?.publicRead ? reviewedReadDraftInput(platform, capability) : undefined;
+  if (audit?.observedPageDraft) {
+    if (
+      reviewedDraft &&
+      !isDeepStrictEqual(
+        reviewedDraft.review.capabilities[capability],
+        audit.observedPageDraft.review.capabilities[capability],
+      )
+    ) {
+      throw Error(
+        'invalid_strategy: an existing contract differs from the observed page reader. Use the existing reviewed contract or review this change explicitly.',
+      );
+    }
+    if (
+      audit.observedJsonRows !== undefined &&
+      reviewedDraft?.examples &&
+      !isDeepStrictEqual(reviewedDraft.examples, audit.observedPageDraft.examples)
+    )
+      throw Error(
+        'invalid_strategy: the captured JSON rows differ from the reviewed expected results.',
+      );
+    if (audit.observedJsonRows !== undefined && reviewedDraft)
+      reviewedDraft = { ...reviewedDraft, examples: audit.observedPageDraft.examples };
+    reviewedDraft ??= audit.observedPageDraft;
+  }
+  const requestedExamples = sessionForAudit?.publicReadExamples;
+  const requiredExamples =
+    requestedExamples && Object.hasOwn(requestedExamples, capability)
+      ? requestedExamples[capability]
+      : undefined;
+  if (
+    audit?.observedRows !== undefined &&
+    (!requiredExamples ||
+      !sessionForAudit?.publicReadOrderKey ||
+      sessionForAudit.publicReadOrderKey !== activePublicReadOrder()?.key ||
+      sessionForAudit.graph !== 'discover' ||
+      sessionForAudit.originBlockedObservations?.length ||
+      (sessionForAudit.identity && sessionForAudit.identity !== 'default') ||
+      data.strategy !== 'page-script' ||
+      !reviewedDraft ||
+      audit.publicRead !== undefined)
+  ) {
+    throw Error(
+      'invalid_strategy: observed_rows needs the matching anonymous discovery order and a reviewed browser list strategy.',
+    );
+  }
+  if (requiredExamples && audit?.publicRead === undefined) {
+    if (!reviewedDraft) {
+      throw Error(
+        data.strategy === 'page-script'
+          ? 'invalid_strategy: an ordered browser read is not saved from a hand-written body. Call save_strategy with only ' +
+              'platform, capability and session_id: Klura derives the reader from the evidence this session retained and ' +
+              'reports what is missing. When the data came from a public GET response, save a `fetch` strategy with ' +
+              'public_read.fields instead.'
+          : 'invalid_strategy: public_read fields are required to verify this discovery order’s public example inputs.',
+      );
+    }
+    const spec = parseExportReview(reviewedDraft.review).capabilities[capability];
+    const order = activePublicReadOrder();
+    if (
+      !spec ||
+      spec.contract.effect !== 'read' ||
+      spec.contract.authentication.mode !== 'none' ||
+      reviewedDraft.memberScope ||
+      (order &&
+        (order.platform !== platform ||
+          order.capability !== capability ||
+          spec.contract.description !== order.purpose))
+    ) {
+      throw Error(
+        'invalid_strategy: the saved review does not describe this anonymous read order.',
+      );
+    }
+    const fixtures = spec.fixtures;
+    const inputs = namedPublicReadExamples(requiredExamples, Object.keys(data.notes?.params ?? {}));
+    if (
+      !inputs.every((input) =>
+        fixtures.some((f) => f.kind === 'call' && isDeepStrictEqual(f.input, input)),
+      )
+    ) {
+      throw Error(
+        'invalid_strategy: the reviewed call fixtures omit a requested public input. Add the missing observation before verification.',
+      );
+    }
+    if (
+      order &&
+      sessionForAudit?.publicReadOrderKey === order.key &&
+      audit?.observedJsonRows === undefined
+    ) {
+      const observed = observedBrowserExamples(
+        spec,
+        data,
+        observedRequests,
+        inputs,
+        audit?.observedRows === undefined
+          ? undefined
+          : { selection: audit.observedRows, origin: order.origin },
+      );
+      if (observed) {
+        const supplied = reviewedDraft.examples;
+        if (
+          supplied &&
+          (supplied.length !== observed.length ||
+            !observed.every((sample) => supplied.some((prior) => isDeepStrictEqual(prior, sample))))
+        ) {
+          throw Error(
+            'invalid_strategy: the configured expected results differ from the observed public fields.',
+          );
+        }
+        reviewedDraft = { ...reviewedDraft, examples: observed };
+      }
+    }
+    const observations = reviewedDraft.examples;
+    if (observations === undefined) {
+      reviewedDraft = { ...reviewedDraft, requireSavedEvidence: true };
+    } else if (
+      !Array.isArray(observations) ||
+      observations.length !== fixtures.length ||
+      fixtures.some(
+        (f) =>
+          f.kind !== 'call' ||
+          observations.filter((ex: unknown) => isObservedExampleFor(ex, f.input)).length !== 1,
+      )
+    ) {
+      throw Error(
+        'invalid_strategy: each reviewed call fixture needs an observed expected result before verification.',
+      );
+    }
+  }
+  if (!reviewedDraft && audit?.publicRead === undefined && hasProbeablePrereqs(data)) {
     timings.probe_skipped = false;
     const tProbeStart = Date.now();
     // Snapshot the LIVE session's storage state to its identity path so the
@@ -1305,6 +1539,7 @@ export async function saveStrategy(
       strategy: data,
       evidence: auditEvidence,
       auditInput: {
+        resolveDerivedAnswers,
         token: audit?.token,
         answers: buildAuditAnswers(),
         // resolvedAcks already reflects harness-attested verdicts when an
@@ -1347,7 +1582,7 @@ export async function saveStrategy(
       readVerificationArgs =
         declared?.args && Object.keys(declared.args).length > 0
           ? declared.args
-          : collectParamExamples(data);
+          : paramExampleValues(data);
       const assessment = assessReadCandidateEligibility(
         data,
         platform,
@@ -1362,22 +1597,56 @@ export async function saveStrategy(
     }
   }
 
-  const reviewedDraft = sessionId ? reviewedReadDraftInput(platform, capability) : undefined;
-  if (
-    reviewedDraft &&
-    (!readCandidateEligible ||
-      (sessionForAudit?.identity && sessionForAudit.identity !== 'default'))
-  ) {
-    throw new Error(
-      'invalid_strategy: package preflight requires a verified-safe public read and complete example inputs.',
+  if (audit?.publicRead !== undefined) {
+    if (
+      !sessionForAudit ||
+      !readCandidateEligible ||
+      !readVerificationArgs ||
+      (sessionForAudit.identity && sessionForAudit.identity !== 'default')
+    ) {
+      throw new Error(
+        'invalid_strategy: public_read needs an anonymous session, a safe read and complete example inputs.',
+      );
+    }
+    reviewedDraft = discoverPublicRead(
+      platform,
+      capability,
+      data,
+      audit.publicRead,
+      readVerificationArgs,
+      observedRequests,
+      requiredExamples,
     );
   }
+  if (reviewedDraft) {
+    if (!readCandidateEligible) {
+      throw new Error(
+        'invalid_strategy: package preflight requires a verified-safe read and complete example inputs.',
+      );
+    }
+    const member =
+      parseExportReview(reviewedDraft.review).capabilities[capability]?.contract.authentication
+        .mode === 'required';
+    const namedSession = Boolean(
+      sessionForAudit?.identity && sessionForAudit.identity !== 'default',
+    );
+    if (member !== namedSession) {
+      throw new Error(
+        'invalid_strategy: the discovery session must match the reviewed access mode (anonymous or named member).',
+      );
+    }
+  }
   if (readCandidateEligible && readVerificationArgs) {
-    const candidate = skills.stageValidatedStrategyCandidate(platform, capability, data, sessionId);
-    candidateId = candidate.candidate_id;
     const verified = reviewedDraft
-      ? await verifyReviewedReadDraft(reviewedDraft, candidate, changelog)
-      : await verifyStrategyCandidate(candidate, readVerificationArgs, pool, changelog);
+      ? await stageAndVerifyReviewedRead(reviewedDraft, capability, data, sessionId, changelog)
+      : await verifyStrategyCandidate(
+          skills.stageValidatedStrategyCandidate(platform, capability, data, sessionId),
+          readVerificationArgs,
+          pool,
+          changelog,
+          sessionForAudit?.identity,
+        );
+    candidateId = verified.candidate_id;
     postSaveValidation = verified;
     active = verified.active;
     filePath = verified.path;
@@ -1419,6 +1688,7 @@ export async function saveStrategy(
           readVerificationArgs,
           pool,
           changelog,
+          session.identity,
         );
         postSaveValidation = verified;
         active = verified.active;
@@ -1551,7 +1821,7 @@ export async function saveStrategy(
       const verifyArgs: Record<string, unknown> =
         declared?.args && Object.keys(declared.args).length > 0
           ? declared.args
-          : collectParamExamples(data);
+          : paramExampleValues(data);
 
       // If the saved strategy templates any {{placeholder}} that verifyArgs
       // doesn't satisfy, running execute() with the unsatisfied keys produces
@@ -1664,6 +1934,7 @@ export async function saveStrategy(
               verifyArgs,
               pool,
               activeVerificationProof,
+              session.identity,
             );
           }
         }
@@ -2022,14 +2293,15 @@ export async function updateStrategy(
   data: Strategy,
   changelog?: string,
   sessionId?: string,
-  audit?: { token?: string; answers?: AuditAnswers },
+  audit?: { token?: string; answers?: AuditAnswers; publicRead?: unknown },
 ): ReturnType<typeof saveStrategy> {
   const existing = skills.loadStrategies(platform, capability);
   if (existing.length === 0) {
     throw new SaveStrategyRejection(
       `no_saved_strategy_to_update: ${platform}/${capability} has no saved strategy to amend. ` +
-        `update_strategy improves an EXISTING strategy; to create the first one, run the ` +
-        `discover → lift → save_strategy flow.`,
+        `update_strategy requires an active strategy. If the previous save returned an inactive candidate, ` +
+        `use its candidate_id and saved evidence with review_strategy_candidate. To submit a corrected ` +
+        `first strategy, use save_strategy in the existing lift session.`,
       newTimings(),
     );
   }
@@ -2053,14 +2325,6 @@ export async function updateStrategy(
       newTimings(),
     );
   }
-  const submitted = data as Strategy & { runtime_meta?: unknown };
-  const withoutRuntimeMeta =
-    submitted.runtime_meta === undefined
-      ? data
-      : ({
-          ...submitted,
-          runtime_meta: undefined,
-        } as Strategy);
   // Tier-matched: an amend compares against (and inherits notes from) the
   // file on the SAME tier when the capability has files on several — the
   // unobserved_url grandfather set and the notes fallback both key off it.
@@ -2069,13 +2333,12 @@ export async function updateStrategy(
     ? existing.find((s) => s.strategy === submittedTier)
     : undefined) ?? existing[0]) as Strategy | undefined;
   const updateData =
-    !Object.prototype.hasOwnProperty.call(submitted, 'notes') &&
-    existingStrategy?.notes !== undefined
+    !Object.prototype.hasOwnProperty.call(data, 'notes') && existingStrategy?.notes !== undefined
       ? ({
-          ...withoutRuntimeMeta,
+          ...data,
           notes: existingStrategy.notes,
         } as Strategy)
-      : withoutRuntimeMeta;
+      : data;
   try {
     return await saveStrategy(
       platform,
@@ -2090,6 +2353,7 @@ export async function updateStrategy(
     throw new SaveStrategyRejection(
       err.message.replaceAll(TOOL_NAMES.saveStrategy, TOOL_NAMES.updateStrategy),
       err.timings,
+      err.auditToken,
     );
   }
 }
@@ -2101,12 +2365,338 @@ export async function updateStrategy(
 import type { ToolDef } from '../tools/types';
 import { patchStep } from '../public-api';
 
+// A save token binds the review checklist, which can be shared by two
+// different bodies. Enable a short retry only for an unambiguous original
+// submission. Consumed/expired tokens cannot revive a draft.
+type AgentSaveTool = typeof TOOL_NAMES.saveStrategy | typeof TOOL_NAMES.updateStrategy;
+interface AgentSaveArgs {
+  address?: string;
+  reader?: string;
+  read_draft_id?: string;
+  observed_page_url?: string;
+  observed_rows?: unknown;
+  observed_json_rows?: unknown;
+  public_read?: unknown;
+  platform: string;
+  capability: string;
+  session_id: string;
+  strategy?: Strategy;
+  changelog?: string;
+  audit_token?: string;
+  audit_answers?: AuditAnswers;
+}
+interface PendingSave {
+  readDraftId?: string;
+  observedPageUrl?: string;
+  observedRows?: unknown;
+  observedJsonRows?: unknown;
+  publicRead?: unknown;
+  tool: AgentSaveTool;
+  sessionId: string;
+  platform: string;
+  capability: string;
+  strategy: Strategy;
+  changelog?: string;
+}
+const pendingSaves = new WeakMap<NonNullable<ReturnType<typeof lookupToken>>, PendingSave | null>();
+
+const ongoingSaveRetries = new WeakSet<NonNullable<ReturnType<typeof lookupToken>>>();
+
+async function dispatchAgentSave(
+  tool: AgentSaveTool,
+  args: AgentSaveArgs,
+): ReturnType<typeof saveStrategy> {
+  if (typeof args.session_id !== 'string' || args.session_id.trim().length === 0) {
+    throw new Error(
+      `invalid_strategy: ${tool} requires session_id from start_session for the save audit and verification.`,
+    );
+  }
+  const tokenEntry = args.audit_token ? lookupToken(args.audit_token) : null;
+  let strategy = args.strategy === undefined ? undefined : structuredClone(args.strategy);
+  let changelog = args.changelog;
+  const pending = tokenEntry && pendingSaves.get(tokenEntry);
+  const prior =
+    pending &&
+    pending.sessionId === args.session_id &&
+    pending.tool === tool &&
+    pending.platform === args.platform &&
+    pending.capability === args.capability
+      ? pending
+      : undefined;
+  args = await deriveOrderedReadArguments(tool, args, Boolean(prior));
+  const shortDraftRetry = !strategy && prior?.readDraftId === args.read_draft_id && prior;
+  if (
+    args.observed_page_url === undefined &&
+    prior?.observedPageUrl === undefined &&
+    args.read_draft_id !== undefined &&
+    !shortDraftRetry
+  ) {
+    const session = pool.getSession(args.session_id);
+    const steps = strategy?.prerequisites;
+    const step = Array.isArray(steps) && steps.length === 1 ? steps[0] : undefined;
+    if (
+      tool !== TOOL_NAMES.saveStrategy ||
+      session.platform !== args.platform ||
+      session.graph !== 'discover' ||
+      (session.identity && session.identity !== 'default') ||
+      session.originBlockedObservations?.length ||
+      !session.declaredCapabilities?.some((d) => d.capability === args.capability) ||
+      strategy?.strategy !== 'page-script' ||
+      step?.kind !== 'js-eval' ||
+      step.expression !== undefined ||
+      typeof step.url !== 'string' ||
+      !URL.canParse(step.url)
+    ) {
+      throw Error(
+        'invalid_strategy: read_draft_id requires the same anonymous capability and one js-eval prerequisite with an HTTPS URL and no expression.',
+      );
+    }
+    const draft = readDrafts(args.platform, args.capability).find(
+      (row) => row.id === args.read_draft_id,
+    );
+    if (!draft || new URL(step.url).origin !== draft.origin) {
+      throw Error('invalid_strategy: read draft missing or from another origin.');
+    }
+    step.expression = draft.expression;
+  }
+  // The requested package contract belongs to the pending save. A full-body
+  // audit reply must verify it just as a short reply does, even after edits.
+  const publicRead = args.public_read === undefined ? prior?.publicRead : args.public_read;
+  const observedPageUrl = args.observed_page_url ?? prior?.observedPageUrl;
+  const observedRows = args.observed_rows === undefined ? prior?.observedRows : args.observed_rows;
+  const observedJsonRows =
+    args.observed_json_rows === undefined ? prior?.observedJsonRows : args.observed_json_rows;
+  if (
+    observedJsonRows !== undefined &&
+    (observedPageUrl === undefined || observedRows !== undefined)
+  )
+    throw Error(
+      'invalid_strategy: use observed_json_rows with observed_page_url and without observed_rows.',
+    );
+  if (
+    observedRows !== undefined &&
+    (tool !== TOOL_NAMES.saveStrategy || publicRead !== undefined)
+  ) {
+    throw Error('invalid_strategy: use observed_rows with a reviewed public list strategy.');
+  }
+  let observedPageDraft: ReadDraftInput | undefined;
+  let observedNavigationUrl: string | undefined;
+  if (observedPageUrl !== undefined) {
+    const order = activePublicReadOrder();
+    const session = pool.getSession(args.session_id);
+    if (
+      tool !== TOOL_NAMES.saveStrategy ||
+      args.strategy !== undefined ||
+      publicRead !== undefined ||
+      !order ||
+      order.capability !== args.capability ||
+      order.platform !== args.platform ||
+      session.platform !== order.platform ||
+      session.publicReadOrderKey !== order.key ||
+      session.graph !== 'discover' ||
+      session.originBlockedObservations?.length ||
+      (session.identity && session.identity !== 'default')
+    ) {
+      throw Error(
+        'invalid_strategy: observed_page_url ' +
+          observedPageUrlProblem(
+            tool,
+            args.strategy !== undefined || publicRead !== undefined,
+            order,
+            args,
+            session,
+          ) +
+          '.',
+      );
+    }
+    const requests = await pool.driverFor(session.id).getInterceptedRequests(session);
+    const captured = requests.map((r) => ({
+      ...r,
+      observed_retained_document: retainedDocumentForCapture(session, r),
+      observed_public_json_rows: publishedRowsForCapture(session, r),
+      observed_public_listing: listingForCapture(session, r),
+      observed_public_fields: fieldsForCapture(session, r),
+    }));
+    const retainedId = args.read_draft_id ?? prior?.readDraftId;
+    if (retainedId !== undefined && (observedRows !== undefined || observedJsonRows !== undefined))
+      throw Error(
+        'invalid_strategy: a retained document reader cannot be combined with a row selection.',
+      );
+    const orderedCaptures = publicReadCaptures(session, captured, order.capability);
+    let derived: ReturnType<typeof discoverObservedPage>;
+    try {
+      let rows: Parameters<typeof discoverObservedPage>[3];
+      if (retainedId !== undefined) rows = { readDraftId: retainedId };
+      else if (observedJsonRows !== undefined) rows = { json: observedJsonRows };
+      else if (observedRows !== undefined) {
+        rows = {
+          selection: observedRows,
+          review: reviewedReadDraftInput(args.platform, args.capability),
+        };
+      }
+      derived = discoverObservedPage(order, observedPageUrl, orderedCaptures, rows);
+    } catch (error) {
+      // Answer a failed path with the whole picture, so the next call fixes the evidence
+      // instead of trying another path.
+      const { evidence } = orderedReadEvidence({
+        order,
+        captures: orderedCaptures,
+        rowSelection: session.publicRowRequest?.selection,
+        rowUrls: session.publicRowRequest?.urls,
+        review: reviewedReadDraftInput(args.platform, args.capability),
+      });
+      throw Error(
+        (error instanceof Error ? error.message : String(error)) +
+          '\nEvidence for this ordered read: ' +
+          evidence.next_step +
+          '\n' +
+          JSON.stringify(evidence),
+        { cause: error },
+      );
+    }
+    strategy = derived.strategy;
+    observedPageDraft = derived.draft;
+    observedNavigationUrl = observedPageUrl;
+  }
+  if (strategy === undefined) {
+    if (!prior) {
+      throw new Error(
+        `invalid_strategy: ${tool} needs the full strategy on the first call or when no matching unexpired draft is available.`,
+      );
+    }
+    pool.getSession(args.session_id);
+    strategy = prior.strategy;
+    changelog ??= prior.changelog;
+  }
+  // Keep the original independent of any runtime stamping or normalization.
+  const run = tool === TOOL_NAMES.saveStrategy ? saveStrategy : updateStrategy;
+  if (tokenEntry && ongoingSaveRetries.has(tokenEntry)) {
+    throw new Error(
+      `invalid_strategy: ${tool} is already processing this audit token. Wait for that result.`,
+    );
+  }
+  if (tokenEntry) ongoingSaveRetries.add(tokenEntry);
+  try {
+    const result = await run(
+      args.platform,
+      args.capability,
+      structuredClone(strategy),
+      changelog,
+      args.session_id,
+      {
+        token: args.audit_token,
+        answers: args.audit_answers,
+        publicRead,
+        observedPageDraft,
+        observedNavigationUrl,
+        observedRows,
+        observedJsonRows,
+      },
+    );
+    if (tokenEntry) pendingSaves.delete(tokenEntry);
+    return result;
+  } catch (err) {
+    if (!(err instanceof SaveStrategyRejection) || !err.auditToken) throw err;
+    const entry = lookupToken(err.auditToken);
+    if (!entry) throw err;
+    const draft = {
+      readDraftId: args.read_draft_id ?? (!args.strategy ? prior?.readDraftId : undefined),
+      observedPageUrl,
+      observedRows,
+      observedJsonRows,
+      publicRead,
+      tool,
+      sessionId: args.session_id,
+      platform: args.platform,
+      capability: args.capability,
+      strategy,
+      changelog,
+    };
+    const existingDraft = pendingSaves.get(entry);
+    if (existingDraft === undefined) pendingSaves.set(entry, draft);
+    else if (!isDeepStrictEqual(existingDraft, draft)) pendingSaves.set(entry, null);
+    if (pendingSaves.get(entry)) {
+      throw new SaveStrategyRejection(
+        err.message +
+          '\nFor an unchanged strategy, omit its body and send the same target, session, audit_token and checklist answers. Send the full strategy for edits.',
+        err.timings,
+        err.auditToken,
+      );
+    }
+    throw err;
+  } finally {
+    if (tokenEntry) ongoingSaveRetries.delete(tokenEntry);
+  }
+}
+
+const publicReadSchema = {
+  type: 'object',
+  description:
+    'To package an anonymous GET discovered in this session, give its purpose and the public fields the caller needs. Use a JSON pointer for a value. For HTML, point into response.extract output (title: "/title" for an extraction named title). For a list of records, give {items, fields}: items points to the list and each field points into one row. Klura builds the contract and verifies the installed read. Omit this option to reuse a saved review.',
+  properties: {
+    description: { type: 'string' },
+    fields: {
+      type: 'object',
+      additionalProperties: {
+        oneOf: [
+          { type: 'string' },
+          {
+            type: 'object',
+            properties: {
+              items: { type: 'string', description: 'Pointer to the array' },
+              fields: {
+                type: 'object',
+                additionalProperties: { type: 'string' },
+                description: 'Output keys mapped to pointers within each row',
+              },
+            },
+            required: ['items', 'fields'],
+            additionalProperties: false,
+          },
+        ],
+      },
+    },
+    examples: {
+      type: 'array',
+      items: { type: 'object' },
+      maxItems: 4,
+      description: 'Optional additional inputs already observed in this session.',
+    },
+  },
+  required: ['description', 'fields'],
+  additionalProperties: false,
+};
+
+const saveAuditAnswersSchema = {
+  type: 'object',
+  description:
+    'Answers to the classifiers in the latest save rejection. Pass these beside audit_token.',
+  properties: {
+    literal_provenance: {
+      type: 'object',
+      description:
+        'Keys are strategy field paths from the checklist (for example endpoint or body.title). Values are "static", "single_entity", {caller_input: "<param>"} or {prereq_output: "<binding>"}. Omit auto_classified fields.',
+    },
+    mutating_verification_required: {
+      type: 'string',
+      description:
+        'How to verify the side effect. For a JSON receipt, use transaction-shape and name the observed confirmation field returned in the body.',
+    },
+    user_confirmation: {
+      type: 'object',
+      description:
+        'When the checklist requests user confirmation, provide user_decision and the verbatim user_quote.',
+    },
+  },
+  additionalProperties: true,
+};
+
 export const TOOL_DEFS: ToolDef[] = [
   {
     name: TOOL_NAMES.saveStrategy,
     phasePolicy: { category: 'triage_and_lift_write', allowedWhenExhaustedIn: ['lift'] },
     description:
-      'Save a discovered execution strategy for a platform capability. klura stores only complete, runnable strategies on disk; iterative progress goes into the capability\'s discovery_artifact via `save_verified_expression` / `add_discovery_note` / `add_resume_pointer`, and into the platform logbook via `record_observed_capability`. On `end_drive` with no complete save, auto-synth drops a recorded-path fallback from perform_action history.\n\n**save_strategy commits the strategy file only.** It does not close the session. The session stays open until you explicitly call `end_drive`. Multi-capability sessions: save each capability, then `end_drive` to finalize. Single-capability sessions: save, persist any RE findings via `add_discovery_note` / `add_resume_pointer`, then `end_drive`. The close-time audit (re_persistence, capability_declaration_required, auto-synth, logbook flush) all live on `end_drive`.\n\nCommon save-time rejections (error message names the field; catalog here to front-load):\n  - **Pre-save audit (two-phase, token-gated)** — first call always rejected with `audit_token` + checklist. Echo on next call with `audit_answers` classifying every literal. The rejection envelope enumerates every classifier inline.\n  - **`user_confirmation` audit** — every save requires the user\'s explicit approval. The first call returns `items.user_confirmation.prompt_for_user` — relay it verbatim to the user, get yes/no, retry with `audit_answers.user_confirmation: {user_decision: "approve"|"reject", user_quote: "<verbatim user reply>"}`. Token binds to the strategy\'s identity slice (capability, tier, target, prereq identity, request-shape keys) — identity changes force a fresh ask; selector/value edits during probe recovery do not.\n  - **Selector self-reference** — prereq extract that reads the id already in `endpoint`/`wsUrl`. Extract from a structural source (URL regex, page global, JSON script tag).\n  - **recorded-path over observed binary WS write** — capability is liftable above recorded-path; start with `inspect_ws_frame` + `try_generator`. Persist partial progress to discovery_artifact and let end_drive auto-synth the fallback.\n  - **fetch with empty `prerequisites: []` that needs in-page cookies** — set `transport: "browser"`.\n  - **`notes.<unknown_subkey>`** — allowlisted keys: `params`, `quirks`, `auth`, `discovery` (string), `observed_capabilities[]`, `changelog`, `anchor_type`, `save_warnings`, `save_warnings_acked`.\n  - **Save-time warnings** — `unparametrized_session_id`, `unresolved_name_to_id_gap`, `entity_pinned_infra_prereq`. Either fix the strategy or ack inline via `notes.save_warnings_acked: [{kind, reason}]`. Reason required.\n  - **URL not observed in discovery network log** — pass `session_id` so the cross-reference catches recalled-from-training-data endpoints.\n  - **Enum param without grounding** — `kind: "enum"` caller_input needs `observed_values: [{value, label}...]` from captured traffic, or `source: "capability:<slug>"`.\n  - **`status` field on strategy body** — not in the schema. Iterative progress lives in the discovery_artifact, not the strategy body.',
+      'Save a discovered execution strategy for a platform capability. klura stores only complete, runnable strategies on disk; iterative progress goes into the capability\'s discovery_artifact via `save_verified_expression` / `add_discovery_note` / `add_resume_pointer`, and into the platform logbook via `record_observed_capability`. On `end_drive` with no complete save, auto-synth drops a recorded-path fallback from perform_action history.\n\n**Ordered public read:** call with only `platform`, `capability` and `session_id`. Klura derives the page address and the reader from the evidence the session retained (public_read_json_rows, public_read_fields, public_read_rows, or js_eval keep_read_draft per example) and saves when one reader covers every ordered example. Otherwise it answers `evidence_incomplete` with a report per example and one `next_step`; do that step and call again. Called while driving, it ends the drive itself; a derived reader needs no triage plan and no provenance answers.\n\n**save_strategy commits the strategy file only.** It does not close the session. The session stays open until you explicitly call `end_drive`. Multi-capability sessions: save each capability, then `end_drive` to finalize. Single-capability sessions: save, persist any RE findings via `add_discovery_note` / `add_resume_pointer`, then `end_drive`. The close-time audit (re_persistence, capability_declaration_required, auto-synth, logbook flush) all live on `end_drive`.\n\nCommon save-time rejections (error message names the field; catalog here to front-load):\n  - **Pre-save audit (two-phase, token-gated)** — when a checklist needs answers the tool returns `audit_token` and the outstanding items. Echo on next call with `audit_answers` classifying every literal. The rejection envelope enumerates every classifier inline.\n  - **`user_confirmation` audit** — every save requires the user\'s explicit approval. The first call returns `items.user_confirmation.prompt_for_user` — relay it verbatim to the user, get yes/no, retry with `audit_answers.user_confirmation: {user_decision: "approve"|"reject", user_quote: "<verbatim user reply>"}`. Token binds to the strategy\'s identity slice (capability, tier, target, prereq identity, request-shape keys) — identity changes force a fresh ask; selector/value edits during probe recovery do not.\n  - **Selector self-reference** — prereq extract that reads the id already in `endpoint`/`wsUrl`. Extract from a structural source (URL regex, page global, JSON script tag).\n  - **recorded-path over observed binary WS write** — capability is liftable above recorded-path; start with `inspect_ws_frame` + `try_generator`. Persist partial progress to discovery_artifact and let end_drive auto-synth the fallback.\n  - **fetch with empty `prerequisites: []` that needs in-page cookies** — set `transport: "browser"`.\n  - **`notes.<unknown_subkey>`** — allowlisted keys: `params`, `quirks`, `auth`, `discovery` (string), `observed_capabilities[]`, `changelog`, `anchor_type`, `save_warnings`, `save_warnings_acked`.\n  - **Save-time warnings** — `unparametrized_session_id`, `unresolved_name_to_id_gap`, `entity_pinned_infra_prereq`. Either fix the strategy or ack inline via `notes.save_warnings_acked: [{kind, reason}]`. Reason required.\n  - **URL not observed in discovery network log** — pass `session_id` so the cross-reference catches recalled-from-training-data endpoints.\n  - **Enum param without grounding** — `kind: "enum"` caller_input needs `observed_values: [{value, label}...]` from captured traffic, or `source: "capability:<slug>"`.\n  - **`status` field on strategy body** — not in the schema. Iterative progress lives in the discovery_artifact, not the strategy body.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2115,7 +2705,7 @@ export const TOOL_DEFS: ToolDef[] = [
         strategy: {
           type: 'object',
           description:
-            'Strategy body. `strategy` field: "fetch" | "page-script" | "recorded-path". For fetch/page-script: method, baseUrl, endpoint, headers, body. Use page-script (with `origin`) when bot-protection cookies can\'t replay outside the browser — runtime fires the fetch from inside the page. For page-script, declare `notes.anchor_type`: "module" | "protocol" | "dom" | "unknown" (default; treated as fragile). HTML reads add `response: {format: "html", extract: {name: {selector, attr?, multiple?}}}`. Auto-generated values via `generated.<name>`; reference as {{__gen.<name>}}. The canonical schema catalog inlines on every `save_strategy` rejection; anchor durability details at klura://reference#page-script-anchors.',
+            'Complete hand-authored strategy body, required for edits. In an ordered public browser read, omit it: Klura derives the strategy from the evidence the session retained. Klura discards any submitted top-level `runtime_meta` and stamps its own observations. `strategy` field: "fetch" | "page-script" | "recorded-path". For fetch/page-script: method, baseUrl, endpoint, headers, body. Use page-script (with `origin`) when bot-protection cookies can\'t replay outside the browser — runtime fires the fetch from inside the page. For page-script, declare `notes.anchor_type`: "module" | "protocol" | "dom" | "unknown" (default; treated as fragile). HTML reads add `response: {format: "html", extract: {name: {selector, attr?, multiple?}}}`. Auto-generated values via `generated.<name>`; reference as {{__gen.<name>}}. The canonical schema catalog inlines on every `save_strategy` rejection; anchor durability details at klura://reference#page-script-anchors.',
         },
         changelog: {
           type: 'string',
@@ -2128,42 +2718,46 @@ export const TOOL_DEFS: ToolDef[] = [
         },
         audit_token: {
           type: 'string',
-          description: 'Echo the audit_token returned on the prior save_strategy rejection.',
-        },
-        audit_answers: {
-          type: 'object',
           description:
-            'Classification answers per the checklist from the prior rejection. Shape: {literal_provenance: {<path>: "static"|{caller_input:"<param>"}|{prereq_output:"<binds>"}|"single_entity"}, capability_name_justification?: string, observed_siblings: {<"METHOD url">: "recorded"|"not_worth_recording:<reason>"}, user_confirmation: {user_decision: "approve"|"reject", user_quote: "<verbatim user reply>"}}. The rejection envelope enumerates each classifier inline.',
+            'For an unchanged body, echo this save token and the requested answers with the same target and session. Omit strategy or send the complete edited body.',
         },
+        address: {
+          type: 'string',
+          description:
+            'Ordered public read only, optional. The HTTPS page address with each caller input as a whole {{name}} path segment or query value, or just {{page_url}} when the input is the full document URL. Klura infers it from the captured example pages; pass it only when the evidence report says the addresses share no template.',
+        },
+        reader: {
+          type: 'string',
+          enum: [...DERIVED_READERS],
+          description:
+            'Ordered public read only, optional. Which retained evidence to save when you want to override the default order (json_rows, fields, rows, expression). Each is retained by an observation tool: public_read_json_rows, public_read_fields, public_read_rows, js_eval keep_read_draft.',
+        },
+        read_draft_id: {
+          type: 'string',
+          pattern: '^[a-f0-9]{64}$',
+          description:
+            'Optional. Names one retained js_eval reader when several were kept. Without a strategy body in an ordered read, it selects the expression reader. With a page-script body whose single js-eval prerequisite has an HTTPS URL and no expression, it supplies that expression.',
+        },
+        observed_json_rows: {
+          ...jsonRowsSchema,
+          description:
+            'Optional override of the retained public_read_json_rows selection for an ordered read. Omit strategy and public_read.',
+        },
+        observed_rows: {
+          ...observedRowsSchema,
+          description:
+            'Optional override of the retained public_read_rows selection for an ordered read. A label/link list needs one document GET; additional detail GETs require an existing reviewed route. With a reviewed strategy body, verifies its returned rows.',
+        },
+        observed_page_url: {
+          type: 'string',
+          description: 'Earlier name of `address`; accepted with the same meaning.',
+        },
+        public_read: publicReadSchema,
+        audit_answers: saveAuditAnswersSchema,
       },
-      required: ['platform', 'capability', 'strategy', 'session_id'],
+      required: ['platform', 'capability', 'session_id'],
     },
-    handler: (args: any) => {
-      // session_id is in `required` above, but enforce it at the boundary too:
-      // without it, `saveStrategy` silently skips the ENTIRE save-time audit
-      // (literal provenance, user_confirmation, …) AND post-save validation,
-      // committing an unverified strategy. Agents occasionally drop it (see the
-      // same guard in saveStrategyFromCapture). A loud reject beats a silent
-      // unaudited save.
-      if (typeof args.session_id !== 'string' || args.session_id.trim().length === 0) {
-        throw new Error(
-          'invalid_strategy: save_strategy requires session_id — without it the save-time ' +
-            'audit and post-save validation are skipped and the strategy would commit ' +
-            'unverified. Pass the session_id from start_session.',
-        );
-      }
-      return saveStrategy(
-        args.platform,
-        args.capability,
-        args.strategy,
-        args.changelog,
-        args.session_id,
-        {
-          token: args.audit_token,
-          answers: args.audit_answers,
-        },
-      );
-    },
+    handler: (args) => dispatchAgentSave(TOOL_NAMES.saveStrategy, args as AgentSaveArgs),
   },
 
   {
@@ -2179,7 +2773,7 @@ export const TOOL_DEFS: ToolDef[] = [
         strategy: {
           type: 'object',
           description:
-            'Full replacement strategy body (same shape save_strategy takes). This REPLACES the saved strategy for {platform, capability}; supply the complete body (load the current one via get_strategy, then edit). Any runtime_meta returned by get_strategy is ignored. Same schema/audit as save_strategy.',
+            'Required on the first call and for edits. Full replacement strategy body (same shape save_strategy takes). This REPLACES the saved strategy for {platform, capability}; supply the complete body (load the current one via get_strategy, then edit). Any runtime_meta returned by get_strategy is ignored. Same schema/audit as save_strategy.',
         },
         changelog: {
           type: 'string',
@@ -2192,35 +2786,15 @@ export const TOOL_DEFS: ToolDef[] = [
         },
         audit_token: {
           type: 'string',
-          description: 'Echo the audit_token returned on the prior update_strategy rejection.',
-        },
-        audit_answers: {
-          type: 'object',
           description:
-            'Classification answers per the checklist from the prior rejection — same shape as save_strategy.audit_answers.',
+            'For an unchanged body, echo this update token and the requested answers with the same target and session. Omit strategy or send the complete edited body.',
         },
+        public_read: publicReadSchema,
+        audit_answers: saveAuditAnswersSchema,
       },
-      required: ['platform', 'capability', 'strategy', 'session_id'],
+      required: ['platform', 'capability', 'session_id'],
     },
-    handler: (args: any) => {
-      if (typeof args.session_id !== 'string' || args.session_id.trim().length === 0) {
-        throw new Error(
-          'invalid_strategy: update_strategy requires session_id — the amend runs the full ' +
-            'save-time audit + probe, which need a live session. Pass the session_id from start_session.',
-        );
-      }
-      return updateStrategy(
-        args.platform,
-        args.capability,
-        args.strategy,
-        args.changelog,
-        args.session_id,
-        {
-          token: args.audit_token,
-          answers: args.audit_answers,
-        },
-      );
-    },
+    handler: (args) => dispatchAgentSave(TOOL_NAMES.updateStrategy, args as AgentSaveArgs),
   },
 
   {
@@ -2255,3 +2829,220 @@ export const TOOL_DEFS: ToolDef[] = [
       patchStep(args.platform, args.capability, args.strategy_type, args.step_id, args.patch),
   },
 ];
+
+// In an ordered public read the author collects evidence and the runtime decides
+// what it can be saved as. A save without a body, or with only `address` and
+// `reader`, is answered from that evidence: either the derived arguments of the
+// one reader that covers every example, or a report naming the next step.
+/** Throws the save's own rejection when an ordered read cannot be saved yet, so
+ *  the runtime does not end the drive for a save that still needs a page opened. */
+export async function precheckOrderedSave(args: Record<string, unknown>): Promise<void> {
+  await deriveOrderedReadArguments(
+    TOOL_NAMES.saveStrategy,
+    args as unknown as AgentSaveArgs,
+    false,
+  );
+}
+
+async function deriveOrderedReadArguments(
+  tool: AgentSaveTool,
+  args: AgentSaveArgs,
+  retry: boolean,
+): Promise<AgentSaveArgs> {
+  if (
+    tool !== TOOL_NAMES.saveStrategy ||
+    retry ||
+    args.observed_page_url !== undefined ||
+    args.audit_token !== undefined
+  )
+    return args;
+  const order = activePublicReadOrder();
+  if (!order) return args;
+  if (args.public_read !== undefined) {
+    // public_read verifies a fetch body. Alone it is neither that nor a derived save.
+    if (order.capability !== args.capability || order.platform !== args.platform) return args;
+    if (args.strategy !== undefined) {
+      // On a browser-tier body it can never verify: say so before the audit asks for answers.
+      if ((args.strategy as { strategy?: unknown }).strategy === 'fetch') return args;
+      throw Error(
+        'invalid_strategy: public_read discovery from captured responses needs a public GET fetch (strategy ' +
+          '"fetch", method "GET", Node transport). For a browser page read, drop public_read and `strategy` and call ' +
+          'save_strategy with only platform, capability and session_id.',
+      );
+    }
+    let next = '';
+    try {
+      next =
+        ' Evidence so far: ' +
+        (await orderedEvidence(order, { ...args, public_read: undefined })).evidence.next_step;
+    } catch {
+      /* the remedy stands without the evidence line */
+    }
+    throw Error(
+      'invalid_strategy: public_read verifies a `fetch` strategy for a public GET response and needs that ' +
+        'strategy body in the same call. To save what a page shows, omit public_read as well: call save_strategy with only ' +
+        'platform, capability and session_id.' +
+        next,
+    );
+  }
+  if (args.strategy !== undefined) {
+    await rejectUnverifiableOrderedBody(order, args);
+    return args;
+  }
+  const session = pool.getSession(args.session_id);
+  if (
+    order.capability !== args.capability ||
+    order.platform !== args.platform ||
+    session.platform !== order.platform ||
+    session.publicReadOrderKey !== order.key ||
+    session.graph !== 'discover' ||
+    session.originBlockedObservations?.length ||
+    (session.identity && session.identity !== 'default')
+  ) {
+    throw Error(
+      'invalid_strategy: save_strategy without a strategy body ' +
+        observedPageUrlProblem(tool, false, order, args, session) +
+        '.',
+    );
+  }
+  if (args.reader !== undefined && !(DERIVED_READERS as readonly string[]).includes(args.reader)) {
+    throw Error(
+      'invalid_strategy: reader must be one of ' +
+        DERIVED_READERS.join(', ') +
+        '. For a public GET response, send a `fetch` strategy with public_read.fields.',
+    );
+  }
+  const { evidence, derived } = await orderedEvidence(order, args);
+  if (!derived) throw Error(evidenceRejection(evidence));
+  const rows = derived.rows;
+  return {
+    ...args,
+    observed_page_url: derived.address,
+    observed_rows: rows && 'selection' in rows ? rows.selection : undefined,
+    observed_json_rows: rows && 'json' in rows ? rows.json : undefined,
+    read_draft_id: rows && 'readDraftId' in rows ? rows.readDraftId : undefined,
+  };
+}
+
+async function orderedEvidence(
+  order: PublicReadOrder,
+  args: AgentSaveArgs,
+): Promise<ReturnType<typeof orderedReadEvidence>> {
+  const session = pool.getSession(args.session_id);
+  const requests = await pool.driverFor(session.id).getInterceptedRequests(session);
+  const captured = requests.map((r) => ({
+    ...r,
+    observed_retained_document: retainedDocumentForCapture(session, r),
+    observed_public_json_rows: publishedRowsForCapture(session, r),
+    observed_public_listing: listingForCapture(session, r),
+    observed_public_fields: fieldsForCapture(session, r),
+  }));
+  return orderedReadEvidence({
+    order,
+    captures: publicReadCaptures(session, captured, order.capability),
+    rowSelection: session.publicRowRequest?.selection,
+    rowUrls: session.publicRowRequest?.urls,
+    review: reviewedReadDraftInput(args.platform, args.capability),
+    previewProblem: previewProblem(session),
+    address: args.address,
+    reader: args.reader as DerivedReader | undefined,
+    rows: args.observed_rows,
+    jsonRows: args.observed_json_rows,
+    readDraftId: args.read_draft_id,
+  });
+}
+
+/** A body sent for an ordered read with neither public_read nor a reviewed
+ *  draft can never be verified against the order's examples. Say so before the
+ *  audit asks the author to justify a strategy that cannot be saved. */
+async function rejectUnverifiableOrderedBody(
+  order: PublicReadOrder,
+  args: AgentSaveArgs,
+): Promise<void> {
+  let session;
+  try {
+    session = pool.getSession(args.session_id);
+  } catch {
+    return;
+  }
+  if (
+    order.capability !== args.capability ||
+    order.platform !== args.platform ||
+    session.platform !== order.platform ||
+    session.publicReadOrderKey !== order.key ||
+    session.graph !== 'discover' ||
+    !session.publicReadExamples ||
+    !Object.hasOwn(session.publicReadExamples, args.capability) ||
+    reviewedReadDraftInput(args.platform, args.capability)
+  )
+    return;
+  const tier = (args.strategy as { strategy?: unknown } | undefined)?.strategy;
+  if (tier === 'fetch') {
+    throw Error(
+      'invalid_strategy: public_read fields are required to verify this discovery order’s public example inputs.',
+    );
+  }
+  let next = '';
+  try {
+    next =
+      ' Evidence so far: ' +
+      (await orderedEvidence(order, { ...args, strategy: undefined })).evidence.next_step;
+  } catch {
+    /* the remedy stands without the evidence line */
+  }
+  throw Error(
+    'invalid_strategy: an ordered browser read is not saved from a hand-written body. Call save_strategy with only ' +
+      'platform, capability and session_id: Klura derives the reader from the evidence this session retained and ' +
+      'reports what is missing. When the data came from a public GET response, save a `fetch` strategy with ' +
+      'public_read.fields instead.' +
+      next,
+  );
+}
+
+// Name the condition that failed: the agent can fix a body it sent, but not an
+// order or session it was never given.
+function observedPageUrlProblem(
+  tool: string,
+  sentBody: boolean,
+  order: { platform: string; capability: string; key: string } | null | undefined,
+  args: { platform: string; capability: string },
+  session: {
+    platform?: string;
+    publicReadOrderKey?: string;
+    graph?: string;
+    originBlockedObservations?: unknown[];
+    identity?: string;
+  },
+): string {
+  if (tool !== TOOL_NAMES.saveStrategy) return 'is only accepted by save_strategy';
+  if (sentBody) {
+    return (
+      'replaces the strategy body — call save_strategy again with only platform, capability and session_id ' +
+      '(omit `strategy`, `public_read` and observed_page_url); Klura derives the address and reader from the evidence ' +
+      'this session retained'
+    );
+  }
+  if (!order)
+    return 'needs an ordered public read for this run, and none is active — save a hand-authored `strategy` instead';
+  if (order.capability !== args.capability || order.platform !== args.platform) {
+    return (
+      `belongs to the ordered read ${order.platform}/${order.capability} — use that platform and capability, ` +
+      'or save a hand-authored `strategy`'
+    );
+  }
+  if (
+    session.platform !== order.platform ||
+    session.publicReadOrderKey !== order.key ||
+    session.graph !== 'discover'
+  ) {
+    return 'needs the session that start_session opened for this ordered read — pass that session_id';
+  }
+  if (session.originBlockedObservations?.length) {
+    return (
+      'cannot use a session where the site refused a document (HTTP 401/403/429/451 or a challenge page), ' +
+      'because its captured fields are incomplete — abort this session and start a new one that opens only the ' +
+      'ordered example pages'
+    );
+  }
+  return 'reads anonymous documents only — use the default identity';
+}

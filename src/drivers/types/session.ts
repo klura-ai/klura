@@ -456,6 +456,26 @@ export interface Session {
    * sessions.
    */
   performActionHistory?: PerformActionRecord[];
+  /** Owner-supplied public fixture inputs, scoped to this discovery session and capability. */
+  publicRowProjections?: Array<{
+    orderKey: string;
+    url: string;
+    requestTime: number;
+    observation: import('../../response/published-json-rows').PublishedRowObservation;
+  }>;
+  publicPageObservations?: import('../../response/public-read-fields').PageFieldObservation[];
+  publicReadOrderKey?: string;
+  /** The caller checked these ordered addresses before all examples were captured. */
+  pendingPublicReadUrls?: { orderKey: string; urls: string[] };
+  publicRowRequest?: {
+    selection: NonNullable<
+      import('../../response/public-read-rows').ListingObservation['selection']
+    >;
+    urls: string[];
+  };
+  publicListingObservations?: import('../../response/public-read-rows').TimedListingObservation[];
+  publicReadOrderOrigin?: string;
+  publicReadExamples?: Record<string, import('../../public/contracts/json').JsonValueV1[]>;
   /**
    * Rolling window of `(action, selector)` pairs that recently failed with a
    * locator timeout. Used by perform_action's repeat-selector guard: a model
@@ -956,6 +976,8 @@ export interface ArtifactAccumulator {
  * recorded-path steps during end_drive auto-synthesis.
  */
 export interface PerformActionRecord {
+  /** Native submit of a text form with no submitter name/value pair. */
+  textFormSubmit?: true;
   at: number;
   action: string;
   selector?: string;

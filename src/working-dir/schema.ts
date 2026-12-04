@@ -71,13 +71,26 @@ export interface CaptureEvent {
 // ---------------------------------------------------------------------------
 
 export interface HttpRequestPayload {
+  documentCredentialHeaders?: import('../drivers/types/network').InterceptedRequest['documentCredentialHeaders'];
+  observed_public_listing?: import('../response/public-read-rows').ListingObservation;
+  observed_public_json_rows?: import('../response/published-json-rows').PublishedRowObservation;
+  observed_retained_document?: import('../response/retained-document').RetainedDocumentObservation;
+  observed_public_fields?: import('../response/public-read-fields').ObservedPublicFields[];
+  isNavigation?: boolean;
   method: string;
   url: string;
   headers?: Record<string, string>;
   /** Optional request body; stringified JSON or raw string. */
   postData?: string | null;
   status?: number;
+  /** Media type of the outgoing request, when supplied. */
   contentType?: string;
+  /** Response properties recorded by the browser. Older archives can omit them. */
+  responseMimeType?: string;
+  responseBodyFormat?: 'json' | 'text' | 'base64';
+  responseBody_truncated?: boolean;
+  redirected?: boolean;
+  responseSetCookie?: boolean;
   /** Response body size or string — caller decides. */
   responseBody?: unknown;
   responseSize?: number;
@@ -126,8 +139,12 @@ export interface StorageStatePayload {
 }
 
 export interface SessionMetaPayload {
+  public_read_order?: { key: string; origin: string };
   started_at: number;
   ended_at: number;
+  /** Distinct tasks declared in a shared session. This does not assign individual
+   *  requests to tasks. */
+  declared_capabilities?: string[];
   /** Primary capability the session declared, if any. */
   capability?: string;
   /** Caller-supplied args for the capability. */
@@ -296,6 +313,8 @@ export interface PlatformLogbook {
   url_graph: {
     nodes: Array<{
       url: string;
+      /** Filtered URL of the last visit when its path spelling differs from the graph key. */
+      observed_url?: string;
       title?: string;
       first_visited: string;
       last_visited: string;

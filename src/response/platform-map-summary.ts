@@ -95,9 +95,9 @@ export function buildPlatformMapSummary(platform: string): PlatformMapSummary | 
   }
   const urlSample = [...urlGraph.nodes]
     .sort((a, b) => Date.parse(b.last_visited) - Date.parse(a.last_visited))
-    .filter((n) => !observedUrls.has(n.url))
+    .filter((n) => !observedUrls.has(n.url) && !observedUrls.has(n.observed_url ?? n.url))
     .slice(0, URL_SAMPLE_LIMIT)
-    .map((n) => n.url);
+    .map((n) => n.observed_url ?? n.url);
 
   // Form sample: most-recently-seen first. Truncate field names per form so a
   // wide form doesn't blow the budget.

@@ -90,7 +90,7 @@ export function correlateUiAction(
   if (elementText.length === 0) return null;
 
   return {
-    kind: kindFor(best.action),
+    kind: best.textFormSubmit ? 'form' : kindFor(best.action),
     element_text: elementText,
     action_at: best.at,
     request_at: requestAt,

@@ -1,3 +1,7 @@
+import { retainedDocumentForCapture } from '../../response/retained-document';
+import { publishedRowsForCapture } from '../../response/published-json-rows';
+import { listingForCapture } from '../../response/public-read-rows';
+import { fieldsForCapture } from '../../response/public-read-fields';
 // build-capture-events — the single reshape from live session/driver state into
 // the working-dir CaptureEvent[] stream, plus the capture-journal checkpoint.
 //
@@ -11,8 +15,14 @@ import { pool } from '../../runtime-state';
 import { graphConfig } from '../registry';
 import { SAVED_OUTCOME_BY_TIER, STRATEGY_TIERS, type StrategyTier } from '../../vocab';
 import { tierRank as canonicalTierRank } from '../../audit/concerns/tier-rank';
+import {
+  redactCredentialHeaders,
+  redactCredentialPayload,
+  redactCredentialUrl,
+  redactCredentialValue,
+} from '../../gate/credential-secrets';
 import { sha256 as sha256Bytes } from '../../working-dir/bundle-archive';
-import { writeJournalSnapshot, deleteJournal } from '../../working-dir/capture-journal';
+import { writeActiveJournalSnapshot, deleteActiveJournal } from '../../working-dir/capture-journal';
 import { onSessionDispose } from '../../pool/session-scope';
 import type { AutoSynthResult as SynthLedgerEntry } from '../../strategies/synthesize-on-close';
 import type { Session } from '../../drivers/types/session';
@@ -61,6 +71,56 @@ function digestEntry(e: unknown): string {
   } catch {
     return '0000000000000000';
   }
+}
+
+function httpRequestPayload(
+  session: Session,
+  r: InterceptedRequest,
+  visitedDocuments: ReadonlySet<string | undefined>,
+): HttpRequestPayload {
+  const ct = Object.entries(r.headers).find(([k]) => k.toLowerCase() === 'content-type')?.[1];
+  const postData = serializePostData(redactCredentialPayload(r.postData, ct));
+  const payload: HttpRequestPayload = {
+    method: r.method,
+    url: redactCredentialUrl(r.url),
+    headers: redactCredentialHeaders(r.headers),
+    ...(r.isNavigation && visitedDocuments.has(r.url) ? { isNavigation: true } : {}),
+    postData,
+    status: r.status ?? undefined,
+    ...(r.responseMimeType ? { responseMimeType: r.responseMimeType } : {}),
+    ...(r.responseBodyFormat ? { responseBodyFormat: r.responseBodyFormat } : {}),
+    ...(typeof r.responseBody_truncated === 'boolean'
+      ? { responseBody_truncated: r.responseBody_truncated }
+      : {}),
+    ...(r.redirectUrl ? { redirected: true } : {}),
+    ...(r.responseSetCookie || r.setCookieNames?.length ? { responseSetCookie: true } : {}),
+    ...(r.documentCredentialHeaders
+      ? { documentCredentialHeaders: r.documentCredentialHeaders }
+      : {}),
+  };
+  if (payload.isNavigation) {
+    const sample = retainedDocumentForCapture(session, r);
+    if (sample) payload.observed_retained_document = sample;
+  }
+  if (payload.isNavigation && session.publicListingObservations?.length) {
+    const listing = listingForCapture(session, r);
+    if (listing) payload.observed_public_listing = listing;
+  }
+  if (payload.isNavigation && session.publicRowProjections?.length) {
+    const rows = publishedRowsForCapture(session, r);
+    if (rows) payload.observed_public_json_rows = rows;
+  }
+  if (payload.isNavigation && session.publicPageObservations?.length) {
+    const fields = fieldsForCapture(session, r);
+    if (fields.length) payload.observed_public_fields = fields;
+  }
+  if (typeof ct === 'string') payload.contentType = ct.split(';')[0]?.trim();
+  if (r.responseBody !== undefined && r.responseBody !== null) {
+    payload.responseBody = redactCredentialValue(r.responseBody);
+    if (typeof payload.responseBody === 'string')
+      payload.responseSize = payload.responseBody.length;
+  }
+  return payload;
 }
 
 /**
@@ -114,28 +174,28 @@ export function buildCaptureEvents(
   };
 
   push(baseTs, 'session_meta', {
+    ...(session.publicReadOrderKey &&
+    session.publicReadOrderOrigin &&
+    !session.originBlockedObservations?.length &&
+    (!session.identity || session.identity === 'default')
+      ? {
+          public_read_order: {
+            key: session.publicReadOrderKey,
+            origin: session.publicReadOrderOrigin,
+          },
+        }
+      : {}),
     started_at: startedAt,
     ended_at: endedAt,
     capability: primaryCapability,
+    declared_capabilities: [...new Set(declared.map((entry) => entry.capability))],
     args: primaryArgs,
     outcome,
   } satisfies SessionMetaPayload);
 
+  const visitedDocuments = new Set(session.domNavigations?.map((nav) => nav.url.split('#')[0]));
   for (const r of requests) {
-    const postData = serializePostData(r.postData);
-    const payload: HttpRequestPayload = {
-      method: r.method,
-      url: r.url,
-      headers: r.headers,
-      postData,
-      status: r.status ?? undefined,
-    };
-    const ct = Object.entries(r.headers).find(([k]) => k.toLowerCase() === 'content-type')?.[1];
-    if (typeof ct === 'string') payload.contentType = ct.split(';')[0]?.trim();
-    if (r.responseBody !== undefined && r.responseBody !== null) {
-      payload.responseBody = r.responseBody;
-      if (typeof r.responseBody === 'string') payload.responseSize = r.responseBody.length;
-    }
+    const payload = httpRequestPayload(session, r, visitedDocuments);
     push(typeof r.timestamp === 'number' ? r.timestamp : baseTs, 'http_request', payload);
   }
 
@@ -292,7 +352,9 @@ function hasAnyCapture(session: Session): boolean {
  * saved strategy and has nothing to recover, writes no journal. Best-effort: a
  * checkpoint failure must never break the tool call that triggered it.
  */
-export async function checkpointCaptureJournal(session: Session): Promise<void> {
+export async function checkpointCaptureJournal(
+  session: Session,
+): Promise<CaptureEvent[] | undefined> {
   try {
     if (!graphConfig(session).journalCaptures) return;
     const platform = session.platform;
@@ -305,7 +367,7 @@ export async function checkpointCaptureJournal(session: Session): Promise<void> 
     ]);
     const events = buildCaptureEvents(session, requests, wsFrames, []);
     const startedAt = (session as unknown as { startedAt?: number }).startedAt ?? Date.now();
-    writeJournalSnapshot(session.id, {
+    const written = writeActiveJournalSnapshot(session.id, {
       v: 1,
       sessionId: session.id,
       platform,
@@ -320,8 +382,9 @@ export async function checkpointCaptureJournal(session: Session): Promise<void> 
     // `recoverOrphanedJournals`.
     const sessionId = session.id;
     onSessionDispose(sessionId, 'capture-journal', () => {
-      deleteJournal(sessionId);
+      deleteActiveJournal(sessionId);
     });
+    if (written) return events;
   } catch {
     /* best-effort durability — swallow */
   }

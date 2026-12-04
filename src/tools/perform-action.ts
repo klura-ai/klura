@@ -1,3 +1,42 @@
+import { retainedDocumentReview } from '../factory/public-package/discovered-page';
+import {
+  publishedRowCandidates,
+  observePublishedRows,
+  jsonRowsSchema,
+  publishedRowsForCapture,
+  savedPublishedRowSelection,
+  publishedRowCheckpoints,
+} from '../response/published-json-rows';
+import {
+  listingForCapture,
+  retainClippedListing,
+  rowSelectionFields,
+  observedListingRows,
+  observedRowsSchema,
+  parseObservedRows,
+} from '../response/public-read-rows';
+import { isDeepStrictEqual } from 'node:util';
+import type { CaptureEvent, HttpRequestPayload } from '../working-dir/schema';
+import type { JsonValueV1 } from '../public/contracts/json';
+import {
+  archivedPublicFields,
+  fieldsForCapture,
+  observePublicFields,
+  pendingFieldExamples,
+} from '../response/public-read-fields';
+import {
+  savedOrderListings,
+  savedOrderFields,
+  activePublicReadOrder,
+  publicReadCaptures,
+} from '../working-dir/public-read-order';
+import { matchAnonymousGetCapture, type AnonymousGetCaptureMatch } from '../response/captured-body';
+import { previewProblem, retainedDocumentForCapture } from '../response/retained-document';
+import {
+  type OrderedReadEvidence,
+  orderedReadEvidence,
+} from '../factory/public-package/ordered-read-evidence';
+import { isSecretLeafKey } from '../gate/credential-secrets';
 import { randomBytes } from 'node:crypto';
 import { pool } from '../runtime-state';
 import { capturePageFingerprint } from '../strategies/page-fingerprint';
@@ -5,8 +44,13 @@ import { storageStatePath } from '../strategies/storage-state';
 import { ensureAccumulator, ringPush, digestArgs } from '../strategies/discovery-artifact';
 import { trimA11yTree, paginateA11yTree, DEFAULT_A11Y_BUDGET } from '../response/response-size';
 import type { PaginatedA11yTree } from '../response/response-size';
-import type { NetworkLogOptions, NetworkLogResponse } from '../drivers/types/network';
+import type {
+  InterceptedRequest,
+  NetworkLogOptions,
+  NetworkLogResponse,
+} from '../drivers/types/network';
 import { shapeNetworkLog } from '../response/network-log-shape';
+import { addCapturedJsonFields } from '../response/captured-json-fields';
 import { WS_FRAMES_BUFFER_CAP_RE_MODE } from '../response/ws-pin';
 import { classifyRequestShape } from '../response/lookup-classifier';
 import {
@@ -15,6 +59,9 @@ import {
   recordParamObservation,
   deriveUiClickObservations,
   harvestLinkUrlObservations,
+  savedOrderResumeLinks,
+  matchingPublicOrderLinks,
+  datedListingHint,
 } from '../response/session-observations';
 import { correlateUiAction } from '../response/action-correlator';
 import { asNonEmptyBoundedString, ValidationError } from '../validators';
@@ -67,6 +114,13 @@ async function snapNavigateOriginBlocked(
 }
 
 export interface ActionResult {
+  ordered_public_read?: Awaited<ReturnType<typeof inspectOrderedReadUrls>>;
+  ordered_read_hint?: string;
+  links_matching_requested_inputs?: ReturnType<typeof matchingPublicOrderLinks>;
+  dated_listing_hint?: ReturnType<typeof datedListingHint>;
+  linked_detail_hint?: string;
+  listing_observation?: { status: 'retained'; rows: number } | { status: 'incomplete' };
+  typing_hint?: string;
   a11yTree: string;
   a11y_total_chars: number;
   a11y_truncated: boolean;
@@ -370,11 +424,11 @@ export function buildOverlayInterceptHint(msg: string): string {
   const interceptor = m[1] ?? '<unknown overlay>';
   return (
     `\n\nA page overlay is intercepting clicks (intercepting element: \`<${interceptor}>\`). ` +
-    `**Dismiss the overlay first** before retrying — this is NOT a "gate you cannot pass," it's a banner/modal sitting on top. Try in order:\n` +
-    `  1. \`perform_action({action: "key_press", selector: "Escape"})\` — closes most modals.\n` +
+    `If this is a regular dismissible banner or dialog, try in order:\n` +
+    `  1. \`perform_action({session_id: "<session>", action: "key_press", selector: "", text: "Escape"})\` — closes most modals.\n` +
     `  2. If Escape doesn't dismiss: scan the a11y tree for a Decline / Close / Reject / Got it / Allow button and click it.\n` +
     `  3. Then retry your original click.\n` +
-    `\nDo NOT call \`start_remote_session\` for an overlay you can dismiss yourself — escalate only when the underlying interaction (login, captcha, 2FA) genuinely needs a human.`
+    `\nIf the overlay asks for login or security verification, use the normal interactive flow with a human or report the blocker.`
   );
 }
 
@@ -449,21 +503,18 @@ function mineSelectorCandidatesFromA11yTree(tree: string, failedSelector: string
 // otherwise throw a cryptic "Unknown key" downstream. Throws with a concrete
 // fix-path on misuse.
 function assertKeyName(value: string | undefined): asserts value is string {
-  if (!value) throw new Error('key_press action requires a value (the key name, e.g. "Enter")');
+  if (!value)
+    throw new Error(
+      'key_press requires text with the key name, e.g. {action: "key_press", selector: "", text: "Escape"}',
+    );
   if (/[[\]=]/.test(value) || /\s\s+/.test(value)) {
     throw new Error(
-      `key_press takes a keyboard name (e.g. "Enter", "Tab", "Escape", "Control+End") and fires on the currently-focused element — it has no target-element arg. You passed ${JSON.stringify(value)} as the key, which looks like a selector.\n\nIf you want to send a key to a specific field, use two steps:\n  1. perform_action({action: "click", selector: ${JSON.stringify(value)}})   // focuses it\n  2. perform_action({action: "key_press", value: "Enter"})    // presses on focused field\n\nOr if you meant to type text into it:\n  perform_action({action: "type", selector: ${JSON.stringify(value)}, value: "<text>"})\n\nOr to just click it:\n  perform_action({action: "click", selector: ${JSON.stringify(value)}})`,
+      `key_press takes a keyboard name (e.g. "Enter", "Tab", "Escape", "Control+End") and fires on the currently-focused element — it has no target-element arg. You passed ${JSON.stringify(value)} as the key, which looks like a selector.\n\nIf you want to send a key to a specific field, use two steps:\n  1. perform_action({action: "click", selector: ${JSON.stringify(value)}})   // focuses it\n  2. perform_action({action: "key_press", selector: "", text: "Enter"})    // presses on focused field\n\nOr if you meant to type text into it:\n  perform_action({action: "type", selector: ${JSON.stringify(value)}, value: "<text>"})\n\nOr to just click it:\n  perform_action({action: "click", selector: ${JSON.stringify(value)}})`,
     );
   }
 }
 
-export async function performAction(
-  sessionId: string,
-  action: string,
-  selector: string,
-  value?: string,
-  opts: { returnTree?: boolean; replace?: boolean; page?: string } = {},
-): Promise<ActionResult> {
+function validateActionInput(action: string, selector: string, value: string | undefined): void {
   // Validate inputs through the centralized validator layer
   try {
     // Action must be a known string (validated against switch cases below)
@@ -484,20 +535,9 @@ export async function performAction(
     }
     throw e;
   }
-  const session = pool.getSession(sessionId);
-  const driver = pool.driverFor(sessionId);
-  // Resolve the optional `page` handle against `session.subPages` first so
-  // an unknown popup id rejects with a clean shape error before the action
-  // dispatch path runs. Default ('main') leaves all calls untouched.
-  const pageHandle = resolvePageHandle(session, opts.page);
-  const pageOpts = pageHandle === 'main' ? undefined : { page: pageHandle };
+}
 
-  // Fail-fast when the debugger is paused. Playwright locator ops need the main
-  // thread; a paused-at-breakpoint page blocks every fill / click / type until
-  // the 5s timeout fires, and the agent loops against that error instead of
-  // realizing the pause is the cause. Surface the pause location + resolution
-  // options in the error so the next tool call is evaluate_on_frame / resume /
-  // remove_breakpoint rather than another doomed perform_action.
+function assertDebuggerNotPaused(driver: BrowserDriver, session: Session): void {
   const pause = driver.getDebuggerPauseState(session);
   if (pause) {
     let loc = '<unknown location>';
@@ -515,6 +555,126 @@ export async function performAction(
         `or remove_breakpoint + resume to disarm before driving the page again.`,
     );
   }
+}
+
+function mapGateConsentMessage(
+  sessionId: string,
+  nonce: string,
+  action: string,
+  selector: string,
+  value: string | undefined,
+): string {
+  const targetDescription =
+    value && value.length > 0 && action !== 'click'
+      ? `${action} ${JSON.stringify(value)} into ${JSON.stringify(selector)}`
+      : `${action} on ${JSON.stringify(selector)}`;
+  const lines: string[] = [];
+  lines.push('invalid_action: action_consent_required');
+  lines.push('');
+  lines.push(
+    `Map-mode requires a one-time consent before any mutating action this session. ` +
+      `You're about to ${targetDescription}.`,
+  );
+  lines.push('');
+  lines.push(
+    "Map mode is for observing what a platform can do, not acting on the user's account. " +
+      'Before acking, confirm this site is one you intend to map (no transactions, no account ' +
+      "state changes, no sends on the user's behalf). The ack covers the WHOLE session — " +
+      'subsequent clicks / types / submits will fire without re-prompting.',
+  );
+  lines.push('');
+  lines.push('To approve and unlock the session for mapping:');
+  lines.push('  ack_checkpoint({');
+  lines.push(`    session_id: "${sessionId}",`);
+  lines.push(`    checkpoint_token: "${nonce}",`);
+  lines.push(
+    '    user_response: "<one sentence: what you intend to map and why this is exploratory>"',
+  );
+  lines.push('  })');
+  lines.push('');
+  lines.push(
+    "If this action would mutate state in a way you don't want to authorize, cancel: " +
+      'ack_checkpoint({session_id, checkpoint_token, cancelled: true, reason: "<why>"}). ' +
+      'The session-wide ack is NOT granted; the next mutating action will prompt again.',
+  );
+  return lines.join('\n');
+}
+
+interface PerformedAction {
+  action: string;
+  selector: string;
+  value: string | undefined;
+  actionAt: number;
+  textFormSubmit: true | undefined;
+  clickA11yName: string | null;
+}
+
+function recordPerformedAction(session: Session, performed: PerformedAction): void {
+  const { action, selector, value, actionAt, textFormSubmit, clickA11yName } = performed;
+  if (
+    action === 'navigate' ||
+    action === 'click' ||
+    action === 'type' ||
+    action === 'fill_editor' ||
+    action === 'select' ||
+    action === 'key_press'
+  ) {
+    if (!session.performActionHistory) session.performActionHistory = [];
+    const record: import('../drivers/types/session').PerformActionRecord = {
+      at: actionAt,
+      action,
+    };
+    if (action === 'navigate') {
+      record.url = selector;
+    } else if (action === 'key_press') {
+      record.key = selector;
+    } else {
+      record.selector = selector;
+    }
+    if (value !== undefined) record.value = value;
+    if (textFormSubmit) record.textFormSubmit = true;
+    // Stash the clicked element's accessible name on the record so the
+    // action-correlator can surface a human-visible label when it pairs
+    // this click with a subsequent XHR. Falls through to selector-string
+    // when a11y-name resolution returned null.
+    if (clickA11yName !== null) {
+      record.locators = { name: clickA11yName };
+    }
+    session.performActionHistory.push(record);
+    // Track whether the agent did real mutating work on the current
+    // (path-tracked) surface. Drives the DRIVE-phase `surface_changed`
+    // detection so the agent gets re-triaged ONLY when leaving a surface
+    // they actually interacted with — pure landing→linked-page navigation
+    // doesn't kick anyone into TRIAGE.
+    if (action !== 'navigate' && MUTATING_MAP_GATE_ACTIONS.has(action)) {
+      session.priorSurfaceHadMutation = true;
+    }
+  }
+}
+
+export async function performAction(
+  sessionId: string,
+  action: string,
+  selector: string,
+  value?: string,
+  opts: { returnTree?: boolean; replace?: boolean; page?: string } = {},
+): Promise<ActionResult> {
+  validateActionInput(action, selector, value);
+  const session = pool.getSession(sessionId);
+  const driver = pool.driverFor(sessionId);
+  // Resolve the optional `page` handle against `session.subPages` first so
+  // an unknown popup id rejects with a clean shape error before the action
+  // dispatch path runs. Default ('main') leaves all calls untouched.
+  const pageHandle = resolvePageHandle(session, opts.page);
+  const pageOpts = pageHandle === 'main' ? undefined : { page: pageHandle };
+
+  // Fail-fast when the debugger is paused. Playwright locator ops need the main
+  // thread; a paused-at-breakpoint page blocks every fill / click / type until
+  // the 5s timeout fires, and the agent loops against that error instead of
+  // realizing the pause is the cause. Surface the pause location + resolution
+  // options in the error so the next tool call is evaluate_on_frame / resume /
+  // remove_breakpoint rather than another doomed perform_action.
+  assertDebuggerNotPaused(driver, session);
 
   // Map-mode pre-action consent gate. Map-mode sessions are surface-discovery
   // — the agent should observe what a platform CAN do, not act on the user's
@@ -537,40 +697,7 @@ export async function performAction(
     ) {
       const nonce = randomBytes(2).toString('hex'); // 4 hex chars
       session.pendingActionConsents.set(nonce, { action, selector });
-      const targetDescription =
-        value && value.length > 0 && action !== 'click'
-          ? `${action} ${JSON.stringify(value)} into ${JSON.stringify(selector)}`
-          : `${action} on ${JSON.stringify(selector)}`;
-      const lines: string[] = [];
-      lines.push('invalid_action: action_consent_required');
-      lines.push('');
-      lines.push(
-        `Map-mode requires a one-time consent before any mutating action this session. ` +
-          `You're about to ${targetDescription}.`,
-      );
-      lines.push('');
-      lines.push(
-        "Map mode is for observing what a platform can do, not acting on the user's account. " +
-          'Before acking, confirm this site is one you intend to map (no transactions, no account ' +
-          "state changes, no sends on the user's behalf). The ack covers the WHOLE session — " +
-          'subsequent clicks / types / submits will fire without re-prompting.',
-      );
-      lines.push('');
-      lines.push('To approve and unlock the session for mapping:');
-      lines.push('  ack_checkpoint({');
-      lines.push(`    session_id: "${sessionId}",`);
-      lines.push(`    checkpoint_token: "${nonce}",`);
-      lines.push(
-        '    user_response: "<one sentence: what you intend to map and why this is exploratory>"',
-      );
-      lines.push('  })');
-      lines.push('');
-      lines.push(
-        "If this action would mutate state in a way you don't want to authorize, cancel: " +
-          'ack_checkpoint({session_id, checkpoint_token, cancelled: true, reason: "<why>"}). ' +
-          'The session-wide ack is NOT granted; the next mutating action will prompt again.',
-      );
-      throw new Error(lines.join('\n'));
+      throw new Error(mapGateConsentMessage(sessionId, nonce, action, selector, value));
     }
   }
 
@@ -587,6 +714,8 @@ export async function performAction(
   // timestamp strictly before any XHR it triggers.
   const actionAt = Date.now();
   let clickA11yName: string | null = null;
+  let textFormSubmit: true | undefined;
+  let typingResult: 'appended' | undefined = undefined;
   // Wrap selector-based driver calls so a Playwright locator timeout
   // surfaces the actual a11y candidates on the page. Without this, weak
   // models loop on the same wrong selector — they have no signal to
@@ -705,10 +834,12 @@ export async function performAction(
       // Top-level navigation always targets the main page — popups don't
       // navigate via this tool path; agents drive popup URL changes by
       // clicking links in the popup, not by replacing its document.
+      await clearOrderedReadCookies(driver, session, selector, pageOpts);
       await driver.navigate(session, selector);
       break;
     case 'click': {
       const clickResult = await withSelectorHelp(() => driver.click(session, selector, pageOpts));
+      textFormSubmit = clickResult?.textFormSubmit;
       if (clickResult && typeof clickResult === 'object' && typeof clickResult.name === 'string') {
         clickA11yName = clickResult.name;
       }
@@ -716,7 +847,7 @@ export async function performAction(
     }
     case 'type':
       if (!value) throw new Error('type action requires a value');
-      await withSelectorHelp(() =>
+      typingResult = await withSelectorHelp(() =>
         driver.type(session, selector, value, {
           replace: opts.replace === true,
           ...(pageOpts ?? {}),
@@ -761,44 +892,14 @@ export async function performAction(
   // recorded-path steps — skip mouse-level primitives (mouse_click, mouse_drag,
   // scroll) which have no durable replay value on warm runs since they depend
   // on pixel coordinates.
-  if (
-    action === 'navigate' ||
-    action === 'click' ||
-    action === 'type' ||
-    action === 'fill_editor' ||
-    action === 'select' ||
-    action === 'key_press'
-  ) {
-    if (!session.performActionHistory) session.performActionHistory = [];
-    const record: import('../drivers/types/session').PerformActionRecord = {
-      at: actionAt,
-      action,
-    };
-    if (action === 'navigate') {
-      record.url = selector;
-    } else if (action === 'key_press') {
-      record.key = selector;
-    } else {
-      record.selector = selector;
-    }
-    if (value !== undefined) record.value = value;
-    // Stash the clicked element's accessible name on the record so the
-    // action-correlator can surface a human-visible label when it pairs
-    // this click with a subsequent XHR. Falls through to selector-string
-    // when a11y-name resolution returned null.
-    if (clickA11yName !== null) {
-      record.locators = { name: clickA11yName };
-    }
-    session.performActionHistory.push(record);
-    // Track whether the agent did real mutating work on the current
-    // (path-tracked) surface. Drives the DRIVE-phase `surface_changed`
-    // detection so the agent gets re-triaged ONLY when leaving a surface
-    // they actually interacted with — pure landing→linked-page navigation
-    // doesn't kick anyone into TRIAGE.
-    if (action !== 'navigate' && MUTATING_MAP_GATE_ACTIONS.has(action)) {
-      session.priorSurfaceHadMutation = true;
-    }
-  }
+  recordPerformedAction(session, {
+    action,
+    selector,
+    value,
+    actionAt,
+    textFormSubmit,
+    clickA11yName,
+  });
 
   // Short settle — action-event handlers that mutate the DOM (React state
   // flushes, click handlers that fire off an XHR, etc.) typically finish in
@@ -846,7 +947,43 @@ export async function performAction(
   // Durability checkpoint: snapshot the (now response-enriched) capture stream
   // to the session journal so a crash/max_turns before end_drive still recovers
   // this session's archive. No-op on graphs that don't journal (warm/execute).
-  await checkpointCaptureJournal(session);
+  // When an ordered listing is opened again, only its new document may supply
+  // rows. Refresh the selected anchors before the normal journal checkpoint.
+  let listingObservation: ActionResult['listing_observation'];
+  let selectedListing: Awaited<ReturnType<typeof retainClippedListing>>;
+  const requestedRows = session.publicRowRequest;
+  const rowOrder = requestedRows && activePublicReadOrder();
+  if (
+    requestedRows &&
+    rowOrder &&
+    !pageOpts?.page &&
+    requestedRows.urls.includes(currentUrl) &&
+    (action === 'navigate' || pending.length > 0) &&
+    session.graph === 'discover' &&
+    session.publicReadOrderKey === rowOrder.key &&
+    !session.originBlockedObservations?.length
+  ) {
+    try {
+      selectedListing = await retainClippedListing(
+        session,
+        driver,
+        rowOrder,
+        parseObservedRows(requestedRows.selection),
+        requestedRows.urls,
+        await driver.getInterceptedRequests(session),
+      );
+    } catch {
+      // The action already happened. An unreadable new listing must never cause
+      // a repeated click or supply a previous document's anchors as evidence.
+      listingObservation = { status: 'incomplete' };
+    }
+  }
+  const checkpoint = await checkpointCaptureJournal(session);
+  if (selectedListing) {
+    listingObservation = listingWasCheckpointed(checkpoint, currentUrl, selectedListing)
+      ? { status: 'retained', rows: selectedListing.anchors.length }
+      : { status: 'incomplete' };
+  }
 
   // Browser actions can update cookies or local storage before the authoring
   // session closes. Persist at this natural lifecycle edge so a subsequent
@@ -886,18 +1023,40 @@ export async function performAction(
 
   const navStatusForResponse =
     action === 'navigate' ? readInitialNavStatus(session, selector, currentUrl) : null;
+  const typingField =
+    typingResult === 'appended'
+      ? {
+          typing_hint:
+            'Text was appended to an existing value. Use replace:true to replace the field contents.',
+        }
+      : {};
   const navStatusField = action === 'navigate' ? { nav_status: navStatusForResponse } : {};
+  const order = activePublicReadOrder();
+  const canShowLinks =
+    order &&
+    session.publicReadOrderKey === order.key &&
+    !pageOpts?.page &&
+    !session.originBlockedObservations?.length &&
+    session.platform === order.platform &&
+    (!session.identity || session.identity === 'default');
+  const listing =
+    canShowLinks && action === 'navigate' && !surfaceCheckpoint && navStatusForResponse === 200
+      ? datedListingHint(session.intercepted, currentUrl, order.origin)
+      : undefined;
 
   if (opts.returnTree === false) {
     return {
+      ...(listing ? { dated_listing_hint: listing } : {}),
       a11yTree: '',
       a11y_total_chars: 0,
       a11y_truncated: false,
       url: currentUrl,
       phase: currentPhase(session),
+      ...typingField,
       ...navStatusField,
       ...subPagesField,
       ...checkpointField,
+      ...(listingObservation && { listing_observation: listingObservation }),
       ...storageStateResponseField,
     };
   }
@@ -941,18 +1100,59 @@ export async function performAction(
         )
       : {};
 
+  const links = canShowLinks
+    ? matchingPublicOrderLinks(
+        rawTree,
+        currentUrl,
+        order.origin,
+        order.examples[order.capability] ?? [],
+      )
+    : [];
+  const pendingRead = session.pendingPublicReadUrls;
+  let orderedRead: ActionResult['ordered_public_read'];
+  let orderedReadHint: string | undefined;
+  if (
+    canShowLinks &&
+    !surfaceCheckpoint &&
+    (action === 'navigate' || action === 'click') &&
+    pendingRead?.orderKey === order.key &&
+    pendingRead.urls.includes(currentUrl)
+  ) {
+    try {
+      const coverage = await inspectOrderedReadUrls(sessionId, pendingRead.urls);
+      if (coverage.published_row_candidates?.length || coverage.observed_json_rows)
+        orderedRead = coverage;
+    } catch {
+      delete session.pendingPublicReadUrls;
+      orderedReadHint =
+        'The page opened. Check the existing capture with get_network_log(public_read_urls) before using its fields.';
+    }
+  }
   const visibilityAnomalies = await snapVisibilityAnomalies(driver, session);
   return {
+    ...(orderedRead ? { ordered_public_read: orderedRead } : {}),
+    ...(listing ? { dated_listing_hint: listing } : {}),
+    ...(orderedReadHint ? { ordered_read_hint: orderedReadHint } : {}),
+    ...(links.length
+      ? {
+          links_matching_requested_inputs: links,
+          linked_detail_hint:
+            (surfaceCheckpoint ? 'Handle the pending checkpoint first. ' : '') +
+            'If a requested field is missing from the listing, inspect one matching detail for that field. Reuse an archived detail first if available.',
+        }
+      : {}),
     a11yTree: trimmed.tree,
     a11y_total_chars: trimmed.total_chars,
     a11y_truncated: trimmed.truncated,
     url: currentUrl,
     phase: currentPhase(session),
+    ...typingField,
     ...navStatusField,
     ...originBlockedField,
     visibility_anomalies: visibilityAnomalies,
     ...subPagesField,
     ...checkpointField,
+    ...(listingObservation && { listing_observation: listingObservation }),
     ...storageStateResponseField,
   };
 }
@@ -1022,10 +1222,401 @@ export function getActionHistory(
   };
 }
 
+// Check the proposed addresses against the current ordered discovery session before
+// another navigation or save. This reports capture coverage, never an approved read.
+// An ordered public read is published as an anonymous package, so the pages
+// it is derived from must be fetched the way the package will fetch them. A
+// cookie a previous page set would make every later example a credentialed
+// capture that save_strategy cannot use; clear the site's cookies before each
+// explicit navigation to the order's origin instead.
+async function clearOrderedReadCookies(
+  driver: ReturnType<typeof pool.driverFor>,
+  session: Session,
+  target: string,
+  pageOpts: PageOpts | undefined,
+): Promise<void> {
+  const order = activePublicReadOrder();
+  if (
+    !order ||
+    pageOpts ||
+    session.graph !== 'discover' ||
+    session.publicReadOrderKey !== order.key ||
+    session.platform !== order.platform ||
+    (session.identity && session.identity !== 'default')
+  )
+    return;
+  let url: URL;
+  try {
+    url = new URL(target);
+  } catch {
+    return;
+  }
+  if (url.origin !== order.origin) return;
+  try {
+    await driver.clearHostCookies(session, url.hostname);
+  } catch {
+    // A driver without a cookie jar leaves the capture to the anonymity check at save time.
+  }
+}
+
+interface OrderedReadInspection {
+  ordered_read_captures: Array<{
+    input: JsonValueV1 | undefined;
+    status: AnonymousGetCaptureMatch['reason'];
+  }>;
+  evidence?: Pick<OrderedReadEvidence, 'address' | 'readers' | 'ready' | 'next_step'>;
+  published_row_candidates?: ReturnType<typeof publishedRowCandidates>;
+  observed_json_rows?: NonNullable<ReturnType<typeof savedPublishedRowSelection>>;
+  observed_page_url?: string;
+  next_step: string;
+}
+
+async function inspectOrderedReadUrls(
+  sessionId: string,
+  value: unknown,
+): Promise<OrderedReadInspection> {
+  const archive = sessionId === 'saved_order' ? activePublicReadOrder() : undefined;
+  const session = archive ? undefined : pool.getSession(sessionId);
+  const orders = Object.entries(archive?.examples ?? session?.publicReadExamples ?? {});
+  const examples = orders.length === 1 ? orders[0]?.[1] : undefined;
+  if (
+    !examples ||
+    (session?.identity && session.identity !== 'default') ||
+    !Array.isArray(value) ||
+    value.length !== examples.length ||
+    value.length > 5
+  ) {
+    throw Error(
+      'public_read_urls requires one anonymous read order and one URL per ordered input.',
+    );
+  }
+  const addresses = value.map((candidate) => {
+    if (typeof candidate !== 'string' || candidate.length > 8192)
+      throw Error('Expected a public HTTP(S) URL.');
+    const url = new URL(candidate);
+    if (
+      !['https:', 'http:'].includes(url.protocol) ||
+      url.username ||
+      url.password ||
+      [...url.searchParams.keys()].some(isSecretLeafKey)
+    )
+      throw Error('Expected an anonymous public URL.');
+    return url;
+  });
+  let raw: InterceptedRequest[];
+  if (session) {
+    raw = publicReadCaptures(
+      session,
+      (await pool.driverFor(sessionId).getInterceptedRequests(session)).map((r) => ({
+        ...r,
+        observed_public_json_rows: publishedRowsForCapture(session, r),
+      })),
+    );
+  } else if (archive) {
+    raw = archive.captures();
+  } else {
+    throw Error(
+      'public_read_urls requires one anonymous read order and one URL per ordered input.',
+    );
+  }
+  const coverage = addresses.map((url, index) => ({
+    input: examples[index],
+    status: matchAnonymousGetCapture(raw, url).reason,
+  }));
+  let next =
+    'Reuse captured documents. Compare missing addresses with the intended request and the log.';
+  if (coverage.every((row) => row.status === 'captured')) {
+    next =
+      'Every requested address has a captured response. Check the requested output fields in those documents.';
+    if (session?.graph === 'discover' && currentPhase(session) === 'drive') {
+      next +=
+        ' Once a reader is retained, call save_strategy with only platform, capability and session_id; Klura ends the drive itself. A fetch strategy with public_read.fields still needs submit_triage_plan first.';
+    }
+  }
+  const order = activePublicReadOrder();
+  const eligible =
+    order &&
+    addresses.length >= 2 &&
+    new Set(addresses.map((url) => url.href)).size === addresses.length &&
+    addresses.every((url) => url.protocol === 'https:' && url.origin === order.origin) &&
+    (!session ||
+      (session.publicReadOrderKey === order.key &&
+        session.platform === order.platform &&
+        session.graph === 'discover' &&
+        !session.originBlockedObservations?.length &&
+        (!session.identity || session.identity === 'default')));
+  if (eligible && session && coverage.some((row) => row.status === 'captured')) {
+    const unvisited = addresses.findIndex(
+      (url, i) =>
+        coverage[i]?.status === 'missing' && !raw.some((request) => request.url === url.href),
+    );
+    if (unvisited >= 0) {
+      next = `Example ${unvisited + 1} has no recorded request. If its supplied address matches a visible link for that example, open the link once, then check public_read_urls again. Reuse the other captured pages.`;
+    }
+  }
+  const urls = addresses.map((url) => url.href);
+  if (eligible && session) {
+    if (
+      coverage.some(
+        (row, i) => row.status === 'missing' && !raw.some((request) => request.url === urls[i]),
+      )
+    ) {
+      session.pendingPublicReadUrls = { orderKey: order.key, urls };
+    } else {
+      delete session.pendingPublicReadUrls;
+    }
+  }
+  const retained = eligible ? savedPublishedRowSelection(urls, raw) : undefined;
+  const candidates =
+    eligible && coverage.every((row) => row.status === 'captured')
+      ? publishedRowCandidates(urls, raw)
+      : [];
+  const template =
+    (candidates.length || retained) && order
+      ? (await import('../factory/public-package/discovered-page')).inferObservedPageUrl(
+          order.origin,
+          urls,
+          examples,
+        )
+      : undefined;
+  if (candidates.length)
+    next +=
+      ' For a list published on each document, copy its source, group (if present) and items from published_row_candidates. Review numeric_examples for the converted numbers and bounds observed on each input. Map each requested result name to its numeric_fields entry or scalar pointer. Retain that selection with public_read_json_rows on each ordered document, then call save_strategy with only platform, capability and session_id.';
+  if (retained)
+    next =
+      'The selected rows are checkpointed for every ordered input. Now call save_strategy with only platform, capability and session_id.';
+  else if (eligible && coverage.some((row) => row.status === 'clipped'))
+    next +=
+      ' For rows in a published JSON script, get_network_log(public_read_json_rows) can keep the selected fields while an eligible document is open.';
+  // The same report a save would answer with, so checking and saving agree.
+  let evidence:
+    | Pick<OrderedReadEvidence, 'address' | 'readers' | 'ready' | 'next_step'>
+    | undefined;
+  if (eligible && session) {
+    const live = await pool.driverFor(sessionId).getInterceptedRequests(session);
+    const enriched = live.map((r) => ({
+      ...r,
+      observed_retained_document: retainedDocumentForCapture(session, r),
+      observed_public_json_rows: publishedRowsForCapture(session, r),
+      observed_public_listing: listingForCapture(session, r),
+      observed_public_fields: fieldsForCapture(session, r),
+    }));
+    const report = orderedReadEvidence({
+      order,
+      captures: publicReadCaptures(session, enriched, order.capability),
+      rowSelection: session.publicRowRequest?.selection,
+      rowUrls: urls,
+      previewProblem: previewProblem(session),
+    }).evidence;
+    evidence = {
+      address: report.address,
+      readers: report.readers,
+      ...(report.ready ? { ready: report.ready } : {}),
+      next_step: report.next_step,
+    };
+    // One voice: the step a save would name is the step this check names.
+    if (!retained && !candidates.length) {
+      next =
+        report.next_step +
+        (session.graph === 'discover' &&
+        currentPhase(session) === 'drive' &&
+        /save_strategy/.test(report.next_step)
+          ? ' Klura ends the drive itself.'
+          : '');
+    }
+  }
+  return {
+    ordered_read_captures: coverage,
+    ...(evidence ? { evidence } : {}),
+    ...(candidates.length ? { published_row_candidates: candidates } : {}),
+    ...(retained ? { observed_json_rows: retained } : {}),
+    ...(template ? { observed_page_url: template } : {}),
+    next_step: next + ' Save checks the full request headers, output and installed function.',
+  };
+}
+
+function listingWasCheckpointed(
+  events: CaptureEvent[] | undefined,
+  url: string | undefined,
+  listing: NonNullable<Awaited<ReturnType<typeof retainClippedListing>>>,
+): boolean {
+  if (!url) return false;
+  const last = events
+    ?.filter((event) => {
+      const request = event.payload as HttpRequestPayload;
+      return event.kind === 'http_request' && request.url === url && request.isNavigation;
+    })
+    .at(-1)?.payload as HttpRequestPayload | undefined;
+  return !!last && isDeepStrictEqual(last.observed_public_listing, listing);
+}
+
+type ObservedRowCoverage =
+  | { example_index: number; status: string; rows: number }
+  | { example_index: number; status: string; reason: string };
+
+interface ObservedRowsInspection {
+  ordered_row_evidence: ObservedRowCoverage[];
+  suggested_save_arguments?: {
+    platform: string;
+    capability: string;
+    session_id?: string;
+    observed_page_url: string;
+    observed_rows: ReturnType<typeof rowSelectionFields>;
+  };
+  next_step: string;
+}
+
+async function inspectObservedRows(
+  sessionId: string,
+  selection: unknown,
+  urls: unknown,
+): Promise<ObservedRowsInspection> {
+  const order = activePublicReadOrder();
+  const spec = parseObservedRows(selection);
+  if (
+    !order ||
+    !Array.isArray(urls) ||
+    urls.length !== order.examples[order.capability]?.length ||
+    !urls.every((url) => typeof url === 'string') ||
+    new Set(urls).size !== (spec.directory ? 1 : urls.length)
+  )
+    throw Error(
+      spec.directory
+        ? 'Repeat the same shared directory URL for each ordered input.'
+        : 'public_read_rows needs one distinct listing URL per ordered input.',
+    );
+  let documents;
+  if (sessionId === 'saved_order') {
+    documents = order.captures();
+  } else {
+    const session = pool.getSession(sessionId);
+    if (
+      session.publicReadOrderKey !== order.key ||
+      session.platform !== order.platform ||
+      session.graph !== 'discover' ||
+      session.originBlockedObservations?.length ||
+      (session.identity && session.identity !== 'default')
+    )
+      throw Error('Row observations require the active anonymous discovery order.');
+    const driver = pool.driverFor(sessionId);
+    const live = await driver.getInterceptedRequests(session);
+    session.publicRowRequest = { selection: rowSelectionFields(spec), urls: [...urls] };
+    const retained = await retainClippedListing(session, driver, order, spec, urls, live);
+    if (retained) {
+      const events = await checkpointCaptureJournal(session);
+      if (!listingWasCheckpointed(events, urls[retained.example_index], retained))
+        throw Error('The selected listing could not be checkpointed for this document.');
+    }
+    documents = publicReadCaptures(
+      session,
+      live.map((r) => ({
+        ...r,
+        observed_public_listing: listingForCapture(session, r),
+        observed_public_fields: fieldsForCapture(session, r),
+      })),
+      order.capability,
+    );
+  }
+  const coverage = urls.map((url, example_index) => {
+    try {
+      const data = observedListingRows(
+        spec,
+        order.origin,
+        documents,
+        url,
+        undefined,
+        order.examples[order.capability]?.[example_index],
+      );
+      const rows = data[spec.collection];
+      if (!rows) throw Error('Unavailable observation');
+      return { example_index, status: 'observed', rows: rows.length };
+    } catch (error) {
+      return {
+        example_index,
+        status: 'incomplete',
+        reason: error instanceof Error ? error.message : 'Unavailable observation',
+      };
+    }
+  });
+  if (coverage.every((row) => row.status === 'observed')) {
+    const { inferObservedPageUrl, discoverObservedPage } =
+      await import('../factory/public-package/discovered-page');
+    const template = spec.directory
+      ? urls[0]
+      : inferObservedPageUrl(order.origin, urls, order.examples[order.capability] ?? []);
+    if (template) {
+      const { reviewedReadDraftInput } =
+        await import('../factory/public-package/saved-read-review');
+      try {
+        discoverObservedPage(order, template, documents, {
+          selection,
+          review: reviewedReadDraftInput(order.platform, order.capability),
+        });
+        return {
+          ordered_row_evidence: coverage,
+          suggested_save_arguments: {
+            platform: order.platform,
+            capability: order.capability,
+            ...(sessionId === 'saved_order' ? {} : { session_id: sessionId }),
+            observed_page_url: template,
+            observed_rows: rowSelectionFields(spec),
+          },
+          next_step:
+            'All ordered rows are captured. Now call save_strategy with only platform, capability and session_id (suggested_save_arguments shows what Klura will derive). Save performs the installed check.',
+        };
+      } catch (error) {
+        return {
+          ordered_row_evidence: coverage,
+          next_step:
+            'The captured rows are available. The generated reader still needs attention: ' +
+            (error instanceof Error ? error.message : 'inspect the browser review.'),
+        };
+      }
+    }
+    return {
+      ordered_row_evidence: coverage,
+      next_step:
+        'All ordered rows are captured. Now call save_strategy with only platform, capability and session_id; if it reports that the addresses share no template, pass `address`.',
+    };
+  }
+  return {
+    ordered_row_evidence: coverage,
+    next_step:
+      'Use the missing observations listed below. Recheck row coverage from captures when ready.',
+  };
+}
+
 export async function getNetworkLog(
   sessionId: string,
   opts: NetworkLogOptions = {},
 ): Promise<NetworkLogResponse> {
+  const archived = sessionId === 'saved_order' ? activePublicReadOrder() : undefined;
+  if (archived) {
+    const captures = archived.captures();
+    const result = shapeNetworkLog(captures, opts);
+    if (opts.i !== undefined) addCapturedJsonFields(result, captures[opts.i]);
+    if (Object.values(opts).every((value) => value === undefined)) {
+      const links = savedOrderResumeLinks(archived);
+      const observations = savedOrderFields(archived);
+      const listings = savedOrderListings(archived);
+      const projected = publishedRowCheckpoints(captures);
+      const retained = retainedDocumentReview(archived, captures);
+      return {
+        ...result,
+        ...(retained
+          ? {
+              suggested_save_arguments: retained.save_arguments,
+              retained_document_review: retained,
+            }
+          : {}),
+        ...(links.length ? { links_matching_requested_inputs: links } : {}),
+        ...(projected.length ? { published_row_checkpoints: projected } : {}),
+        ...(listings.length ? { observed_public_listings: listings } : {}),
+        ...(observations.length ? { observed_public_fields: observations } : {}),
+      };
+    }
+    return result;
+  }
   const session = pool.getSession(sessionId);
   const driver = pool.driverFor(sessionId);
   ringPush(ensureAccumulator(session).getNetworkLogCalls, {
@@ -1138,6 +1729,7 @@ export async function getNetworkLog(
   }
 
   const result = shapeNetworkLog(raw, opts, wsFrames, stats, roundCount);
+  if (opts.i !== undefined) addCapturedJsonFields(result, raw[opts.i]);
   // When a structural advisory surfaces (binary WS, signed body, etc.),
   // raise the per-session WS ring-buffer cap so subsequent RE probe sends
   // don't evict reference frames before the agent pins them. Prior caller:
@@ -1163,7 +1755,7 @@ export const TOOL_DEFS: ToolDef[] = [
     // interaction to generate the request or rendered state being inspected.
     phasePolicy: { category: 'drive_active', extraPhases: ['lift'] },
     description:
-      'Interact with the page. Per-action args:\n  - click: selector (CSS / a11y / role-name)\n  - type: selector + text (the string to type — APPENDS by default; pass replace:true to clear first)\n  - fill_editor: selector + text (contenteditable rich-text editors — Lexical/Slate/Draft/ProseMirror — where type fails on zero-height bounding boxes)\n  - select: selector + text (the <option>\'s value attribute)\n  - key_press: selector + text (the key, e.g. "Enter", "Escape", "ArrowDown")\n  - mouse_click: selector="x,y" (coordinates as a string)\n  - mouse_drag: selector="x,y" (start) + text="x,y" (end)\n  - scroll: selector="x,y" (anchor, optional) + text="deltaX,deltaY"\n  - navigate: selector=<url> (top-level page navigation)\n\n`text` is the canonical name for the string-to-send, matching the Claude-in-Chrome convention. `value` is accepted as a deprecated alias for `text` and produces an identical effect. Returns the updated accessibility tree (~2-4s on heavy DOMs); pass `return_tree: false` when the next tool call (get_network_log, get_screenshot, another perform_action) will supersede the tree anyway. Pass `page` to target a popup or `target=_blank` tab — `subPages[]` lists open handles.',
+      'Interact with the page. Per-action args:\n  - click: selector (CSS / a11y / role-name)\n  - type: selector + text (the string to type — APPENDS by default; pass replace:true to clear first)\n  - fill_editor: selector + text (contenteditable rich-text editors — Lexical/Slate/Draft/ProseMirror — where type fails on zero-height bounding boxes)\n  - select: selector + text (the <option>\'s value attribute)\n  - key_press: selector="" + text (the key sent to the focused element, e.g. "Enter", "Escape", "ArrowDown")\n  - mouse_click: selector="x,y" (coordinates as a string)\n  - mouse_drag: selector="x,y" (start) + text="x,y" (end)\n  - scroll: selector="x,y" (anchor, optional) + text="deltaX,deltaY"\n  - navigate: selector=<url> (top-level page navigation)\n\n`text` is the canonical name for the string-to-send, matching the Claude-in-Chrome convention. `value` is accepted as a deprecated alias for `text` and produces an identical effect. Returns the updated accessibility tree (~2-4s on heavy DOMs); pass `return_tree: false` when the next tool call (get_network_log, get_screenshot, another perform_action) will supersede the tree anyway. Pass `page` to target a popup or `target=_blank` tab — `subPages[]` lists open handles.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1186,7 +1778,7 @@ export const TOOL_DEFS: ToolDef[] = [
         selector: {
           type: 'string',
           description:
-            'CSS / a11y selector for click/type/fill_editor/select/key_press; coordinate pair "x,y" for mouse_click/mouse_drag/scroll; target URL for navigate.',
+            'CSS / a11y selector for click/type/fill_editor/select; empty string for key_press; coordinate pair "x,y" for mouse_click/mouse_drag/scroll; target URL for navigate.',
         },
         text: {
           type: 'string',
@@ -1197,6 +1789,11 @@ export const TOOL_DEFS: ToolDef[] = [
           type: 'string',
           description:
             'Deprecated alias for `text`. Same semantics. Kept for backwards compatibility; prefer `text`.',
+        },
+        replace: {
+          type: 'boolean',
+          description:
+            'For type, replace the entire existing field value with text. The default appends.',
         },
         return_tree: {
           type: 'boolean',
@@ -1223,15 +1820,64 @@ export const TOOL_DEFS: ToolDef[] = [
     name: TOOL_NAMES.getNetworkLog,
     phasePolicy: { category: 'read_only_diagnostic' },
     description:
-      'Captured network activity — **HTTP requests AND WebSocket frames** in one call. **For write-capability discovery, ALWAYS narrow with a filter on the first call** — do not scan the raw summary and then fetch {i, full: true} per entry, that is the slow anti-pattern. A narrowing filter auto-promotes HTTP entries to detail-lite mode (full request headers + full postData + 512-char responseBody preview per entry) AND surfaces matching WebSocket frames in the response\'s `wsFrames` field (url + direction + 512-char payload preview per frame). Three filter patterns, in order of specificity: (1) {text_contains: "<literal>"} — the best primitive when you know a string you just typed. Substring-searches URL + headers + postData + responseBody for HTTP AND payload for every captured WS frame; the request OR ws frame that carried or echoed your input is almost always the only match. **On realtime / chat sites the write is usually a sent WS frame, not an HTTP POST** — it appears in `wsFrames`, not `requests`. (2) {url_contains: "<path>"} — when the endpoint path is distinctive (e.g. /graphql, /api/orders). (3) {last: 20} — when neither of the above applies, tails the final entries of the session. Detail-lite auto-paginates when the narrowed set is larger than one response; walk pages with {page: N}. The other modes: unfiltered call → summary (one tiny object per HTTP request + the last 30 WS frame previews); {i: N, full: true} → a single verbatim HTTP entry; {ws_i: N, full: true} → a single untrimmed WS frame (use this to capture the exact payload bytes for a `protocol:"websocket"` strategy); {full: true} → paginated raw detail-list for HTTP, rarely needed.',
+      'Captured network activity — **HTTP requests AND WebSocket frames** in one call. **For write-capability discovery, ALWAYS narrow with a filter on the first call** — do not scan the raw summary and then fetch {i, full: true} per entry, that is the slow anti-pattern. A narrowing filter auto-promotes HTTP entries to detail-lite mode (full request headers + full postData + 512-char responseBody preview per entry) AND surfaces matching WebSocket frames in the response\'s `wsFrames` field (url + direction + 512-char payload preview per frame). Three filter patterns, in order of specificity: (1) {text_contains: "<literal>"} — the best primitive when you know a string you just typed. Substring-searches URL + headers + postData + responseBody for HTTP AND payload for every captured WS frame; the request OR ws frame that carried or echoed your input is almost always the only match. **On realtime / chat sites the write is usually a sent WS frame, not an HTTP POST** — it appears in `wsFrames`, not `requests`. (2) {url_contains: "<path>"} — when the endpoint path is distinctive (e.g. /graphql, /api/orders). (3) {last: 20} — when neither of the above applies, tails the final entries of the session. For paginated HTTP results, merge next_page_override into the previous call to continue with the same session, filters and mode. The other modes: unfiltered call → summary (one tiny object per HTTP request + the last 30 WS frame previews); {i: N, full: true} → a single HTTP entry with a bounded response body (merge next_body_override into this call to read more); {ws_i: N, full: true} → a single untrimmed WS frame (use this to capture the exact payload bytes for a `protocol:"websocket"` strategy); {full: true} → paginated raw detail-list for HTTP, rarely needed.',
     inputSchema: {
       type: 'object',
       properties: {
         session_id: { type: 'string' },
+        public_read_json_rows: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['url', 'example_index', 'selection'],
+          description:
+            'Keep the selected public rows on the current anonymous document for save_strategy, including when the archived HTML is clipped. Reads the open page without navigation.',
+          properties: {
+            url: { type: 'string' },
+            example_index: { type: 'integer', minimum: 0, maximum: 4 },
+            selection: jsonRowsSchema,
+          },
+        },
+        public_read_fields: {
+          type: 'object',
+          additionalProperties: false,
+          description:
+            'Read selected fields from a JSON-LD script on the current anonymous public page and keep them for this order after interruption. Select all required fields for this script together. With session_id saved_order the same selection reads stored values offline.',
+          properties: {
+            url: { type: 'string', description: 'Exact address of the intended open document.' },
+            example_index: { type: 'integer', minimum: 0, maximum: 4 },
+            script_index: {
+              type: 'integer',
+              minimum: 0,
+              maximum: 31,
+              description: 'Published JSON-LD script in DOM order. Default 0.',
+            },
+            fields: {
+              type: 'object',
+              minProperties: 1,
+              maxProperties: 12,
+              additionalProperties: { type: 'string' },
+              description: 'Result names mapped to JSON pointers within the script.',
+            },
+          },
+          required: ['url', 'example_index', 'fields'],
+        },
+        public_read_rows: {
+          ...observedRowsSchema,
+          description:
+            'With public_read_urls in input order, inspect already captured listing and detail coverage. Makes no page visit. A container and its link selector describe the full list. detail_fields maps output names to the published JSON-LD pointers already observed on each detail.',
+        },
+        public_read_urls: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 5,
+          items: { type: 'string' },
+          description:
+            'Check one proposed GET address per ordered public input, in order. Reads the existing capture only. Use alone with session_id. The reply carries `evidence`: the same report save_strategy answers with (inferred address, which readers are retained, and the one next step).',
+        },
         i: {
           type: 'number',
           description:
-            'Absolute index into the HTTP requests array. With full:true returns one entry verbatim, bypassing filters and pagination.',
+            'Absolute index into the HTTP requests array. With full:true returns one HTTP entry, bypassing list filters and pagination.',
         },
         ws_i: {
           type: 'number',
@@ -1241,7 +1887,19 @@ export const TOOL_DEFS: ToolDef[] = [
         full: {
           type: 'boolean',
           description:
-            'Return raw entries with all headers and full bodies (no response-body clipping). With i: single HTTP entry. With ws_i: single untrimmed WS frame. Without either: paginated detail-list (default page_size 5, max 20). Suppresses detail-lite auto-promotion.',
+            'Return detailed captured entries. With i: one HTTP entry with a bounded response body. With ws_i: single untrimmed WS frame. Without either: paginated detail-list (default page_size 5, max 20). Suppresses detail-lite auto-promotion.',
+        },
+        body_offset: {
+          type: 'integer',
+          minimum: 0,
+          description:
+            'With i and full:true, start the response body at this UTF-16 offset. Merge next_body_override into the previous call to continue.',
+        },
+        body_length: {
+          type: 'integer',
+          minimum: 1,
+          description:
+            'With i and full:true, maximum number of UTF-16 code units to return from the captured response body.',
         },
         url_contains: {
           type: 'string',
@@ -1261,7 +1919,7 @@ export const TOOL_DEFS: ToolDef[] = [
         page: {
           type: 'number',
           description:
-            '1-indexed page number. Default 1. Explicit pagination suppresses detail-lite auto-promotion.',
+            '1-indexed page number. Default 1. Use next_page_override with the same arguments to continue.',
         },
         page_size: {
           type: 'number',
@@ -1271,8 +1929,112 @@ export const TOOL_DEFS: ToolDef[] = [
       },
       required: ['session_id'],
     },
-    handler: (args: any) =>
-      getNetworkLog(args.session_id, {
+    handler: (args: any) => {
+      if (args.public_read_json_rows !== undefined) {
+        const order = activePublicReadOrder();
+        if (
+          !order ||
+          Object.keys(args).some((key) => !['session_id', 'public_read_json_rows'].includes(key))
+        )
+          throw Error('Use public_read_json_rows alone in a scoped public read order.');
+        const session = pool.getSession(args.session_id);
+        return observePublishedRows(
+          session,
+          pool.driverFor(session.id),
+          order,
+          args.public_read_json_rows,
+        ).then(async (observation) => {
+          const events = await checkpointCaptureJournal(session);
+          const latest = events
+            ?.filter(
+              (event) =>
+                event.kind === 'http_request' &&
+                (event.payload as HttpRequestPayload).isNavigation &&
+                (event.payload as HttpRequestPayload).url === args.public_read_json_rows.url,
+            )
+            .at(-1);
+          if (
+            !isDeepStrictEqual(
+              (latest?.payload as HttpRequestPayload | undefined)?.observed_public_json_rows,
+              observation,
+            )
+          )
+            throw Error('The selected public rows could not be checkpointed for this document.');
+          const rows = observation.data[observation.selection.collection];
+          if (!rows)
+            throw Error('The selected public rows could not be checkpointed for this document.');
+          return {
+            example_index: observation.example_index,
+            row_count: rows.length,
+            next_step:
+              'Use the same selection for each ordered example. Save with observed_json_rows and observed_page_url.',
+          };
+        });
+      }
+      if (args.public_read_fields !== undefined) {
+        if (Object.keys(args).some((key) => key !== 'session_id' && key !== 'public_read_fields'))
+          throw Error('Use public_read_fields alone with session_id.');
+        const order = activePublicReadOrder();
+        if (!order) throw Error('Use a scoped public discovery order.');
+        if (args.session_id === 'saved_order')
+          return archivedPublicFields(order, args.public_read_fields);
+        const session = pool.getSession(args.session_id);
+        return observePublicFields(
+          session,
+          pool.driverFor(session.id),
+          order,
+          args.public_read_fields,
+        ).then(async (result) => {
+          const { url } = result;
+          const observation: Record<string, unknown> = { ...result };
+          delete observation.source;
+          delete observation.url;
+          const events = await checkpointCaptureJournal(session);
+          if (
+            !events?.some((event) => {
+              const doc = event.payload as HttpRequestPayload;
+              return (
+                event.kind === 'http_request' &&
+                doc.url === url &&
+                doc.observed_public_fields?.some((saved) => isDeepStrictEqual(saved, observation))
+              );
+            })
+          )
+            throw Error('The fields could not be checkpointed for this document.');
+          const rows = session.publicRowRequest;
+          if (rows && isDeepStrictEqual(rows.selection.detail_fields, result.fields)) {
+            const coverage = await inspectObservedRows(session.id, rows.selection, rows.urls);
+            return { ...result, ...coverage };
+          }
+          const pending = pendingFieldExamples(order, events, result.fields);
+          const next = pending.length
+            ? 'These named fields are still missing for the listed example indices. Reuse prior observations when available.'
+            : 'These named fields were observed for every ordered input. If they cover the requested result, the read is ready: Klura derives the page address and the reader from these observations.';
+          let phaseHint = '';
+          if (!pending.length) {
+            const ending =
+              currentPhase(session) === 'drive' ? '; Klura ends the drive itself.' : '.';
+            phaseHint = ` Call save_strategy with only platform, capability and session_id${ending}`;
+          }
+          return { ...result, pending_example_indices: pending, next_step: next + phaseHint };
+        });
+      }
+      if (args.public_read_rows !== undefined) {
+        if (
+          Object.keys(args).some(
+            (key) => !['session_id', 'public_read_rows', 'public_read_urls'].includes(key),
+          )
+        )
+          throw Error('Use public_read_rows with session_id and public_read_urls alone.');
+        return inspectObservedRows(args.session_id, args.public_read_rows, args.public_read_urls);
+      }
+      if (args.public_read_urls !== undefined) {
+        if (Object.keys(args).some((key) => key !== 'session_id' && key !== 'public_read_urls')) {
+          throw Error('Use public_read_urls alone with session_id.');
+        }
+        return inspectOrderedReadUrls(args.session_id, args.public_read_urls);
+      }
+      return getNetworkLog(args.session_id, {
         i: args.i,
         ws_i: args.ws_i,
         full: args.full,
@@ -1283,7 +2045,8 @@ export const TOOL_DEFS: ToolDef[] = [
         page_size: args.page_size,
         body_offset: args.body_offset,
         body_length: args.body_length,
-      }),
+      });
+    },
   },
 
   {

@@ -48,7 +48,7 @@ export function flushFromJournal(sessionId: string, opts: FlushFromJournalOption
   // The fold is the same writer end_drive calls; throws are a caller bug, so
   // let the orphan survive (do NOT delete) if it somehow fails — the next
   // recovery pass retries rather than silently dropping the captures.
-  ingestCaptureEvents(snap.platform, snap.sessionId, events);
+  ingestCaptureEvents(snap.platform, snap.sessionId, events, true);
 
   if (opts.inferCaps) {
     inferObservedCapsFromEvents(snap.platform, events);

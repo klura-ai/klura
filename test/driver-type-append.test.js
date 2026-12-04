@@ -68,3 +68,27 @@ test('replace: false on empty field still uses fast-path fill', async () => {
   await d.type({}, 'input#q', 'hello', { replace: false });
   assert.deepEqual(d.calls, [{ op: 'fill', selector: 'input#q', text: 'hello', path: 'empty' }]);
 });
+
+test('Playwright distinguishes neutral submits and tells the caller when typing appended', async (t) => {
+  const { PlaywrightDriver } = await import('../dist/drivers/playwright.js');
+  const driver = new PlaywrightDriver({ channel: 'auto', headful: false });
+  let session;
+  t.after(async () => {
+    try { if (session) await driver.destroySession(session); }
+    finally { await driver.closeBrowser(); }
+  });
+  try { session = await driver.createSession(); }
+  catch (error) {
+    if (/executable doesn't exist|chromium distribution .* is not found/i.test(error.message)) return t.skip('Chrome required');
+    throw error;
+  }
+  await driver.evaluateExpression(session, `(() => {
+    document.body.innerHTML = '<form><input value="A41"><button>Look up</button><button name="facet" value="new">New</button></form>';
+    document.querySelector('form').onsubmit = e => e.preventDefault();
+  })()`, { timeoutMs: 5000 });
+  assert.deepEqual(await driver.click(session, 'button:first-of-type'), { name: 'Look up', textFormSubmit: true });
+  assert.deepEqual(await driver.click(session, 'button[name=facet]'), { name: 'New' });
+  assert.equal(await driver.type(session, 'input', 'C73'), 'appended');
+  await driver.type(session, 'input', 'C73', { replace: true });
+  assert.equal(await driver.evaluateExpression(session, 'document.querySelector("input").value', { timeoutMs: 5000 }), 'C73');
+});

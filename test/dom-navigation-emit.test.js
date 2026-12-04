@@ -179,7 +179,7 @@ test('key_press without a value rejects (the key name is required, not the selec
   try {
     await assert.rejects(
       () => performAction(session.id, 'key_press', '#gh-ac'),
-      /key_press action requires a value/,
+      /key_press requires text.*selector: "", text: "Escape"/,
     );
   } finally {
     restore();
@@ -234,4 +234,93 @@ test('captureFormSummary results land on session.domFormsObserved and flush to f
   } finally {
     restore();
   }
+});
+
+test('a form result exposes matching detail links only within its public order', async t => {
+  const {withPublicReadOrder} = await import('../dist/working-dir/public-read-order.js');
+  const driver = makeFakeDriver(), session = makeSession();
+  const origin = 'https://site.example';
+  const order = {key:'order-key', platform:session.platform, origin, capability:'search', examples:{search:[{q:'Orchid'}]}};
+  session.publicReadOrderKey = order.key;
+  driver.state.currentUrl = origin+'/results';
+  driver.getAccessibilityTree = async () => [
+    '- link "Orchid gardens":', '  - /url: /articles/orchids',
+    '- link "Orchid foreign listing":', '  - /url: https://other.example/story',
+    '- link "Orchid session":', '  - /url: /articles/private?token=123',
+  ].join('\n');
+  t.after(patchPool(session,driver));
+  const submit = () => performAction(session.id,'key_press','','Enter');
+  const within = () => withPublicReadOrder(order,submit);
+  const result = await within();
+  assert.ok(result.links_matching_requested_inputs,JSON.stringify(result));
+  assert.deepEqual(result.links_matching_requested_inputs.map(row=>row.url),[origin+'/articles/orchids']);
+  assert.match(result.linked_detail_hint,/missing from the listing/);
+  assert.equal((await submit()).linked_detail_hint,undefined);
+  session.identity = 'private';
+  assert.equal((await within()).links_matching_requested_inputs,undefined);
+  session.identity = 'default';
+  session.publicReadOrderKey = 'another-order';
+  assert.equal((await within()).links_matching_requested_inputs,undefined);
+});
+
+test('reopening an ordered listing checkpoints only the current links, including with returnTree false', async () => {
+  const { createPublicReadOrder, withPublicReadOrder } = await import('../dist/working-dir/public-read-order.js');
+  const { listingForCapture } = await import('../dist/response/public-read-rows.js');
+  const origin = 'https://site.example';
+  const url = origin + '/search?q=north';
+  const session = makeSession({id:'sess_abc001fed112'});
+  const order = createPublicReadOrder(session.platform, {noop:[{q:'north'}]}, url, 'Read test links');
+  session.publicReadOrderKey = order.key;
+  session.publicReadOrderOrigin = origin;
+  session.publicRowRequest = {
+    selection:{collection:'stories',container:'#results',links:'a.story',url_field:'url',label_field:'title',detail_fields:{}},
+    urls:[url],
+  };
+  const docs = [];
+  const driver = makeFakeDriver();
+  driver.navigate = async (_session, current) => {
+    driver.state.currentUrl = current;
+    docs.push({isNavigation:true,url:current,method:'GET',timestamp:10000+docs.length,
+      headers:{},status:200,postData:null,responseMimeType:'text/html',responseBodyFormat:'text',
+      responseBody:'<main>',responseBody_truncated:true});
+  };
+  driver.getInterceptedRequests = async () => docs;
+  driver.evaluateExpression = async () => docs.length === 3 ? null :
+    {url,anchors:[{label:'Story '+docs.length,url:origin+'/story/'+docs.length}]};
+  const restore = patchPool(session,driver);
+  try {
+    await withPublicReadOrder(order, async () => {
+      for (const n of [1,2]) {
+        const result = await performAction(session.id, 'navigate', url, undefined, {returnTree:false});
+        assert.deepEqual(result.listing_observation,{status:'retained',rows:1});
+        assert.equal(listingForCapture(session,docs.at(-1)).anchors[0].label,'Story '+n);
+      }
+      const invalid = await performAction(session.id,'navigate',url,undefined,{returnTree:false});
+      assert.deepEqual(invalid.listing_observation,{status:'incomplete'});
+      assert.equal(listingForCapture(session,docs.at(-1)),undefined);
+      assert.equal(docs.length,3);
+    });
+  } finally {
+    restore();
+  }
+});
+
+test('an ordered read navigation to the order origin starts without site cookies', async t => {
+  const {withPublicReadOrder} = await import('../dist/working-dir/public-read-order.js');
+  const driver = makeFakeDriver(), session = makeSession();
+  const origin = 'https://site.example';
+  const order = {key:'order-cookies', platform:session.platform, origin, capability:'search', examples:{search:[{q:'a'},{q:'b'}]}};
+  session.publicReadOrderKey = order.key;
+  const cleared = [];
+  driver.clearHostCookies = async (_session, host) => { cleared.push(host); };
+  t.after(patchPool(session,driver));
+  const go = url => withPublicReadOrder(order,() => performAction(session.id,'navigate',url,undefined,{returnTree:false}));
+  await go(origin+'/a/');
+  await go('https://other.example/');
+  assert.deepEqual(cleared,['site.example']);
+  session.identity = 'private';
+  await go(origin+'/b/');
+  session.identity = 'default';
+  await performAction(session.id,'navigate',origin+'/c/',undefined,{returnTree:false});
+  assert.deepEqual(cleared,['site.example']);
 });
