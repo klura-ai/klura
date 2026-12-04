@@ -53,6 +53,7 @@ export interface SearchRegistryPackagesInputV1 {
 }
 
 export interface CatalogCapabilitySummaryV1 {
+  effect?: 'write';
   capability: CapabilityIdV1;
   description: string;
   run_supported: boolean;
@@ -168,7 +169,7 @@ export function parseRegistrySelectedPackageId(value: unknown, field: string): P
   if (typeof value === 'string' && isLocalPackageId(value)) {
     throw new RegistryCatalogError(
       'package_not_found',
-      `${field} names the reserved ${JSON.stringify(LOCAL_PACKAGE_ID_PREFIX_V1)} namespace, which the signed registry never carries: call ${TOOL_NAMES.listInstalledPackages} to read locally authored packages`,
+      `${field} names the reserved ${JSON.stringify(LOCAL_PACKAGE_ID_PREFIX_V1)} namespace, which the signed registry never carries: call ${TOOL_NAMES.listInstalledPackages} to list locally authored packages or ${TOOL_NAMES.describeInstalledPackage} to inspect one`,
     );
   }
   return parseRegistryPackageId(value, field);
@@ -472,6 +473,7 @@ function projectCapabilitySummary(
   return {
     capability,
     description: value.description,
+    ...(value.effect === 'write' ? { effect: 'write' as const } : {}),
     run_supported: value.run_supported,
     transports: [...value.transports],
   };
@@ -493,6 +495,7 @@ function projectCapabilityDetail(
   return {
     summary: projectCapabilitySummary(capabilityId, {
       description: capability.description,
+      ...(capability.effect === 'write' ? { effect: 'write' as const } : {}),
       run_supported: collection !== null,
       transports: getPublicCapabilityTransports(capability),
     }),

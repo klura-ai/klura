@@ -42,10 +42,10 @@ type BrowserEgressPhaseV1 =
   | 'interaction'
   | 'runtime_request'
   | 'page_script';
-type BrowserMethodV1 = 'GET' | 'HEAD' | 'POST';
+type BrowserMethodV1 = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
 export interface BrowserRouteMatcherV1 {
-  path: { kind: 'exact'; value: string } | { kind: 'prefix'; value: string };
+  path: { kind: 'exact' | 'prefix' | 'template'; value: string };
   query:
     | { kind: 'none' }
     | {
@@ -95,7 +95,14 @@ export interface BrowserPreflightEgressCandidateV1 extends BrowserEgressCandidat
   requested_method: string | null;
 }
 
-export function parseBrowserResourcePolicy(value: unknown, field: string): BrowserResourcePolicyV1 {
+/** `anonymousRead`: the policy belongs to a read without authentication. Its
+ *  GET routes may then consist of template slots only (see validatePathTemplate). */
+export function parseBrowserResourcePolicy(
+  value: unknown,
+  field: string,
+  allowWrites = false,
+  anonymousRead = false,
+): BrowserResourcePolicyV1 {
   const record = parseExactRecord(value, field, [
     'egress_rules',
     'max_requests_per_browser_task',
@@ -165,6 +172,8 @@ export function parseBrowserResourcePolicy(value: unknown, field: string): Brows
     record.egress_rules,
     `${field}.egress_rules`,
     maxSingleRequestBodyBytes,
+    allowWrites,
+    anonymousRead,
   );
   return {
     egress_rules: egressRules,
@@ -244,6 +253,8 @@ function parseEgressRules(
   value: unknown,
   field: string,
   maximumRequestBodyBytes: number,
+  allowWrites: boolean,
+  anonymousRead: boolean,
 ): [BrowserEgressRuleV1, ...BrowserEgressRuleV1[]] {
   if (!Array.isArray(value) || value.length === 0 || value.length > MAX_BROWSER_EGRESS_RULES_V1) {
     throw new PublicContractError(
@@ -253,7 +264,13 @@ function parseEgressRules(
   }
   const ids = new Set<string>();
   const rules = value.map((candidate, index) => {
-    const rule = parseEgressRule(candidate, `${field}[${index}]`, maximumRequestBodyBytes);
+    const rule = parseEgressRule(
+      candidate,
+      `${field}[${index}]`,
+      maximumRequestBodyBytes,
+      allowWrites,
+      anonymousRead,
+    );
     if (ids.has(rule.rule_id)) {
       throw new PublicContractError(`${field}[${index}].rule_id`, 'must not be duplicated');
     }
@@ -279,6 +296,8 @@ function parseEgressRule(
   value: unknown,
   field: string,
   maximumRequestBodyBytes: number,
+  allowWrites: boolean,
+  anonymousRead: boolean,
 ): BrowserEgressRuleV1 {
   const record = parseExactRecord(value, field, [
     'rule_id',
@@ -319,17 +338,22 @@ function parseEgressRule(
       'must contain only fetch and xhr for a page_script rule',
     );
   }
-  const methods = parseMethods(record.methods, record.phase, `${field}.methods`);
+  const methods = parseMethods(record.methods, record.phase, `${field}.methods`, allowWrites);
   const maxRequestBodyBytes = parseInteger(
     record.max_encoded_request_body_bytes,
     `${field}.max_encoded_request_body_bytes`,
     0,
     maximumRequestBodyBytes,
   );
-  if (!methods.includes('POST') && maxRequestBodyBytes !== 0) {
+  if (
+    methods.every((method) => method === 'GET' || method === 'HEAD') &&
+    maxRequestBodyBytes !== 0
+  ) {
     throw new PublicContractError(
       `${field}.max_encoded_request_body_bytes`,
-      'must be zero when POST is not declared',
+      allowWrites
+        ? 'must be zero for requests without a body'
+        : 'must be zero when POST is not declared',
     );
   }
   return {
@@ -337,7 +361,9 @@ function parseEgressRule(
     phase: record.phase,
     origin: parseHttpsOrigin(record.origin, `${field}.origin`),
     methods,
-    route: parseBrowserRouteMatcher(record.route, `${field}.route`),
+    route: parseBrowserRouteMatcher(record.route, `${field}.route`, {
+      rootSlots: anonymousRead && methods.every((method) => method === 'GET' || method === 'HEAD'),
+    }),
     resource_types: resourceTypes,
     max_requests: parseInteger(
       record.max_requests,
@@ -359,16 +385,17 @@ function parseMethods(
   value: unknown,
   phase: BrowserEgressPhaseV1,
   field: string,
+  allowWrites: boolean,
 ): [BrowserMethodV1, ...BrowserMethodV1[]] {
   if (!Array.isArray(value) || value.length === 0 || value.length > 3) {
     throw new PublicContractError(field, 'must contain one to three browser methods');
   }
   const methods: BrowserMethodV1[] = [];
   for (const [index, candidate] of value.entries()) {
-    if (!isBrowserMethod(candidate, phase)) {
+    if (!isBrowserMethod(candidate, phase, allowWrites)) {
       throw new PublicContractError(
         `${field}[${index}]`,
-        `must be ${describeBrowserMethodsForPhase(phase)}`,
+        `must be ${describeBrowserMethodsForPhase(phase, allowWrites)}`,
       );
     }
     methods.push(candidate);
@@ -377,13 +404,24 @@ function parseMethods(
   return methods as [BrowserMethodV1, ...BrowserMethodV1[]];
 }
 
-function describeBrowserMethodsForPhase(phase: BrowserEgressPhaseV1): string {
+function describeBrowserMethodsForPhase(phase: BrowserEgressPhaseV1, allowWrites: boolean): string {
+  if (allowWrites && phase === 'runtime_request') return 'GET, POST, PUT, PATCH or DELETE';
   if (phase === 'runtime_request' || phase === 'page_script') return 'GET or POST';
   if (phase === 'resource') return 'GET, HEAD, or POST';
   return 'GET or HEAD';
 }
 
-function isBrowserMethod(value: unknown, phase: BrowserEgressPhaseV1): value is BrowserMethodV1 {
+function isBrowserMethod(
+  value: unknown,
+  phase: BrowserEgressPhaseV1,
+  allowWrites: boolean,
+): value is BrowserMethodV1 {
+  if (
+    allowWrites &&
+    phase === 'runtime_request' &&
+    (value === 'PUT' || value === 'PATCH' || value === 'DELETE')
+  )
+    return true;
   if (phase === 'runtime_request' || phase === 'page_script') {
     return value === 'GET' || value === 'POST';
   }
@@ -418,14 +456,21 @@ export function parseBrowserResourceTypes(
   return resourceTypes as [BrowserResourceTypeV1, ...BrowserResourceTypeV1[]];
 }
 
-export function parseBrowserRouteMatcher(value: unknown, field: string): BrowserRouteMatcherV1 {
+export function parseBrowserRouteMatcher(
+  value: unknown,
+  field: string,
+  options: { rootSlots?: boolean } = {},
+): BrowserRouteMatcherV1 {
   const record = parseExactRecord(value, field, ['path', 'query']);
   const path = parseExactRecord(record.path, `${field}.path`, ['kind', 'value']);
-  if (path.kind !== 'exact' && path.kind !== 'prefix') {
-    throw new PublicContractError(`${field}.path.kind`, 'must be exact or prefix');
+  if (path.kind !== 'exact' && path.kind !== 'prefix' && path.kind !== 'template') {
+    throw new PublicContractError(`${field}.path.kind`, 'must be exact, prefix or template');
   }
+  const pathValue = parseCanonicalPath(path.value, `${field}.path.value`);
+  if (path.kind === 'template')
+    validatePathTemplate(pathValue, `${field}.path.value`, options.rootSlots === true);
   return {
-    path: { kind: path.kind, value: parseCanonicalPath(path.value, `${field}.path.value`) },
+    path: { kind: path.kind, value: pathValue },
     query: parseRouteQuery(record.query, `${field}.query`),
   };
 }
@@ -445,6 +490,61 @@ function parseCanonicalPath(value: unknown, field: string): string {
     throw new PublicContractError(field, 'must use canonical URL path normalization');
   }
   return path;
+}
+
+const digitsSegmentMatcher = /^\d{1,20}$/;
+const templateSegmentMatchers = new Map([
+  [':slug', /^(?:-|[a-zA-Z0-9][a-zA-Z0-9-]{0,127})$/],
+  [':digits', digitsSegmentMatcher],
+]);
+
+// A label followed by a decimal identifier can scope a document family even
+// when the site serves every document from its top-level directory.
+function numericSegmentPrefix(segment: string): string | undefined {
+  return /^([A-Za-z][A-Za-z0-9]{0,31}-):digits$/.exec(segment)?.[1];
+}
+
+function segmentMatches(segment: string, value: string): boolean {
+  const prefix = numericSegmentPrefix(segment);
+  if (prefix)
+    return value.startsWith(prefix) && digitsSegmentMatcher.test(value.slice(prefix.length));
+  return templateSegmentMatchers.get(segment)?.test(value) ?? segment === value;
+}
+
+// A template made only of slots (luma.com/:slug) can reach every page of that
+// shape on the origin. It is allowed only for anonymous GET reads: the origin
+// stays fixed, each slot is one restricted segment, and no credential or write
+// rides along. Every other route needs a fixed or labelled numeric segment.
+function validatePathTemplate(path: string, field: string, rootSlots = false): void {
+  // The trailing slash is a literal part of the signed URL. The matcher
+  // compares the original path, including that final empty segment.
+  const segments = path.slice(1).split('/');
+  if (segments.at(-1) === '') segments.pop();
+  const dynamic = (s: string): boolean =>
+    templateSegmentMatchers.has(s) || Boolean(numericSegmentPrefix(s));
+  const literal = (s: string): boolean => /^[a-zA-Z0-9_-]+$/.test(s);
+  if (
+    !segments.some(dynamic) ||
+    (!rootSlots && !segments.some((s) => literal(s) || numericSegmentPrefix(s))) ||
+    segments.some((s) => !dynamic(s) && !literal(s))
+  ) {
+    throw new PublicContractError(
+      field,
+      'must contain a fixed path segment or a labelled numeric segment and a supported template slot',
+    );
+  }
+}
+
+function pathTemplateMatches(template: string, pathname: string): boolean {
+  const expected = template.split('/');
+  const actual = pathname.split('/');
+  return (
+    expected.length === actual.length &&
+    expected.every((segment, index) => {
+      const value = actual[index] ?? '';
+      return segmentMatches(segment, value);
+    })
+  );
 }
 
 function parseRouteQuery(value: unknown, field: string): BrowserRouteMatcherV1['query'] {
@@ -481,12 +581,14 @@ function parseQueryKeys(value: unknown, field: string): string[] {
   return keys;
 }
 
+function routePathMatches(path: BrowserRouteMatcherV1['path'], pathname: string): boolean {
+  if (path.kind === 'exact') return pathname === path.value;
+  if (path.kind === 'prefix') return pathname.startsWith(path.value);
+  return pathTemplateMatches(path.value, pathname);
+}
+
 export function browserRouteMatches(route: BrowserRouteMatcherV1, url: URL): boolean {
-  const pathMatches =
-    route.path.kind === 'exact'
-      ? url.pathname === route.path.value
-      : url.pathname.startsWith(route.path.value);
-  if (!pathMatches) return false;
+  if (!routePathMatches(route.path, url.pathname)) return false;
   const query = route.query;
   if (query.kind === 'none') return url.search.length === 0;
   const keys = [...url.searchParams.keys()];
@@ -544,6 +646,33 @@ function pathsOverlap(
   left: BrowserRouteMatcherV1['path'],
   right: BrowserRouteMatcherV1['path'],
 ): boolean {
+  if (left.kind === 'template' && right.kind === 'template') {
+    const leftSegments = left.value.split('/');
+    const rightSegments = right.value.split('/');
+    return (
+      leftSegments.length === rightSegments.length &&
+      leftSegments.every((l, index) => {
+        const r = rightSegments[index] ?? '';
+        const leftPrefix = numericSegmentPrefix(l);
+        const rightPrefix = numericSegmentPrefix(r);
+        if (leftPrefix && rightPrefix) return leftPrefix === rightPrefix;
+        if (leftPrefix || rightPrefix) {
+          const [labelled, other] = leftPrefix ? [l, r] : [r, l];
+          return other === ':slug' || segmentMatches(labelled, other);
+        }
+        // Both whole-segment placeholders admit a numeric segment.
+        if (templateSegmentMatchers.has(l) && templateSegmentMatchers.has(r)) return true;
+        return segmentMatches(l, r) || segmentMatches(r, l);
+      })
+    );
+  }
+  if (left.kind === 'template' || right.kind === 'template') {
+    const [template, other] = left.kind === 'template' ? [left, right] : [right, left];
+    if (other.kind === 'exact') return pathTemplateMatches(template.value, other.value);
+    // Conservatively report potential overlap after the first dynamic segment.
+    const fixedPrefix = template.value.slice(0, template.value.indexOf(':'));
+    return fixedPrefix.startsWith(other.value) || other.value.startsWith(fixedPrefix);
+  }
   if (left.kind === 'exact' && right.kind === 'exact') return left.value === right.value;
   if (left.kind === 'exact') return left.value.startsWith(right.value);
   if (right.kind === 'exact') return right.value.startsWith(left.value);

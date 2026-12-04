@@ -1,3 +1,4 @@
+import { ensureActionState } from './ensure-state';
 import { PublicContractError } from '../public/contracts/common';
 import {
   evaluateOutcomeContracts,
@@ -27,10 +28,22 @@ import { OriginSchedulerV1 } from './execution/origin-scheduler';
 import type { BrowserInteractionFailureV1 } from './execution/public-browser/interaction-executor';
 
 export type PublicCallResultV1 =
+  | {
+      kind: 'action_state_confirmed';
+      state: boolean;
+      dispatch: 'skipped' | 'attempted';
+      attempts: number;
+    }
+  | PublicExecutionResultV1;
+
+type PublicExecutionResultV1 =
   | (OutcomeEvaluationResultV1 & { attempts: number })
   | {
       kind: 'failure';
       code:
+        | 'wrong_capability_effect'
+        | 'action_unconfirmed'
+        | 'approval_scope_changed'
         | 'invalid_timeout'
         | 'session_required'
         | 'session_invalid'
@@ -45,6 +58,8 @@ export type PublicCallResultV1 =
         | 'invalid_input'
         | 'browser_unavailable';
       attempts: number;
+      /** Only present when the reviewed check explicitly recognized a signed-out session. */
+      session_check?: 'authentication_required';
       /** What the executor reported when it gave up, for the author reading
        *  a failed call; absent when the failure is a caller-side precondition. */
       reason?: string;
@@ -106,7 +121,103 @@ export class PublicCallerV1 {
     capability: PublicReadCapabilityV1,
     input: JsonValueV1,
     options: PublicCallOptionsV1 = {},
+  ): Promise<PublicExecutionResultV1> {
+    if (capability.effect !== 'read') {
+      return { kind: 'failure', code: 'wrong_capability_effect', attempts: 0 };
+    }
+    return this.executeCapability(capability, input, options);
+  }
+
+  async callAction(
+    capability: PublicReadCapabilityV1,
+    input: JsonValueV1,
+    options: PublicCallOptionsV1,
+    inspection?: PublicReadCapabilityV1,
   ): Promise<PublicCallResultV1> {
+    if (capability.effect !== 'write') {
+      return { kind: 'failure', code: 'wrong_capability_effect', attempts: 0 };
+    }
+    if (
+      capability.authentication.mode !== 'required' ||
+      options.browser_storage_state === undefined
+    ) {
+      return { kind: 'failure', code: 'session_required', attempts: 0 };
+    }
+    const [strategy] = capability.strategies;
+    if (
+      capability.strategies.length !== 1 ||
+      strategy.kind !== 'http_request' ||
+      strategy.context !== 'browser'
+    ) {
+      return {
+        kind: 'failure',
+        code: 'invalid_input',
+        attempts: 0,
+        reason: 'An account action must declare one browser HTTP strategy.',
+      };
+    }
+    if (capability.control) {
+      if (
+        !inspection ||
+        inspection.effect !== 'read' ||
+        inspection.authentication.mode !== 'required' ||
+        inspection.authentication.authentication_contract_id !==
+          capability.authentication.authentication_contract_id
+      ) {
+        return {
+          kind: 'failure',
+          code: 'invalid_input',
+          attempts: 0,
+          reason: 'Missing authenticated state inspection.',
+        };
+      }
+      const timeout = options.timeout_ms ?? capability.call_timeouts.total_timeout_ms;
+      if (
+        !Number.isSafeInteger(timeout) ||
+        timeout < 1 ||
+        timeout > capability.call_timeouts.total_timeout_ms
+      ) {
+        return { kind: 'failure', code: 'invalid_timeout', attempts: 0 };
+      }
+      return await ensureActionState(
+        capability.control,
+        { timeout_ms: timeout, max_requests: capability.max_target_requests_per_call },
+        inspection.max_target_requests_per_call,
+        (limits) =>
+          this.executeCapability(
+            inspection,
+            input,
+            {
+              ...options,
+              timeout_ms: Math.min(limits.timeout_ms, inspection.call_timeouts.total_timeout_ms),
+            },
+            {},
+            limits.max_requests,
+          ),
+        (limits, bindings) =>
+          this.executeCapability(
+            capability,
+            input,
+            {
+              ...options,
+              timeout_ms: limits.timeout_ms,
+            },
+            bindings,
+            limits.max_requests,
+          ),
+      );
+    }
+    return this.executeCapability(capability, input, options);
+  }
+
+  private async executeCapability(
+    capability: PublicReadCapabilityV1,
+    input: JsonValueV1,
+    options: PublicCallOptionsV1,
+    bindings: Record<string, JsonValueV1> = {},
+    maxTargetRequests = capability.max_target_requests_per_call,
+  ): Promise<PublicExecutionResultV1> {
+    const action = capability.effect === 'write';
     if (
       capability.authentication.mode === 'required' &&
       options.browser_storage_state === undefined
@@ -124,22 +235,22 @@ export class PublicCallerV1 {
     const deadline = Date.now() + totalTimeout;
     const scheduler = options.scheduler ?? new OriginSchedulerV1();
     let targetRequests = 0;
-    let lastResult: PublicCallResultV1 | null = null;
+    let lastResult: PublicExecutionResultV1 | null = null;
     for (const strategy of capability.strategies) {
       let retries = 0;
-      while (targetRequests < capability.max_target_requests_per_call) {
+      while (targetRequests < maxTargetRequests) {
         const remaining = deadline - Date.now();
         if (remaining <= 0)
           return { kind: 'failure', code: 'request_timeout', attempts: targetRequests };
         try {
           const executionOptions = {
             input,
-            bindings: {},
+            bindings,
             ...(options.browser_storage_state === undefined
               ? {}
               : { storage_state: options.browser_storage_state }),
             timeout_ms: Math.min(remaining, capability.call_timeouts.per_request_timeout_ms),
-            max_target_requests: capability.max_target_requests_per_call - targetRequests,
+            max_target_requests: maxTargetRequests - targetRequests,
             scheduler,
             signal: options.signal,
             workload_id: options.workload_id,
@@ -159,7 +270,7 @@ export class PublicCallerV1 {
             strategy.kind === 'http_request' ? strategy.request.strategy_id : strategy.strategy_id;
           const consumed = parseConsumedTargetRequests(
             response.target_requests,
-            capability.max_target_requests_per_call - targetRequests,
+            maxTargetRequests - targetRequests,
           );
           targetRequests += consumed;
           const outcome = evaluateOutcomeContracts(capability.outcomes, strategyId, response, {
@@ -167,6 +278,13 @@ export class PublicCallerV1 {
             html_selector_exists: response.html_selector_exists,
             maximum_output_bytes: capability.max_encoded_outcome_bytes,
           });
+          if (action) {
+            // The target has already replied. Even an unrecognised response may
+            // belong to a successful mutation. Never try another strategy.
+            return outcome.kind === 'outcome'
+              ? { ...outcome, attempts: targetRequests }
+              : { kind: 'failure', code: 'action_unconfirmed', attempts: targetRequests };
+          }
           if (outcome.kind === 'outcome') {
             if (
               (outcome.outcome_class === 'rate_limited' ||
@@ -192,9 +310,25 @@ export class PublicCallerV1 {
         } catch (error) {
           targetRequests += consumedTargetRequestsOnFailure(
             error,
-            capability.max_target_requests_per_call - targetRequests,
+            maxTargetRequests - targetRequests,
           );
           const failure = mapExecutionError(error, targetRequests);
+          if (action) {
+            // After dispatch, EOF, cancellation or an unreadable response may
+            // hide a successful change. The only safe follow-up is a read.
+            if (
+              targetRequests > 0 ||
+              (failure.code !== 'invalid_input' && failure.code !== 'browser_unavailable')
+            ) {
+              return {
+                kind: 'failure',
+                code: 'action_unconfirmed',
+                attempts: targetRequests,
+                reason: failure.code,
+              };
+            }
+            return failure;
+          }
           if (
             failure.code === 'transport_failure' &&
             capability.call_retry_policy.on.includes('transport_failure') &&

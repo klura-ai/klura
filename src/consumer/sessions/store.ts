@@ -178,6 +178,72 @@ export class SessionStoreV1 {
     return this.readPointer(parseSelector(selector, 'session.pointer'));
   }
 
+  /** An account label is a local preference in this package's login realm. */
+  accountSession(
+    selector: LocalSessionSelectorV1,
+    explicitSessionName?: string,
+  ): SessionNameV1 | null {
+    const account = parseSelector(selector, 'session.account');
+    const directory = path.join(
+      this.paths.sessions,
+      account.package_id,
+      account.authentication_contract_id,
+      '.accounts',
+    );
+    const file = path.join(directory, account.session_name + '.json');
+    if (explicitSessionName !== undefined) {
+      const name = parseSessionName(explicitSessionName, 'session.account.session_name');
+      this.ensureSessionRoot();
+      fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+      writeAtomic(file, Buffer.from(canonicalJson(name), 'utf8'));
+      return name;
+    }
+    try {
+      return parseSessionName(
+        parseStrictJson(readPrivateFile(file, 'session.account'), 'session.account', 256, 1),
+        'session.account',
+      );
+    } catch (error) {
+      if (isMissing(error)) return null;
+      if (error instanceof PublicContractError)
+        throw new SessionStoreError('local_state_invalid', 'invalid account choice');
+      throw error;
+    }
+  }
+
+  listSessionNames(
+    realm: Omit<LocalSessionSelectorV1, 'session_name'>,
+    contractDigest: Sha256DigestV1,
+  ): SessionNameV1[] {
+    const packageId = parsePackageId(realm.package_id, 'session.list.package_id');
+    const contractId = parseStableContractId(
+      realm.authentication_contract_id,
+      'session.list.authentication_contract_id',
+    );
+    const directory = path.join(this.paths.sessions, packageId, contractId);
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(directory, { withFileTypes: true });
+    } catch (error) {
+      if (isMissing(error)) return [];
+      throw error;
+    }
+    const names: SessionNameV1[] = [];
+    for (const entry of entries) {
+      if (entry.name === '.accounts') continue;
+      if (!entry.isDirectory())
+        throw new SessionStoreError('local_state_invalid', 'invalid session directory');
+      const name = parseSessionName(entry.name, 'session.list.session_name');
+      const pointer = this.readPointer({
+        package_id: packageId,
+        authentication_contract_id: contractId,
+        session_name: name,
+      });
+      if (pointer?.authentication_contract_digest === contractDigest) names.push(name);
+    }
+    return names.sort(compareText);
+  }
+
   listAuthenticationContractIds(
     packageId: PackageIdV1 | string,
     sessionName: SessionNameV1 | string,

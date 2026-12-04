@@ -14,6 +14,7 @@ import {
   PublicHttpExecutionError,
   type PublicDeniedResourceV1,
   type PublicHttpResponseV1,
+  type PreparedRequestV1,
 } from '../node-http';
 import { projectBrowserDom, BrowserProjectionError } from './dom-projection';
 import { AsyncSerialQueueV1 } from './async-serial-queue';
@@ -99,8 +100,8 @@ export interface BrowserNetworkBoundaryV1 extends BrowserInteractionNetworkBound
     capability: BrowserNetworkCapabilityV1,
     options: PublicBrowserExecutionOptionsV1 & { signal: AbortSignal },
   ): void;
-  beginRuntimeRequest(): BrowserRuntimeRequestScopeV1;
-  finishRuntimeRequest(scope: BrowserRuntimeRequestScopeV1): void;
+  beginRuntimeRequest(action?: PreparedRequestV1): BrowserRuntimeRequestScopeV1;
+  finishRuntimeRequest(scope: BrowserRuntimeRequestScopeV1, observedStatus?: number): void;
   abortRuntimeRequest(scope: BrowserRuntimeRequestScopeV1): void;
   beginPageScript(
     strategyId: string,
@@ -146,6 +147,8 @@ export interface ActiveBrowserOperationV1 {
 }
 
 export interface ActiveBrowserRuntimeRequestV1 {
+  action?: PreparedRequestV1;
+  responseStatus?: number;
   scope: BrowserRuntimeRequestScopeV1;
 }
 
@@ -153,6 +156,7 @@ export async function executeBrowserNavigationStrategy(
   capability: PublicReadCapabilityV1,
   strategy: PublicBrowserNavigationStrategyV1,
   options: PublicBrowserExecutionOptionsV1,
+  browserMode: { headless?: boolean } = {},
 ): Promise<PublicHttpResponseV1> {
   if (!capability.strategies.includes(strategy)) {
     throw new PublicHttpExecutionError(
@@ -211,7 +215,7 @@ export async function executeBrowserNavigationStrategy(
       connect_timeout_ms: Math.min(options.timeout_ms, 60_000),
       resolve_host: options.resolve_host,
     });
-    const launched = await launchPublicBrowser(proxy);
+    const launched = await launchPublicBrowser(proxy, browserMode);
     browser = launched.browser;
     const context = await browser.newContext(
       createPublicBrowserContextOptions(options.storage_state, launched.user_agent),
@@ -652,7 +656,7 @@ export async function installBrowserNetworkBoundary(input: {
       pageScriptNetworkSealed = false;
       programOrigin = null;
     },
-    beginRuntimeRequest: () => {
+    beginRuntimeRequest: (action) => {
       if (activeAction !== null || activePageScript !== null || activeRuntimeRequest !== null) {
         throw new PublicHttpExecutionError(
           'transport_failure',
@@ -660,19 +664,28 @@ export async function installBrowserNetworkBoundary(input: {
         );
       }
       const scope = { kind: 'runtime_request' } as const;
-      activeRuntimeRequest = { scope };
+      activeRuntimeRequest = { scope, action };
       return scope;
     },
-    finishRuntimeRequest: (scope) => {
+    finishRuntimeRequest: (scope, observedStatus) => {
       if (activeRuntimeRequest?.scope !== scope) {
         throw new PublicHttpExecutionError(
           'transport_failure',
           'browser request scope is not active',
         );
       }
-      const currentFatal = fatal;
+      const request = activeRuntimeRequest;
       activeRuntimeRequest = null;
-      if (currentFatal !== null) throw currentFatal;
+      if (fatal !== null) throw fatal;
+      if (
+        request.action &&
+        (request.responseStatus === undefined || request.responseStatus !== observedStatus)
+      ) {
+        throw new PublicHttpExecutionError(
+          'transport_failure',
+          'action response could not be confirmed by the browser network boundary',
+        );
+      }
     },
     abortRuntimeRequest: (scope) => {
       if (activeRuntimeRequest?.scope === scope) activeRuntimeRequest = null;

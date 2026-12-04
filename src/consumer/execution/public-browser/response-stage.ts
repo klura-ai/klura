@@ -33,6 +33,17 @@ export async function handleResponseStage(
       return;
     }
     state.redirectHops.delete(chain);
+    const runtimeRequest = state.activeRuntimeRequest();
+    if (admission.rule.phase === 'runtime_request' && runtimeRequest?.action) {
+      runtimeRequest.responseStatus = responseStatus;
+    }
+    if (responseStatus === 204) {
+      // Chrome exposes no response body for a 204. Asking for a stream can
+      // strand an already completed DELETE until its deadline expires.
+      await state.cdp.send('Fetch.continueResponse', { requestId: paused.request_id });
+      settleAdmission(paused, admission, state, 'success');
+      return;
+    }
     const body = await state.responseBodyQueue.run(async () => {
       const remaining =
         state.policy.max_encoded_response_bytes_per_browser_task - state.responseBytes;

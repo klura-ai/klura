@@ -54,6 +54,7 @@ import {
 } from './daemon-client';
 import {
   type ConsumerPageOptionsV1,
+  type DescribeInstalledPackageResultV1,
   type ListInstalledPackagesResultV1,
   type RemovePackageResultV1,
 } from './local-listing';
@@ -80,7 +81,7 @@ import {
 import type { CommittedRunItemsPageV1 } from './scrape/result-reader';
 import type { StoredRunInspectionV1 } from './scrape/inspection';
 import type { ConsumerDoctorResultV1 } from './doctor';
-import type { ClearPackageSessionResultV1 } from './session-service';
+import type { ClearPackageSessionResultV1, SelectPackageAccountResultV1 } from './session-service';
 import type { CompletePackageLoginResultV1, OpenPackageLoginResultV1 } from './login-service';
 
 export interface ConsumerCapabilitySelectorV1 {
@@ -132,6 +133,8 @@ export interface ConsumerClientFailureV1 {
   kind: 'consumer_failure';
   operation:
     | 'call'
+    | 'action'
+    | 'select_account'
     | 'clear_session'
     | 'open_login'
     | 'complete_login'
@@ -145,6 +148,7 @@ export interface ConsumerClientFailureV1 {
     | 'discard_run';
   code:
     | 'invalid_options'
+    | 'action_unconfirmed'
     | 'cursor_invalid'
     | 'output_too_large_for_adapter'
     | 'output_sink_required'
@@ -243,12 +247,15 @@ interface ConsumerClientDependenciesV1 {
       | '/consumer/show'
       | '/consumer/install'
       | '/consumer/installed'
+      | '/consumer/installed/describe'
       | '/consumer/remove'
       | '/consumer/doctor'
+      | '/consumer/session/account'
       | '/consumer/session/clear'
       | '/consumer/login/open'
       | '/consumer/login/complete'
       | '/consumer/call'
+      | '/consumer/action'
       | '/consumer/run'
       | '/consumer/runs/resume'
       | '/consumer/runs/wait'
@@ -328,12 +335,63 @@ export class KluraConsumerClientV1 {
     });
   }
 
+  async describeInstalled(input: unknown): Promise<DescribeInstalledPackageResultV1> {
+    let record;
+    try {
+      record = parseConsumerArgs(
+        CONSUMER_TOOL_CONTRACTS[TOOL_NAMES.describeInstalledPackage],
+        input,
+        'describe_installed',
+      );
+    } catch {
+      return {
+        result_schema_version: 1,
+        kind: 'consumer_failure',
+        operation: 'describe_installed',
+        code: 'invalid_options',
+        retryable: false,
+        package_id: null,
+      };
+    }
+    return this.invokeDaemon<DescribeInstalledPackageResultV1>('/consumer/installed/describe', {
+      package_id: record.package_id,
+      capability: record.capability ?? null,
+    });
+  }
+
   async remove(packageId: PackageIdV1): Promise<RemovePackageResultV1> {
     return this.invokeDaemon<RemovePackageResultV1>('/consumer/remove', { package_id: packageId });
   }
 
   async doctor(): Promise<ConsumerDoctorResultV1> {
     return this.invokeDaemon<ConsumerDoctorResultV1>('/consumer/doctor', {});
+  }
+
+  async selectAccount(
+    input: unknown,
+  ): Promise<
+    ConsumerClientFailureV1 | ({ result_schema_version: 1 } & SelectPackageAccountResultV1)
+  > {
+    try {
+      const record = parseConsumerArgs(
+        CONSUMER_TOOL_CONTRACTS[TOOL_NAMES.selectPackageAccount],
+        input,
+        'select_account',
+      );
+      const result = await this.invokeDaemon<
+        SelectPackageAccountResultV1 | ConsumerDaemonFailureV1
+      >('/consumer/session/account', {
+        package_id: record.package_id,
+        account: record.account,
+        authentication_contract_id: record.authentication_contract_id ?? null,
+        session_name: record.session_name ?? null,
+      });
+      if (isConsumerDaemonFailure(result))
+        return daemonFailure('select_account', record.package_id, result);
+      return { result_schema_version: 1, ...result };
+    } catch (error) {
+      return inputFailure('select_account', knownPackageId(input), error);
+    }
   }
 
   async clearSession(
@@ -418,7 +476,25 @@ export class KluraConsumerClientV1 {
     input: JsonValueV1,
     options: ConsumerCallOptionsV1 = {},
   ): Promise<ConsumerCallInvocationResultV1> {
+    return this.invokeCapability('call', selector, input, options);
+  }
+
+  async callAction(
+    selector: ConsumerCapabilitySelectorV1,
+    input: JsonValueV1,
+    options: ConsumerCallOptionsV1 & { session_name: string },
+  ): Promise<ConsumerCallInvocationResultV1> {
+    return this.invokeCapability('action', selector, input, options);
+  }
+
+  private async invokeCapability(
+    operation: 'call' | 'action',
+    selector: ConsumerCapabilitySelectorV1,
+    input: JsonValueV1,
+    options: ConsumerCallOptionsV1 = {},
+  ): Promise<ConsumerCallInvocationResultV1> {
     let selected: ConsumerCapabilitySelectorV1;
+    let invoked = false;
     try {
       selected = parseConsumerArgs(capabilitySelectorContract, selector, 'call.selector');
       assertJsonValue(input, 'call.input', PUBLIC_CONTRACT_LIMITS.maxDepth);
@@ -432,13 +508,14 @@ export class KluraConsumerClientV1 {
               CONSUMER_BOUNDS.call_timeout_ms.maximum,
             );
       const sessionName =
-        options.session_name === undefined
+        options.session_name === undefined && operation === 'call'
           ? null
           : parseSessionName(options.session_name, 'call.options.session_name');
+      invoked = true;
       const result = await this.invokeDaemon<
         CallInstalledCapabilityResultV1 | ConsumerDaemonFailureV1
       >(
-        '/consumer/call',
+        operation === 'action' ? '/consumer/action' : '/consumer/call',
         {
           package_id: selected.package_id,
           capability: selected.capability,
@@ -449,10 +526,21 @@ export class KluraConsumerClientV1 {
         options.signal,
       );
       if (isConsumerDaemonFailure(result))
-        return daemonFailure('call', selected.package_id, result);
+        return daemonFailure(operation, selected.package_id, result);
       return { result_schema_version: 1, kind: 'call_result', ...result };
     } catch (error) {
-      return inputFailure('call', knownPackageId(selector), error);
+      if (operation === 'action' && invoked) {
+        // Losing the daemon reply cannot prove that the target did not act.
+        return {
+          result_schema_version: 1,
+          kind: 'consumer_failure',
+          operation,
+          code: 'action_unconfirmed',
+          retryable: false,
+          package_id: knownPackageId(selector),
+        };
+      }
+      return inputFailure(operation, knownPackageId(selector), error);
     }
   }
 

@@ -247,7 +247,7 @@ export class ConsumerScrapeRunServiceV1 {
       }
       return undefined;
     }
-    const taskCapabilities = collection.task_kinds.map((task) => {
+    for (const task of collection.task_kinds) {
       const capability = resolved.package.capabilities[task.capability];
       if (capability === undefined) {
         throw new InstalledPackageError(
@@ -265,15 +265,9 @@ export class ConsumerScrapeRunServiceV1 {
           'collection task capability does not share its authentication realm',
         );
       }
-      return capability;
-    });
+    }
     if (selectedName === undefined) {
-      if (taskCapabilities.some((capability) => capability.authentication.mode === 'required')) {
-        throw new ConsumerRunSessionError(
-          'session_required',
-          'this collection requires a selected local session',
-        );
-      }
+      requireAnonymousRunAllowed(resolved.capability, resolved.package.capabilities);
       return undefined;
     }
     const contract =
@@ -346,7 +340,10 @@ export class ConsumerScrapeRunServiceV1 {
     runId: string,
   ): AttachedRunSessionV1 | undefined {
     const reference = meta.session;
-    if (reference === undefined) return undefined;
+    if (reference === undefined) {
+      requireAnonymousRunAllowed(capability, toolPackage.capabilities);
+      return undefined;
+    }
     const authentication = capability.authentication;
     if (
       authentication.mode === 'none' ||
@@ -402,5 +399,22 @@ export class ConsumerScrapeRunServiceV1 {
   private releaseAttachedSession(session: AttachedRunSessionV1 | undefined, runId: string): void {
     if (session === undefined) return;
     this.sessions.releaseRunLease(session.selector, runId);
+  }
+}
+
+function requireAnonymousRunAllowed(
+  owner: PublicReadCapabilityV1,
+  capabilities: ReturnType<typeof parsePublicToolPackage>['capabilities'],
+): void {
+  if (
+    owner.authentication.mode === 'required' ||
+    owner.collection?.task_kinds.some(
+      (task) => capabilities[task.capability]?.authentication.mode === 'required',
+    )
+  ) {
+    throw new ConsumerRunSessionError(
+      'session_required',
+      'this collection requires a selected local session',
+    );
   }
 }

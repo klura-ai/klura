@@ -130,6 +130,7 @@ test('public caller returns the typed interaction failure without retrying it', 
   });
   const result = await caller.call(
     {
+      effect: 'read',
       strategies: [{ kind: 'browser_navigation', strategy_id: 'strategy' }],
       authentication: { mode: 'none' },
       max_target_requests_per_call: 2,

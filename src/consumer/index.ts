@@ -344,7 +344,12 @@ export type {
   CallInstalledCapabilityResultV1,
 } from './call-service';
 export { ConsumerSessionServiceV1 } from './session-service';
-export type { ClearPackageSessionInputV1, ClearPackageSessionResultV1 } from './session-service';
+export type {
+  ClearPackageSessionInputV1,
+  ClearPackageSessionResultV1,
+  SelectPackageAccountInputV1,
+  SelectPackageAccountResultV1,
+} from './session-service';
 export { ConsumerLoginServiceV1 } from './login-service';
 export { consentRealm, smokeSession } from '../factory/public-package/smoke-session';
 export type {
@@ -432,6 +437,7 @@ export type {
 export { ConsumerLocalListingServiceV1 } from './local-listing';
 export type {
   ConsumerPageOptionsV1,
+  DescribeInstalledPackageResultV1,
   InstalledPackageArtifactV1,
   ListInstalledPackagesFailureV1,
   ListInstalledPackagesResultV1,

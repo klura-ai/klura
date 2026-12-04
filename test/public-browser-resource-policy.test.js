@@ -54,6 +54,24 @@ function browserResourcePolicy() {
   };
 }
 
+test('a write method is admitted only for an explicit runtime request in a write contract', () => {
+  for (const method of ['PUT', 'DELETE', 'PATCH']) {
+    const value = browserResourcePolicy();
+    const rule = value.egress_rules[0];
+    Object.assign(rule, { phase: 'runtime_request', methods: [method], resource_types: ['fetch'], max_requests: 1 });
+    assert.throws(() => parseBrowserResourcePolicy(value, 'policy'), /methods/);
+    const policy = parseBrowserResourcePolicy(value, 'policy', true);
+    const candidate = { url: 'https://cdn.example.test/assets/item', method, resource_type: 'fetch' };
+    assert.equal(matchBrowserEgressRule(policy, { ...candidate, phase: 'runtime_request' })?.rule_id, rule.rule_id);
+    for (const phase of ['navigation', 'interaction', 'resource', 'page_script']) {
+      assert.equal(matchBrowserEgressRule(policy, { ...candidate, phase }), null);
+      assert.throws(() => parseBrowserResourcePolicy({
+        ...value, egress_rules: [{ ...rule, phase }],
+      }, 'policy', true), /methods/);
+    }
+  }
+});
+
 test('browser egress rules match exact phase, origin, method, resource type, path, and query shape', () => {
   const policy = parseBrowserResourcePolicy(browserResourcePolicy(), 'browser_resources');
   assert.equal(

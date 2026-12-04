@@ -168,6 +168,26 @@ export async function handleBrowserRequestStage(
     await state.fail(paused.request_id, bodies);
     return;
   }
+  if (phase === 'runtime_request' && runtimeRequest?.action) {
+    const expected = runtimeRequest.action;
+    const actualBody = paused.request_body.post_data;
+    // A signed prefix can cover many listings. Bind this dispatch to the
+    // specific URL and payload computed from the user's arguments.
+    const matchesBody =
+      expected.body === null
+        ? bodies.task.bytes === 0
+        : actualBody !== null && expected.body.equals(Buffer.from(actualBody, 'utf8'));
+    if (paused.method !== expected.method || paused.url !== expected.url.href || !matchesBody) {
+      await state.fail(
+        paused.request_id,
+        new PublicHttpExecutionError(
+          'request_blocked',
+          'browser action differs from the requested method, URL or body',
+        ),
+      );
+      return;
+    }
+  }
   trackPendingOperationRequest(operation, paused.request_id, state);
   let permit: OriginSchedulerPermitV1;
   try {

@@ -1,6 +1,10 @@
 import { PublicContractError, type SessionNameV1 } from '../public/contracts/common';
 import { type JsonValueV1 } from '../public/contracts/json';
-import { CONSUMER_WIRE_CONTRACTS, parseConsumerWireBody } from './contracts/tool-contracts';
+import {
+  CONSUMER_WIRE_CONTRACTS,
+  parseConsumerWireBody,
+  parseCapabilityCallBody,
+} from './contracts/tool-contracts';
 import { ConsumerCallServiceV1, type CallInstalledCapabilityResultV1 } from './call-service';
 import { InstalledPackageError, isInstalledPackageErrorCode } from './installed-package';
 import {
@@ -42,6 +46,7 @@ import { defaultConsumerHome, PackageStoreV1 } from './store/package-store';
 import { readConsumerRuntimeVersion } from './runtime-version';
 import {
   ConsumerLocalListingServiceV1,
+  type DescribeInstalledPackageResultV1,
   type ListInstalledPackagesResultV1,
   type RemovePackageResultV1,
 } from './local-listing';
@@ -54,7 +59,12 @@ import type {
 import { createDefaultConsumerRegistryService } from './registry/default-service';
 import type { CommittedRunItemsPageV1 } from './scrape/result-reader';
 import { ConsumerDoctorServiceV1, type ConsumerDoctorResultV1 } from './doctor';
-import { ConsumerSessionServiceV1, type ClearPackageSessionResultV1 } from './session-service';
+import {
+  ConsumerSessionServiceV1,
+  type ClearPackageSessionResultV1,
+  type SelectPackageAccountInputV1,
+  type SelectPackageAccountResultV1,
+} from './session-service';
 import {
   ConsumerLoginServiceV1,
   type CompletePackageLoginResultV1,
@@ -68,6 +78,10 @@ export interface ConsumerDaemonExecutionServicesV1 {
     input: JsonValueV1;
     options?: { session_name?: SessionNameV1; timeout_ms?: number; signal?: AbortSignal };
   }): Promise<CallInstalledCapabilityResultV1>;
+  callAction(
+    input: Parameters<ConsumerCallServiceV1['call']>[0],
+  ): Promise<CallInstalledCapabilityResultV1>;
+  selectAccount(input: SelectPackageAccountInputV1): SelectPackageAccountResultV1;
   clearSession(input: {
     package_id: string;
     authentication_contract_id?: string;
@@ -221,6 +235,7 @@ export type ConsumerDaemonLocalResultV1 =
   | ShowPackageResultV1
   | InstallPackageResultV1
   | ListInstalledPackagesResultV1
+  | DescribeInstalledPackageResultV1
   | RemovePackageResultV1
   | ConsumerDaemonListRunsResponseV1
   | ConsumerDaemonRunResponseV1
@@ -280,7 +295,7 @@ export class ConsumerDaemonRoutesV1 {
   private readonly registryService: Pick<ConsumerRegistryServiceV1, 'search' | 'show' | 'install'>;
 
   constructor(
-    private readonly services: ConsumerDaemonExecutionServicesV1 = createServices(),
+    private readonly services: ConsumerDaemonExecutionServicesV1 = createConsumerExecutionServices(),
     private readonly runInspection = new ConsumerRunServiceV1(),
     private readonly onActiveRunChange: () => void = () => undefined,
     private readonly localListing = new ConsumerLocalListingServiceV1(),
@@ -335,6 +350,7 @@ export class ConsumerDaemonRoutesV1 {
     | ConsumerRunSessionFailureV1
     | ConsumerRunOperationFailureV1
     | ConsumerDaemonLocalResultV1
+    | SelectPackageAccountResultV1
     | ClearPackageSessionResultV1
     | OpenPackageLoginResultV1
     | CompletePackageLoginResultV1
@@ -352,10 +368,14 @@ export class ConsumerDaemonRoutesV1 {
           return await this.install(body);
         case '/consumer/installed':
           return this.installed(body);
+        case '/consumer/installed/describe':
+          return this.describeInstalled(body);
         case '/consumer/remove':
           return this.remove(body);
         case '/consumer/doctor':
           return this.doctor(body);
+        case '/consumer/session/account':
+          return this.selectAccount(body);
         case '/consumer/session/clear':
           return this.clearSession(body);
         case '/consumer/login/open':
@@ -363,7 +383,8 @@ export class ConsumerDaemonRoutesV1 {
         case '/consumer/login/complete':
           return await this.completeLogin(body);
         case '/consumer/call':
-          return await this.call(body, signal);
+        case '/consumer/action':
+          return await dispatchInstalledCapabilityCall(this.services, route, body, signal);
         case '/consumer/run':
           return this.start(body);
         case '/consumer/runs/resume':
@@ -455,6 +476,18 @@ export class ConsumerDaemonRoutesV1 {
     });
   }
 
+  private describeInstalled(body: unknown): DescribeInstalledPackageResultV1 {
+    const record = parseConsumerWireBody(
+      CONSUMER_WIRE_CONTRACTS['/consumer/installed/describe'],
+      body,
+      'consumer.installed.describe',
+    );
+    return this.localListing.describe({
+      package_id: record.package_id,
+      ...(record.capability === null ? {} : { capability: record.capability }),
+    });
+  }
+
   private remove(body: unknown): RemovePackageResultV1 {
     const record = parseConsumerWireBody(
       CONSUMER_WIRE_CONTRACTS['/consumer/remove'],
@@ -467,6 +500,22 @@ export class ConsumerDaemonRoutesV1 {
   private doctor(body: unknown): ConsumerDoctorResultV1 {
     parseConsumerWireBody(CONSUMER_WIRE_CONTRACTS['/consumer/doctor'], body, 'consumer.doctor');
     return this.doctorService.inspect();
+  }
+
+  private selectAccount(body: unknown): SelectPackageAccountResultV1 {
+    const record = parseConsumerWireBody(
+      CONSUMER_WIRE_CONTRACTS['/consumer/session/account'],
+      body,
+      'consumer.session.account',
+    );
+    return this.services.selectAccount({
+      package_id: record.package_id,
+      account: record.account,
+      ...(record.authentication_contract_id === null
+        ? {}
+        : { authentication_contract_id: record.authentication_contract_id }),
+      ...(record.session_name === null ? {} : { session_name: record.session_name }),
+    });
   }
 
   private clearSession(body: unknown): ClearPackageSessionResultV1 {
@@ -506,27 +555,6 @@ export class ConsumerDaemonRoutesV1 {
       'consumer.login.complete',
     );
     return await this.services.completeLogin({ interaction_id: record.interaction_id });
-  }
-
-  private async call(
-    body: unknown,
-    signal?: AbortSignal,
-  ): Promise<CallInstalledCapabilityResultV1> {
-    const record = parseConsumerWireBody(
-      CONSUMER_WIRE_CONTRACTS['/consumer/call'],
-      body,
-      'consumer.call',
-    );
-    return this.services.call({
-      package_id: record.package_id,
-      capability: record.capability,
-      input: record.input,
-      options: {
-        ...(record.session_name === null ? {} : { session_name: record.session_name }),
-        ...(record.timeout_ms === null ? {} : { timeout_ms: record.timeout_ms }),
-        signal,
-      },
-    });
   }
 
   private start(body: unknown): DetachedRunAcceptedV1 | ConsumerRunOutputFailureV1 {
@@ -882,15 +910,40 @@ export class ConsumerDaemonRoutesV1 {
   }
 }
 
-function createServices(): ConsumerDaemonExecutionServicesV1 {
-  const store = new PackageStoreV1();
+export async function dispatchInstalledCapabilityCall(
+  services: Pick<ConsumerDaemonExecutionServicesV1, 'call' | 'callAction'>,
+  route: '/consumer/call' | '/consumer/action',
+  body: unknown,
+  signal?: AbortSignal,
+): Promise<CallInstalledCapabilityResultV1> {
+  const record = parseCapabilityCallBody(route, body);
+  const input = {
+    package_id: record.package_id,
+    capability: record.capability,
+    input: record.input,
+    options: {
+      ...(record.approval_scope ? { approval_scope: record.approval_scope } : {}),
+      ...(record.session_name === null ? {} : { session_name: record.session_name }),
+      ...(record.timeout_ms === null ? {} : { timeout_ms: record.timeout_ms }),
+      signal,
+    },
+  };
+  return route === '/consumer/action' ? services.callAction(input) : services.call(input);
+}
+
+export function createConsumerExecutionServices(
+  store = new PackageStoreV1(),
+  caller?: import('./call').PublicCallerV1,
+): ConsumerDaemonExecutionServicesV1 {
   const runtimeVersion = readConsumerRuntimeVersion();
   const logins = new ConsumerLoginServiceV1(store, runtimeVersion);
-  const calls = new ConsumerCallServiceV1(store, runtimeVersion, undefined, logins);
-  const runs = new ConsumerScrapeRunServiceV1(store, runtimeVersion);
+  const calls = new ConsumerCallServiceV1(store, runtimeVersion, caller, logins);
+  const runs = new ConsumerScrapeRunServiceV1(store, runtimeVersion, caller);
   const sessions = new ConsumerSessionServiceV1(store, runtimeVersion);
   return {
     call: calls.call.bind(calls),
+    callAction: calls.callAction.bind(calls),
+    selectAccount: sessions.selectAccount.bind(sessions),
     clearSession: sessions.clear.bind(sessions),
     openLogin: logins.open.bind(logins),
     completeLogin: logins.complete.bind(logins),

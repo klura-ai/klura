@@ -41,6 +41,7 @@ export function parseVerifiedRegistryPackage(
   for (const [capabilityId, capability] of Object.entries(publicPackage.capabilities)) {
     if (capability.visibility !== 'public') continue;
     projection[capabilityId] = {
+      ...(capability.effect === 'write' ? { effect: 'write' } : {}),
       description: capability.description,
       run_supported: capability.collection !== null,
       transports: getPublicCapabilityTransports(capability),
@@ -49,6 +50,7 @@ export function parseVerifiedRegistryPackage(
   const indexedProjection: Record<string, JsonValueV1> = {};
   for (const [capabilityId, capability] of Object.entries(indexedVersion.capabilities)) {
     indexedProjection[capabilityId] = {
+      ...(capability.effect === 'write' ? { effect: 'write' } : {}),
       description: capability.description,
       run_supported: capability.run_supported,
       transports: capability.transports,

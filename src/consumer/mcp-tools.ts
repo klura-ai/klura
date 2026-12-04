@@ -24,12 +24,15 @@ type ConsumerMcpOperationV1 =
   | 'show'
   | 'install'
   | 'list_installed'
+  | 'describe_installed'
   | 'remove'
   | 'doctor'
+  | 'select_account'
   | 'clear_session'
   | 'open_login'
   | 'complete_login'
   | 'call'
+  | 'action'
   | 'start_run'
   | 'get_run'
   | 'list_runs'
@@ -45,12 +48,15 @@ type ConsumerMcpClientV1 = Pick<
   | 'show'
   | 'install'
   | 'installed'
+  | 'describeInstalled'
   | 'remove'
   | 'doctor'
+  | 'selectAccount'
   | 'clearSession'
   | 'openLogin'
   | 'completeLogin'
   | 'call'
+  | 'callAction'
   | 'startRun'
   | 'getRun'
   | 'listRuns'
@@ -115,6 +121,14 @@ export function createConsumerMcpTools(
         }),
     ),
     definition(
+      TOOL_NAMES.describeInstalledPackage,
+      'List the public capabilities of an installed package, including locally authored packages. Supply a capability to see its input schema, login requirement and whether it reads or changes the site.',
+      CONSUMER_TOOL_CONTRACTS[TOOL_NAMES.describeInstalledPackage],
+      { readOnlyHint: true, openWorldHint: false },
+      'describe_installed',
+      (record) => client.describeInstalled(record),
+    ),
+    definition(
       TOOL_NAMES.removePackage,
       'Remove one active package pointer; immutable artifacts used by runs remain local.',
       CONSUMER_TOOL_CONTRACTS[TOOL_NAMES.removePackage],
@@ -129,6 +143,14 @@ export function createConsumerMcpTools(
       { readOnlyHint: true },
       'doctor',
       () => client.doctor(),
+    ),
+    definition(
+      TOOL_NAMES.selectPackageAccount,
+      'Resolve a local account label such as test within one package login realm. Pass session_name only to remember an explicit account choice. Use the returned session_name for reads and actions. If login is required, open and complete that named login, then continue the same request.',
+      CONSUMER_TOOL_CONTRACTS[TOOL_NAMES.selectPackageAccount],
+      { destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      'select_account',
+      (record) => client.selectAccount(record),
     ),
     definition(
       TOOL_NAMES.clearPackageSession,
@@ -178,6 +200,22 @@ export function createConsumerMcpTools(
           record.input,
           {
             ...(record.session_name === undefined ? {} : { session_name: record.session_name }),
+            ...(record.timeout_ms === undefined ? {} : { timeout_ms: record.timeout_ms }),
+          },
+        ),
+    ),
+    definition(
+      TOOL_NAMES.callPackageAction,
+      'Perform one installed account action using the named login. This can change the site immediately. If the result is unconfirmed, inspect the account using a read before sending another action.',
+      CONSUMER_TOOL_CONTRACTS[TOOL_NAMES.callPackageAction],
+      { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      'action',
+      (record) =>
+        client.callAction(
+          { package_id: record.package_id, capability: record.capability },
+          record.input,
+          {
+            session_name: record.session_name,
             ...(record.timeout_ms === undefined ? {} : { timeout_ms: record.timeout_ms }),
           },
         ),
@@ -322,13 +360,17 @@ function boundMcpResult(value: unknown, operation: ConsumerMcpOperationV1): Json
   } catch {
     // Fall through to the bounded adapter failure below.
   }
-  return mcpFailure(operation, null, 'output_too_large_for_adapter');
+  return mcpFailure(
+    operation,
+    null,
+    operation === 'action' ? 'action_unconfirmed' : 'output_too_large_for_adapter',
+  );
 }
 
 function mcpFailure(
   operation: ConsumerMcpOperationV1,
   packageId: PackageIdV1 | null,
-  code: 'invalid_options' | 'output_too_large_for_adapter',
+  code: 'invalid_options' | 'output_too_large_for_adapter' | 'action_unconfirmed',
 ): JsonValueV1 {
   return {
     result_schema_version: 1,

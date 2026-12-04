@@ -246,7 +246,7 @@ class JournalChangeWatcherV1 {
   private readonly watcher: fs.FSWatcher;
 
   constructor(path: string) {
-    this.watcher = fs.watch(path, { persistent: false }, () => {
+    this.watcher = fs.watch(path, { persistent: true }, () => {
       this.changed = true;
       this.wake();
     });

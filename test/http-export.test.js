@@ -11,6 +11,7 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import { evaluateValueExpression } from '../dist/public/contracts/value-expression.js';
+import { buildPublicHttpRequest } from '../dist/consumer/execution/node-http.js';
 
 import {
   exportReviewedLocalFetchStrategySource,
@@ -36,6 +37,16 @@ const base = (over = {}) => ({
   context: 'node',
   replay: 'safe_read',
   response_body_limit_bytes: 1_000_000,
+});
+
+test('a reviewed browser write with no local response format compiles to a status receipt', () => {
+  for (const method of ['PUT', 'DELETE']) {
+    const source = { ...base({method}), context: 'browser', replay: 'indeterminate' };
+    assert.throws(() => exportReviewedLocalFetchStrategySource(source), /read HTTP profile/);
+    const strategy = exportReviewedLocalFetchStrategySource(source, 'write');
+    assert.equal(strategy.request.method, method);
+    assert.deepEqual(strategy.projection, {kind: 'status'});
+  }
 });
 
 const props = new Set(['query', 'page']);
@@ -90,9 +101,67 @@ test('a full fetch strategy exports to an http_request strategy', () => {
   assert.equal(out.request.method, 'GET');
   assert.equal(out.request.base_url, 'https://api.example.com');
   assert.equal(out.request.query.limit.op, 'literal');
-  assert.equal(out.request.query.page.op, 'input');
+  assert.equal(out.request.query.page.op, 'optional_input');
   assert.deepEqual(out.prerequisites, []);
   assert.equal(out.projection.kind, 'json');
+});
+
+test('optional endpoint query inputs are omitted when absent and encoded when present', () => {
+  const source = base({
+    baseUrl: 'https://finviz.com',
+    endpoint: '/screener/stocks?v=111&f={{filters}}&o={{order}}&r={{offset}}',
+    params: {},
+  });
+  source.input_schema = {
+    type: 'object',
+    properties: {
+      filters: { type: 'string' },
+      order: { type: 'string' },
+      offset: { type: 'string' },
+    },
+    required: [],
+    additionalProperties: false,
+  };
+  const strategy = exportReviewedLocalFetchStrategySource(source);
+  assert.deepEqual(strategy.request.endpoint, { op: 'literal', value: '/screener/stocks?v=111' });
+  assert.deepEqual(Object.keys(strategy.request.query).sort(), ['f', 'o', 'r']);
+  for (const key of ['f', 'o', 'r']) assert.equal(strategy.request.query[key].op, 'optional_input');
+
+  const absent = buildPublicHttpRequest(strategy, { input: {}, bindings: {} });
+  assert.equal(absent.url.href, 'https://finviz.com/screener/stocks?v=111');
+  const blank = buildPublicHttpRequest(strategy, {
+    input: { filters: '', order: '', offset: '' },
+    bindings: {},
+  });
+  assert.equal(blank.url.href, absent.url.href);
+
+  const present = buildPublicHttpRequest(strategy, {
+    input: { filters: 'cap_mktcap_o1000', order: '-marketcap', offset: '21' },
+    bindings: {},
+  });
+  assert.equal(present.url.searchParams.get('f'), 'cap_mktcap_o1000');
+  assert.equal(present.url.searchParams.get('o'), '-marketcap');
+  assert.equal(present.url.searchParams.get('r'), '21');
+});
+
+test('a JSON query preserves its declared variable types, omissions and string escaping', () => {
+  const query = 'query ($search: String, $page: Int) { Page(page: $page) { media(search: $search) { id } } }';
+  const source = base({ method: 'POST', endpoint: '/', params: {},
+    body: { query, variables: { search: '{{search}}', page: '{{page}}' } } });
+  source.input_schema = { type: 'object', additionalProperties: false,
+    properties: { search: { type: 'string' }, page: { type: 'number' } }, required: ['search'] };
+  const strategy = exportReviewedLocalFetchStrategySource(source);
+  for (const input of [{ search: 'a "quoted" title' }, { search: 'title', page: 2 }]) {
+    const http = buildPublicHttpRequest(strategy, { input, bindings: {} });
+    assert.deepEqual(JSON.parse(http.body.toString()), { query, variables: input });
+  }
+
+  // A template mentioning fewer fields than the caller can supply must
+  // never send that whole input to the endpoint.
+  source.input_schema.properties.extra = { type: 'string' };
+  const subset = exportReviewedLocalFetchStrategySource(source);
+  const http = buildPublicHttpRequest(subset, { input: { search: 'title', page: 2, extra: 'omit me' }, bindings: {} });
+  assert.ok(!Object.hasOwn(JSON.parse(http.body.toString()).variables, 'extra'));
 });
 
 test('a generated value is refused rather than dropped', () => {

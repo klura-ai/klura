@@ -6,6 +6,7 @@ import {
   type SessionNameV1,
   type StableContractIdV1,
 } from '../public/contracts/common';
+import { calculateAuthenticationContractDigest } from '../public/contracts/authentication';
 import { InstalledPackageResolverV1 } from './installed-package';
 import { SessionStoreError, SessionStoreV1 } from './sessions/store';
 import { PackageStoreV1 } from './store/package-store';
@@ -15,6 +16,26 @@ export interface ClearPackageSessionInputV1 {
   authentication_contract_id?: StableContractIdV1 | string;
   session_name?: SessionNameV1 | string;
 }
+
+export interface SelectPackageAccountInputV1 extends ClearPackageSessionInputV1 {
+  account: SessionNameV1 | string;
+}
+
+export type SelectPackageAccountResultV1 =
+  | Exclude<AuthenticationContractSelectionV1, { kind: 'selected' }>
+  | ({
+      kind: 'account_selected' | 'account_login_required';
+      account: SessionNameV1;
+    } & SessionTargetV1)
+  | ({
+      kind: 'account_selection_required';
+      account: SessionNameV1;
+      available_session_names: SessionNameV1[];
+    } & SessionTargetV1)
+  | ({ kind: 'local_state_invalid'; account: SessionNameV1 } & Omit<
+      SessionTargetV1,
+      'session_name'
+    >);
 
 interface SessionTargetV1 {
   package_id: PackageIdV1;
@@ -57,7 +78,7 @@ export type ClearPackageSessionResultV1 =
       session_name: SessionNameV1;
     };
 
-/** Clears one exact locally encrypted session without touching package state. */
+/** Selects named account sessions and clears their encrypted local state. */
 export class ConsumerSessionServiceV1 {
   private readonly resolver: InstalledPackageResolverV1;
   private readonly sessions: SessionStoreV1;
@@ -65,6 +86,49 @@ export class ConsumerSessionServiceV1 {
   constructor(store: PackageStoreV1, runtimeVersion: string) {
     this.resolver = new InstalledPackageResolverV1(store, runtimeVersion);
     this.sessions = new SessionStoreV1(store.paths.home);
+  }
+
+  selectAccount(input: SelectPackageAccountInputV1): SelectPackageAccountResultV1 {
+    const packageId = parsePackageId(input.package_id, 'select_account.package_id');
+    const account = parseSessionName(input.account, 'select_account.account');
+    const { package: artifact } = this.resolver.resolvePackage(packageId);
+    const loginIds = Object.entries(artifact.authentication_contracts)
+      .filter(([, contract]) => contract.kind === 'login')
+      .map(([id]) => id)
+      .sort(compareText) as StableContractIdV1[];
+    const selected = selectAuthenticationContract(
+      packageId,
+      loginIds,
+      input.authentication_contract_id,
+    );
+    if (selected.kind !== 'selected') return selected;
+    const realm = {
+      package_id: packageId,
+      authentication_contract_id: selected.authentication_contract_id,
+    };
+    const contract = artifact.authentication_contracts[selected.authentication_contract_id];
+    if (!contract) throw new Error('validated login contract is unavailable');
+    const digest = calculateAuthenticationContractDigest(contract);
+    try {
+      const choice = this.sessions.accountSession(
+        { ...realm, session_name: account },
+        input.session_name,
+      );
+      const target = { ...realm, account, session_name: choice ?? account };
+      const pointer = this.sessions.getPointer(target);
+      if (pointer?.authentication_contract_digest === digest)
+        return { kind: 'account_selected', ...target };
+      if (choice === null && pointer === null) {
+        const names = this.sessions.listSessionNames(realm, digest);
+        if (names.length > 0)
+          return { kind: 'account_selection_required', ...target, available_session_names: names };
+      }
+      return { kind: 'account_login_required', ...target };
+    } catch (error) {
+      if (error instanceof SessionStoreError)
+        return { kind: 'local_state_invalid', ...realm, account };
+      throw error;
+    }
   }
 
   clear(input: ClearPackageSessionInputV1): ClearPackageSessionResultV1 {

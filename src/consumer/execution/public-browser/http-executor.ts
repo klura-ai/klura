@@ -35,6 +35,7 @@ export async function executeBrowserHttpStrategy(
   capability: PublicReadCapabilityV1,
   strategy: PublicHttpStrategyV1,
   options: PublicBrowserExecutionOptionsV1,
+  browserMode: { headless?: boolean } = {},
 ): Promise<PublicHttpResponseV1> {
   if (!capability.strategies.includes(strategy)) {
     throw new PublicHttpExecutionError(
@@ -100,7 +101,7 @@ export async function executeBrowserHttpStrategy(
       connect_timeout_ms: Math.min(options.timeout_ms, 60_000),
       resolve_host: options.resolve_host,
     });
-    const launched = await launchPublicBrowser(proxy);
+    const launched = await launchPublicBrowser(proxy, browserMode);
     browser = launched.browser;
     const context = await browser.newContext(
       createPublicBrowserContextOptions(options.storage_state, launched.user_agent),
@@ -124,8 +125,10 @@ export async function executeBrowserHttpStrategy(
         timeout: options.timeout_ms,
       });
       stage = 'request';
-      const scope = boundary.beginRuntimeRequest();
-      let fetched: BrowserFetchResultV1;
+      const scope = boundary.beginRuntimeRequest(
+        capability.effect === 'write' ? request : undefined,
+      );
+      let fetched: BrowserFetchResultV1 | undefined;
       try {
         fetched = await page.evaluate(
           async (value) => {
@@ -133,6 +136,7 @@ export async function executeBrowserHttpStrategy(
               method: value.method,
               headers: value.headers,
               credentials: 'include',
+              redirect: value.redirect,
               ...(value.body === null ? {} : { body: value.body }),
             });
             const headers: Record<string, string> = {};
@@ -143,13 +147,14 @@ export async function executeBrowserHttpStrategy(
           },
           {
             url: request.url.toString(),
+            redirect: capability.effect === 'write' ? ('error' as const) : ('follow' as const),
             method: request.method,
             headers: request.headers,
             body: request.body?.toString('utf8') ?? null,
           },
         );
       } finally {
-        boundary.finishRuntimeRequest(scope);
+        boundary.finishRuntimeRequest(scope, fetched?.status);
       }
       const bytes = Buffer.from(fetched.body, 'utf8');
       if (bytes.byteLength > request.response_limit) {
@@ -277,8 +282,8 @@ export async function executeBrowserHttpStrategyInBoundedPage(
       timeout: options.timeout_ms,
     });
     stage = 'request';
-    const scope = boundary.beginRuntimeRequest();
-    let fetched: BrowserFetchResultV1;
+    const scope = boundary.beginRuntimeRequest(capability.effect === 'write' ? request : undefined);
+    let fetched: BrowserFetchResultV1 | undefined;
     try {
       fetched = await page.evaluate(
         async (value) => {
@@ -286,6 +291,7 @@ export async function executeBrowserHttpStrategyInBoundedPage(
             method: value.method,
             headers: value.headers,
             credentials: 'include',
+            redirect: value.redirect,
             ...(value.body === null ? {} : { body: value.body }),
           });
           const headers: Record<string, string> = {};
@@ -296,13 +302,14 @@ export async function executeBrowserHttpStrategyInBoundedPage(
         },
         {
           url: request.url.toString(),
+          redirect: capability.effect === 'write' ? ('error' as const) : ('follow' as const),
           method: request.method,
           headers: request.headers,
           body: request.body?.toString('utf8') ?? null,
         },
       );
     } finally {
-      boundary.finishRuntimeRequest(scope);
+      boundary.finishRuntimeRequest(scope, fetched?.status);
     }
     const bytes = Buffer.from(fetched.body, 'utf8');
     if (bytes.byteLength > request.response_limit) {

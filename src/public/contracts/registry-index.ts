@@ -32,6 +32,8 @@ export type RegistryTransportV1 =
   | 'browser_page_script';
 
 export interface RegistryCapabilityV1 {
+  /** Omitted for existing read-only projections. */
+  effect?: 'write';
   description: string;
   run_supported: boolean;
   transports: RegistryTransportV1[];
@@ -283,7 +285,16 @@ function parseRegistryPackageVersion(value: unknown, field: string): RegistryPac
 }
 
 function parseRegistryCapability(value: unknown, field: string): RegistryCapabilityV1 {
-  const record = parseExactRecord(value, field, ['description', 'run_supported', 'transports']);
+  const hasEffect = typeof value === 'object' && value !== null && Object.hasOwn(value, 'effect');
+  const keys = ['description', 'run_supported', 'transports'];
+  if (hasEffect) keys.push('effect');
+  const record = parseExactRecord(value, field, keys);
+  if (hasEffect && (record.effect !== 'write' || record.run_supported !== false)) {
+    throw new PublicContractError(
+      field,
+      'a catalog action must declare write with run_supported false',
+    );
+  }
   if (typeof record.run_supported !== 'boolean') {
     throw new PublicContractError(`${field}.run_supported`, 'must be a boolean');
   }
@@ -308,6 +319,7 @@ function parseRegistryCapability(value: unknown, field: string): RegistryCapabil
     transports.push(transport as RegistryTransportV1);
   }
   return {
+    ...(hasEffect ? { effect: 'write' as const } : {}),
     description: parseString(record.description, `${field}.description`, 256),
     run_supported: record.run_supported,
     transports,

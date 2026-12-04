@@ -133,6 +133,12 @@ export function validatePackageAuthentication(
     // serve their reads over POST, so a program under one may send what its
     // rules admit.
     const realm = contracts[capability.authentication.authentication_contract_id];
+    if (capability.effect === 'write' && realm?.kind !== 'login') {
+      throw new PublicContractError(
+        `package.capabilities.${capabilityId}.authentication`,
+        'an action requires a login realm',
+      );
+    }
     if (
       realm?.kind === 'login' &&
       capability.strategies.some((strategy) => strategy.kind === 'browser_page_script') &&
@@ -154,6 +160,31 @@ export function validatePackageAuthentication(
       throw new PublicContractError(
         `${field}.capability`,
         'does not name a capability in this package',
+      );
+    }
+    if (capability.effect !== 'read') {
+      throw new PublicContractError(`${field}.capability`, 'the login check must be a read');
+    }
+    const usedByAction = Object.values(capabilities).some(
+      (candidate) =>
+        candidate.effect === 'write' &&
+        candidate.authentication.mode === 'required' &&
+        candidate.authentication.authentication_contract_id === contractId,
+    );
+    if (
+      usedByAction &&
+      (capability.browser_resources?.egress_rules.some((rule) =>
+        rule.methods.some((method) => method !== 'GET' && method !== 'HEAD'),
+      ) ||
+        capability.strategies.some((strategy) =>
+          strategy.kind === 'http_request'
+            ? strategy.request.method !== 'GET'
+            : strategy.interaction !== null,
+        ))
+    ) {
+      throw new PublicContractError(
+        `${field}.capability`,
+        'a login check used before an action must be a passive read',
       );
     }
     if (capability.collection !== null) {

@@ -1,4 +1,9 @@
 import {
+  parseActionControl,
+  validateActionControls,
+  type EnsureStateControlV1,
+} from './action-control';
+import {
   parseBoundedRecord,
   parseCapabilityId,
   parseExactRecord,
@@ -55,8 +60,13 @@ import {
   parseOutcomeContract,
   type CallRetryPolicyV1,
   type OutcomeContractV1,
+  type StructuralMatcherV1,
 } from './outcome';
 import { assertHttpRequestStringSlots } from './request-slots';
+import {
+  parseHttpQueryExpressionMap,
+  type HttpQueryValueExpressionV1,
+} from './http-query-expression';
 import { parseValueExpression, type ValueExpressionV1 } from './value-expression';
 import {
   parseBrowserPageScriptStrategy,
@@ -90,11 +100,11 @@ export type {
 
 export interface PublicHttpRequestV1 {
   strategy_id: StableContractIdV1;
-  method: 'GET' | 'POST';
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   base_url: string;
   endpoint: ValueExpressionV1;
   headers: Record<string, ValueExpressionV1>;
-  query: Record<string, ValueExpressionV1>;
+  query: Record<string, HttpQueryValueExpressionV1>;
   body: ValueExpressionV1 | null;
   response_body_limit_bytes: number;
 }
@@ -103,7 +113,7 @@ export interface PublicHttpStrategyV1 {
   kind: 'http_request';
   context: 'node' | 'browser';
   request: PublicHttpRequestV1;
-  projection: { kind: 'json' } | HtmlProjectionV1;
+  projection: { kind: 'json' } | { kind: 'status' } | HtmlProjectionV1;
   prerequisites: [];
   replay: 'safe_read' | 'indeterminate';
 }
@@ -159,7 +169,7 @@ export type PublicExecutionStrategyV1 =
 export interface PublicReadCapabilityV1 {
   description: string;
   visibility: 'public' | 'internal';
-  effect: 'read';
+  effect: 'read' | 'write';
   authentication: PublicCapabilityAuthenticationV1;
   request_origins: string[];
   navigation_origins: string[];
@@ -175,12 +185,12 @@ export interface PublicReadCapabilityV1 {
   call_retry_policy: CallRetryPolicyV1;
   strategies: [PublicExecutionStrategyV1, ...PublicExecutionStrategyV1[]];
   outcomes: [OutcomeContractV1, ...OutcomeContractV1[]];
-  control: null;
+  control: EnsureStateControlV1 | null;
   collection: CollectionRunContractV1 | null;
 }
 
 export interface PublicToolPackageV1 {
-  package_schema_version: 1;
+  package_schema_version: 1 | 2;
   package_id: PackageIdV1;
   version: PackageVersionV1;
   manifest_digest: Sha256DigestV1;
@@ -220,8 +230,8 @@ export function calculatePublicToolPackageManifestDigest(value: unknown): Sha256
 
 export function parsePublicToolPackage(value: unknown): PublicToolPackageV1 {
   const record = parseExactRecord(value, 'package', PACKAGE_KEYS);
-  if (record.package_schema_version !== 1) {
-    throw new PublicContractError('package.package_schema_version', 'must be 1');
+  if (record.package_schema_version !== 1 && record.package_schema_version !== 2) {
+    throw new PublicContractError('package.package_schema_version', 'must be 1 or 2');
   }
   const manifestDigest = parseSha256Digest(record.manifest_digest, 'package.manifest_digest');
   const actualManifestDigest = calculatePublicToolPackageManifestDigest(record);
@@ -243,15 +253,17 @@ export function parsePublicToolPackage(value: unknown): PublicToolPackageV1 {
   const capabilities = {} as Record<CapabilityIdV1, PublicReadCapabilityV1>;
   for (const [key, candidate] of Object.entries(capabilitiesRecord)) {
     const capabilityId = parseCapabilityId(key, `package.capabilities.${key}`);
-    capabilities[capabilityId] = parsePublicReadCapability(
+    capabilities[capabilityId] = parsePackageCapability(
       candidate,
       `package.capabilities.${key}`,
+      record.package_schema_version,
     );
   }
   validatePackageAuthentication(capabilities, authenticationContracts);
+  validateActionControls(capabilities);
   validateCollectionCapabilities(capabilities);
   return {
-    package_schema_version: 1,
+    package_schema_version: record.package_schema_version,
     package_id: parsePackageId(record.package_id, 'package.package_id'),
     version: parsePackageVersion(record.version, 'package.version'),
     manifest_digest: manifestDigest,
@@ -260,7 +272,11 @@ export function parsePublicToolPackage(value: unknown): PublicToolPackageV1 {
   };
 }
 
-function parsePublicReadCapability(value: unknown, field: string): PublicReadCapabilityV1 {
+function parsePackageCapability(
+  value: unknown,
+  field: string,
+  version: 1 | 2,
+): PublicReadCapabilityV1 {
   const record = parseExactRecord(value, field, [
     'description',
     'visibility',
@@ -283,8 +299,11 @@ function parsePublicReadCapability(value: unknown, field: string): PublicReadCap
   if (record.visibility !== 'public' && record.visibility !== 'internal') {
     throw new PublicContractError(`${field}.visibility`, 'must be public or internal');
   }
-  if (record.effect !== 'read') {
-    throw new PublicContractError(`${field}.effect`, 'must be read');
+  if (record.effect !== 'read' && !(version === 2 && record.effect === 'write')) {
+    throw new PublicContractError(
+      `${field}.effect`,
+      version === 1 ? 'must be read in package schema version 1' : 'must be read or write',
+    );
   }
   const authentication = parseCapabilityAuthentication(
     record.authentication,
@@ -299,7 +318,7 @@ function parsePublicReadCapability(value: unknown, field: string): PublicReadCap
   if (requestOrigins.length === 0 && navigationOrigins.length === 0) {
     throw new PublicContractError(field, 'must declare at least one request or navigation origin');
   }
-  if (record.control !== null) {
+  if (record.control !== null && record.effect !== 'write') {
     throw new PublicContractError(
       field,
       'control requires a public execution profile that is not installed',
@@ -320,9 +339,30 @@ function parsePublicReadCapability(value: unknown, field: string): PublicReadCap
   const timeouts = parseCallTimeouts(record.call_timeouts, `${field}.call_timeouts`);
   const inputSchema = parseJsonSchema(record.input_schema, `${field}.input_schema`);
   const retryPolicy = parseCallRetryPolicy(record.call_retry_policy, `${field}.call_retry_policy`);
-  const strategies = parseStrategies(record.strategies, `${field}.strategies`, requestOrigins);
+  const strategies = parseStrategies(
+    record.strategies,
+    `${field}.strategies`,
+    requestOrigins,
+    inputSchema,
+  );
   strategies.forEach((strategy, index) => {
     if (strategy.kind !== 'http_request') return;
+    if (record.effect === 'read' && strategy.projection.kind === 'status') {
+      throw new PublicContractError(
+        `${field}.strategies[${index}].projection`,
+        'status receipts are reserved for an action',
+      );
+    }
+    if (
+      record.effect === 'read' &&
+      strategy.request.method !== 'GET' &&
+      strategy.request.method !== 'POST'
+    ) {
+      throw new PublicContractError(
+        `${field}.strategies[${index}].request.method`,
+        'must be GET or POST for a read',
+      );
+    }
     assertHttpRequestStringSlots(
       strategy.request,
       inputSchema,
@@ -344,7 +384,12 @@ function parsePublicReadCapability(value: unknown, field: string): PublicReadCap
   const browserResources =
     record.browser_resources === null
       ? null
-      : parseBrowserResourcePolicy(record.browser_resources, `${field}.browser_resources`);
+      : parseBrowserResourcePolicy(
+          record.browser_resources,
+          `${field}.browser_resources`,
+          record.effect === 'write',
+          record.effect === 'read' && authentication.mode === 'none',
+        );
   if (hasBrowserExecution !== (browserResources !== null)) {
     throw new PublicContractError(
       `${field}.browser_resources`,
@@ -382,6 +427,15 @@ function parsePublicReadCapability(value: unknown, field: string): PublicReadCap
         );
       }
       if (strategy.kind === 'browser_page_script') {
+        if (
+          strategy.site_javascript &&
+          (record.effect !== 'read' || authentication.mode !== 'none')
+        ) {
+          throw new PublicContractError(
+            `${field}.strategies[${index}].site_javascript`,
+            'requires an anonymous read',
+          );
+        }
         validateBrowserPageScriptStrategy(
           strategy,
           navigationOrigins[0] as string,
@@ -443,10 +497,10 @@ function parsePublicReadCapability(value: unknown, field: string): PublicReadCap
   if (record.visibility === 'internal' && collection !== null) {
     throw new PublicContractError(`${field}.collection`, 'must be null for an internal capability');
   }
-  return {
+  const capability: PublicReadCapabilityV1 = {
     description: parseNonEmptyString(record.description, `${field}.description`, 256),
     visibility: record.visibility,
-    effect: 'read',
+    effect: record.effect,
     authentication,
     request_origins: requestOrigins,
     navigation_origins: navigationOrigins,
@@ -459,9 +513,88 @@ function parsePublicReadCapability(value: unknown, field: string): PublicReadCap
     call_retry_policy: retryPolicy,
     strategies,
     outcomes,
-    control: null,
+    control:
+      record.control === null ? null : parseActionControl(record.control, field + '.control'),
     collection,
   };
+  if (capability.effect === 'write') validateWriteCapability(capability, field);
+  return capability;
+}
+
+/** A write has exactly one dispatch point. Read-only bootstrap traffic remains
+ * bounded by the enclosing browser policy and may not send a second mutation. */
+function validateWriteCapability(capability: PublicReadCapabilityV1, field: string): void {
+  if (capability.visibility !== 'public' || capability.authentication.mode !== 'required') {
+    throw new PublicContractError(
+      field,
+      'an action must be public and require a named login realm',
+    );
+  }
+  if (capability.collection !== null || capability.call_retry_policy.max_retries !== 0) {
+    throw new PublicContractError(
+      field,
+      'an action cannot declare a collection or an automatic retry',
+    );
+  }
+  const [strategy] = capability.strategies;
+  if (capability.strategies.length !== 1 || strategy.replay !== 'indeterminate') {
+    throw new PublicContractError(
+      `${field}.strategies`,
+      'an action must declare one indeterminate strategy',
+    );
+  }
+  if (strategy.kind !== 'http_request' || strategy.context !== 'browser') {
+    throw new PublicContractError(
+      `${field}.strategies`,
+      'an action requires a declarative browser HTTP request',
+    );
+  }
+  const rules =
+    capability.browser_resources?.egress_rules.filter((rule) =>
+      rule.methods.some((method) => method !== 'GET' && method !== 'HEAD'),
+    ) ?? [];
+  const [write] = rules;
+  if (
+    rules.length !== 1 ||
+    !write ||
+    write.max_requests !== 1 ||
+    write.methods.length !== 1 ||
+    write.phase !== 'runtime_request' ||
+    write.methods[0] !== strategy.request.method ||
+    write.origin !== strategy.request.base_url ||
+    (write.route.path.kind === 'prefix' && write.route.path.value === '/')
+  ) {
+    throw new PublicContractError(
+      `${field}.browser_resources.egress_rules`,
+      'an action requires one bounded mutation route on its declared origin with one method and max_requests=1',
+    );
+  }
+  const success = capability.outcomes.filter((outcome) => outcome.class === 'success');
+  if (
+    success.length === 0 ||
+    success.some((outcome) =>
+      outcome.cases.some(({ matcher }) => !requiresSuccessfulStatus(matcher)),
+    )
+  ) {
+    throw new PublicContractError(
+      `${field}.outcomes`,
+      'every action success case must require a reviewed 2xx status',
+    );
+  }
+  if (capability.origin_traffic_policies.some((policy) => policy.max_redirect_hops !== 0)) {
+    throw new PublicContractError(
+      `${field}.origin_traffic_policies`,
+      'an action must disable redirects',
+    );
+  }
+}
+
+function requiresSuccessfulStatus(matcher: StructuralMatcherV1): boolean {
+  if (matcher.op === 'all') return matcher.items.some(requiresSuccessfulStatus);
+  if (matcher.op === 'any') return matcher.items.every(requiresSuccessfulStatus);
+  return (
+    matcher.op === 'status_in' && matcher.values.every((status) => status >= 200 && status < 300)
+  );
 }
 
 function validateCollectionCapabilities(
@@ -499,7 +632,10 @@ function validateCollectionCapabilities(
           'does not name a capability in this package',
         );
       }
-      if (target.strategies.some((strategy) => strategy.replay !== 'safe_read')) {
+      if (
+        target.effect !== 'read' ||
+        target.strategies.some((strategy) => strategy.replay !== 'safe_read')
+      ) {
         throw new PublicContractError(
           `package.capabilities.${ownerId}.collection.task_kinds.${task.id}.capability`,
           'must use only safe_read strategies for durable collection execution',
@@ -601,13 +737,19 @@ function parseStrategies(
   value: unknown,
   field: string,
   requestOrigins: readonly string[],
+  inputSchema: JsonSchemaV1,
 ): [PublicExecutionStrategyV1, ...PublicExecutionStrategyV1[]] {
   if (!Array.isArray(value) || value.length === 0 || value.length > 8) {
     throw new PublicContractError(field, 'must contain one to eight execution strategies');
   }
   const strategyIds = new Set<string>();
   const strategies = value.map((candidate, index) => {
-    const strategy = parseExecutionStrategy(candidate, `${field}[${index}]`, requestOrigins);
+    const strategy = parseExecutionStrategy(
+      candidate,
+      `${field}[${index}]`,
+      requestOrigins,
+      inputSchema,
+    );
     const strategyId = getStrategyId(strategy);
     if (strategyIds.has(strategyId)) {
       throw new PublicContractError(`${field}[${index}].strategy_id`, 'must not be duplicated');
@@ -622,20 +764,23 @@ function parseExecutionStrategy(
   value: unknown,
   field: string,
   requestOrigins: readonly string[],
+  inputSchema: JsonSchemaV1,
 ): PublicExecutionStrategyV1 {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new PublicContractError(field, 'must be an execution strategy object');
   }
   const kind = (value as Record<string, unknown>).kind;
   if (kind === 'browser_navigation') return parseBrowserNavigationStrategy(value, field);
-  if (kind === 'browser_page_script') return parseBrowserPageScriptStrategy(value, field);
-  return parseHttpStrategy(value, field, requestOrigins);
+  if (kind === 'browser_page_script')
+    return parseBrowserPageScriptStrategy(value, field, inputSchema);
+  return parseHttpStrategy(value, field, requestOrigins, inputSchema);
 }
 
 function parseHttpStrategy(
   value: unknown,
   field: string,
   requestOrigins: readonly string[],
+  inputSchema: JsonSchemaV1,
 ): PublicHttpStrategyV1 {
   const record = parseExactRecord(value, field, [
     'kind',
@@ -667,7 +812,7 @@ function parseHttpStrategy(
   return {
     kind: 'http_request',
     context: record.context,
-    request: parseHttpRequest(record.request, `${field}.request`, requestOrigins),
+    request: parseHttpRequest(record.request, `${field}.request`, requestOrigins, inputSchema),
     projection,
     prerequisites: [],
     replay: record.replay,
@@ -676,12 +821,12 @@ function parseHttpStrategy(
 
 function parseHttpProjection(value: unknown, field: string): PublicHttpStrategyV1['projection'] {
   const kind = parseBoundedRecord(value, field, 4).kind;
-  if (kind === 'json') {
+  if (kind === 'json' || kind === 'status') {
     parseExactRecord(value, field, ['kind']);
-    return { kind: 'json' };
+    return { kind };
   }
   if (kind === 'html') return parseHtmlProjection(value, field);
-  throw new PublicContractError(`${field}.kind`, 'must be json or html');
+  throw new PublicContractError(`${field}.kind`, 'must be json, html or status');
 }
 
 function parseBrowserNavigationStrategy(
@@ -816,6 +961,7 @@ function parseHttpRequest(
   value: unknown,
   field: string,
   requestOrigins: readonly string[],
+  inputSchema: JsonSchemaV1,
 ): PublicHttpRequestV1 {
   const record = parseExactRecord(value, field, [
     'strategy_id',
@@ -827,14 +973,35 @@ function parseHttpRequest(
     'body',
     'response_body_limit_bytes',
   ]);
-  if (record.method !== 'GET' && record.method !== 'POST') {
-    throw new PublicContractError(`${field}.method`, 'must be GET or POST');
+  if (
+    record.method !== 'GET' &&
+    record.method !== 'POST' &&
+    record.method !== 'PUT' &&
+    record.method !== 'PATCH' &&
+    record.method !== 'DELETE'
+  ) {
+    throw new PublicContractError(`${field}.method`, 'unsupported HTTP method');
   }
   const baseUrl = parseHttpsOrigin(record.base_url, `${field}.base_url`);
   if (!requestOrigins.includes(baseUrl)) {
     throw new PublicContractError(`${field}.base_url`, 'must be a declared request origin');
   }
-  const body = record.body === null ? null : parseValueExpression(record.body, `${field}.body`);
+  const optional =
+    inputSchema.type === 'object'
+      ? Object.entries(inputSchema.properties).filter(
+          ([name]) => !inputSchema.required.includes(name),
+        )
+      : [];
+  const pointers = (stringsOnly: boolean): Set<string> =>
+    new Set(
+      optional
+        .filter(([, prop]) => !stringsOnly || prop.type === 'string')
+        .map(([name]) => '/' + name.replace(/~/g, '~0').replace(/\//g, '~1')),
+    );
+  const body =
+    record.body === null
+      ? null
+      : parseValueExpression(record.body, `${field}.body`, { body: pointers(false) });
   if (record.method === 'GET' && body !== null) {
     throw new PublicContractError(`${field}.body`, 'must be null for a GET request');
   }
@@ -842,9 +1009,11 @@ function parseHttpRequest(
     strategy_id: parseStableContractId(record.strategy_id, `${field}.strategy_id`),
     method: record.method,
     base_url: baseUrl,
-    endpoint: parseValueExpression(record.endpoint, `${field}.endpoint`),
-    headers: parseExpressionMap(record.headers, `${field}.headers`, true),
-    query: parseExpressionMap(record.query, `${field}.query`, false),
+    endpoint: parseValueExpression(record.endpoint, `${field}.endpoint`, {
+      endpoint: pointers(true),
+    }),
+    headers: parseExpressionMap(record.headers, `${field}.headers`),
+    query: parseHttpQueryExpressionMap(record.query, `${field}.query`),
     body,
     response_body_limit_bytes: parseInteger(
       record.response_body_limit_bytes,
@@ -855,17 +1024,11 @@ function parseHttpRequest(
   };
 }
 
-function parseExpressionMap(
-  value: unknown,
-  field: string,
-  headers: boolean,
-): Record<string, ValueExpressionV1> {
+function parseExpressionMap(value: unknown, field: string): Record<string, ValueExpressionV1> {
   const record = parseBoundedRecord(value, field, 64);
   const parsed: Record<string, ValueExpressionV1> = {};
   for (const [name, candidate] of Object.entries(record)) {
-    const key = headers
-      ? parseHeaderKey(name, `${field} key`)
-      : parseQueryKey(name, `${field} key`);
+    const key = parseHeaderKey(name, `${field} key`);
     parsed[key] = parseValueExpression(candidate, `${field}.${key}`);
   }
   return parsed;
@@ -923,14 +1086,6 @@ function parseHeaderKey(value: unknown, field: string): string {
   }
   if (RUNTIME_OWNED_REQUEST_HEADERS.has(key)) {
     throw new PublicContractError(field, 'is owned by the runtime request boundary');
-  }
-  return key;
-}
-
-function parseQueryKey(value: unknown, field: string): string {
-  const key = parseString(value, field, 128);
-  if (key.length === 0 || key.includes('\0')) {
-    throw new PublicContractError(field, 'must be a non-empty query key without NUL');
   }
   return key;
 }

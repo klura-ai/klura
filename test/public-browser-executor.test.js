@@ -24,6 +24,44 @@ const {
   parseBrowserResourcePolicy,
 } = require('../dist/consumer/execution/public-browser/resource-policy.js');
 const { parseJsonSchema } = require('../dist/public/contracts/json-schema.js');
+const { resolveNavigationUrl } = require('../dist/consumer/execution/public-browser/navigation-helpers.js');
+
+test('a constrained redirect template covers canonical slugs without admitting other site routes', () => {
+  const { browserRouteMatches, browserRoutesOverlap, parseBrowserRouteMatcher } =
+    require('../dist/consumer/execution/public-browser/resource-policy.js');
+  const query = { kind: 'none' };
+  const match = (kind, value) => parseBrowserRouteMatcher({ path: { kind, value }, query }, 'route');
+  const template = match('template', '/:slug/profil/spieler/:digits');
+  const url = pathname => new URL(`https://example.test${pathname}`);
+  for (const pathname of ['/-/profil/spieler/27992', '/luka-modric/profil/spieler/27992', '/lionel-messi/profil/spieler/28003']) {
+    assert.ok(browserRouteMatches(template, url(pathname)));
+    assert.ok(browserRoutesOverlap(template, match('exact', pathname)));
+  }
+  for (const pathname of ['/login/profil/spieler/2/extra', '/-/profil/verein/42', '/-/profil/spieler/foo', '/-/profil/spieler/42?extra=1', '/%2f/login/profil/spieler/42']) {
+    assert.equal(browserRouteMatches(template, url(pathname)), false);
+  }
+  assert.equal(browserRoutesOverlap(template, match('template', '/:slug/profil/verein/:digits')), false);
+  assert.equal(browserRoutesOverlap(template, match('prefix', '/')), true);
+  const trailing = match('template','/slug/profile/:digits/');
+  assert.equal(browserRouteMatches(trailing,url('/slug/profile/12/')),true);
+  assert.equal(browserRouteMatches(trailing,url('/slug/profile/12')),false);
+  for (const value of ['/:slug/:digits', '/:slug/profile/:unknown', '/slug/profile/:digits//']) {
+    assert.throws(() => match('template', value), {name:'PublicContractError', field:'route.path.value'});
+  }
+});
+
+test('reviewed page scripts can navigate same-origin SPA routes without admitting new origins', () => {
+  const origin = 'https://app.example.test';
+  const resolve = (value, options) => resolveNavigationUrl(
+    { url: { op: 'literal', value } }, {}, {}, [origin], options,
+  );
+  const route = `${origin}/#/companies?q=example`;
+  const pageScript = { allowSpaRoute: true };
+  assert.equal(resolve(route, pageScript), route);
+  assert.throws(() => resolve(route), /outside its signed navigation origins/);
+  assert.throws(() => resolve('https://other.example.test/#/companies', pageScript), /outside its signed navigation origins/);
+  assert.throws(() => resolve(`${origin}/#//other.example.test`, pageScript), /outside its signed navigation origins/);
+});
 
 test('public browser navigation has no direct loopback fallback when the proxy rejects DNS', async () => {
   let connections = 0;
@@ -368,7 +406,7 @@ test('a signed CORS preflight uses the exact resource rule and wire budgets', as
     responseStatusCode: 204,
     responseHeaders: [],
   });
-  await cdp.waitFor('Fetch.fulfillRequest', 'preflight');
+  await cdp.waitFor('Fetch.continueResponse', 'preflight');
 
   cdp.emit('Fetch.requestPaused', {
     requestId: 'actual',
@@ -429,7 +467,7 @@ test('a signed CORS preflight uses the exact resource rule and wire budgets', as
     responseStatusCode: 204,
     responseHeaders: [],
   });
-  await limitedCdp.waitFor('Fetch.fulfillRequest', 'limited-preflight');
+  await limitedCdp.waitFor('Fetch.continueResponse', 'limited-preflight');
   limitedCdp.emit('Fetch.requestPaused', {
     requestId: 'limited-actual',
     request: {
@@ -563,7 +601,7 @@ test('a signed resource-phase CDP Ping beacon is admitted and budgeted', async (
     responseStatusCode: 204,
     responseHeaders: [],
   });
-  await cdp.waitFor('Fetch.fulfillRequest', 'beacon');
+  await cdp.waitFor('Fetch.continueResponse', 'beacon');
   assert.equal(boundary.target_requests(), 1);
   boundary.assertHealthy();
   await boundary.close();
@@ -1030,7 +1068,9 @@ test('public browser popup guard blocks about:blank navigation before target tra
   const address = target.address();
   assert.ok(address && typeof address !== 'string');
   const origin = `http://127.0.0.1:${address.port}`;
-  const browser = await chromium.launch({ headless: true, chromiumSandbox: true });
+  const browser = await chromium.launch({
+    headless: true, chromiumSandbox: true, channel: process.env.KLURA_TEST_BROWSER_CHANNEL,
+  });
   const context = await browser.newContext();
   try {
     const page = await context.newPage();
@@ -1056,8 +1096,42 @@ test('public browser popup guard blocks about:blank navigation before target tra
   }
 });
 
+test('a static reader sees server-rendered HTML without running the site’s background POST', async () => {
+  const {createPublicBrowserContextOptions} = require('../dist/consumer/execution/public-browser/context.js');
+  const browser = await chromium.launch({channel: process.env.KLURA_TEST_BROWSER_CHANNEL, chromiumSandbox: true});
+  const url = 'https://calendar.example.test/calendar';
+  try {
+    for (const mode of ['disabled', undefined]) {
+      const context = await browser.newContext(createPublicBrowserContextOptions(undefined, undefined, mode));
+      try {
+        const runner = await installReviewedPageProgramRunner(context);
+        const requests = [];
+        await context.route('**/*', route => {
+          const request = route.request();
+          if (request.url() === url && request.method() === 'GET') return route.fulfill({
+            contentType: 'text/html',
+            body: '<h1>Calendar</h1><script>document.querySelector("h1").textContent="Client calendar";fetch("/background",{method:"POST"})</script>',
+          });
+          requests.push([request.method(), new URL(request.url()).pathname]);
+          return route.abort();
+        });
+        const page = await context.newPage();
+        await page.goto(url, {waitUntil:'networkidle'});
+        const data = await executeReviewedPageProgram(page, runner,
+          'async () => ({title:document.querySelector("h1").textContent})', {},
+          {kind:'object',required_keys:['title']}, 256);
+        assert.equal(data.title, mode === 'disabled' ? 'Calendar' : 'Client calendar');
+        assert.equal(requests.filter(([method,path]) => method === 'POST' && path === '/background').length,
+          mode === 'disabled' ? 0 : 1);
+      } finally { await context.close(); }
+    }
+  } finally { await browser.close(); }
+});
+
 test('reviewed page programs use sealed pristine intrinsics and a host-side JSON cap', async () => {
-  const browser = await chromium.launch({ headless: true, chromiumSandbox: true });
+  const browser = await chromium.launch({
+    headless: true, chromiumSandbox: true, channel: process.env.KLURA_TEST_BROWSER_CHANNEL,
+  });
   const context = await browser.newContext();
   try {
     const runnerName = await installReviewedPageProgramRunner(context);
@@ -1098,7 +1172,7 @@ test('reviewed page programs use sealed pristine intrinsics and a host-side JSON
           { kind: 'object', required_keys: ['item', 'ok'] },
           256,
         ),
-      (error) => error?.code === 'response_contract_mismatch',
+      (error) => error?.code === 'response_contract_mismatch' && error.requiredKey === 'item',
     );
     await assert.rejects(
       () =>
@@ -1601,11 +1675,11 @@ const PROGRAM_BODY_LIMITS = {
   max_encoded_request_body_bytes_by_rule: { program_api: 0 },
 };
 
-async function boundaryWithProgram(cdp) {
+async function boundaryWithProgram(cdp, capability = pageScriptWithResourcesCapability()) {
   const signal = new AbortController().signal;
   const boundary = await installBrowserNetworkBoundary({
     page: { context: () => ({ newCDPSession: async () => cdp, close: async () => undefined }) },
-    capability: pageScriptWithResourcesCapability(),
+    capability,
     options: {
       input: {},
       bindings: {},
@@ -1617,6 +1691,39 @@ async function boundaryWithProgram(cdp) {
   });
   return { boundary, signal };
 }
+
+test('a packaged write binds the selected object and confirms the actual network status', { timeout: 4000 }, async () => {
+  const capability = pageScriptWithResourcesCapability();
+  Object.assign(capability.browser_resources.egress_rules[0], {
+    phase: 'runtime_request', methods: ['DELETE'], resource_types: ['fetch'],
+    route: { path: { kind: 'prefix', value: '/favorites/' }, query: { kind: 'none' } },
+  });
+  const target = new URL('https://example.test/favorites/42');
+  for (const suffix of ['41', '42']) {
+    const cdp = new RecordingCdp();
+    const { boundary } = await boundaryWithProgram(cdp, capability);
+    try {
+      const scope = boundary.beginRuntimeRequest({ method: 'DELETE', url: target, body: null });
+      const paused = {
+        requestId: 'change', networkId: 'network-change', resourceType: 'Fetch',
+        request: { method: 'DELETE', url: new URL(suffix, target).href, hasPostData: false },
+      };
+      cdp.emit('Fetch.requestPaused', paused);
+      if (suffix === '41') {
+        await cdp.waitFor('Fetch.failRequest', 'change');
+        assert.throws(() => boundary.finishRuntimeRequest(scope, 204), /differs from the requested/);
+      } else {
+        await cdp.waitFor('Fetch.continueRequest', 'change');
+        cdp.emit('Fetch.requestPaused', { ...paused, responseStatusCode: 204, responseHeaders: [] });
+        await cdp.waitFor('Fetch.continueResponse', 'change');
+        boundary.finishRuntimeRequest(scope, 204);
+        assert.equal(boundary.target_requests(), 1);
+      }
+    } finally {
+      await boundary.close();
+    }
+  }
+});
 
 test('the page loading itself during a reviewed program is judged as a resource, not as the program', async () => {
   const cdp = new RecordingCdp();
@@ -1782,6 +1889,15 @@ test('a rejected page program result names what the page was refused before it w
     target_requests: () => 1,
     denied_resources: () => denied,
   };
+  for (const status of [403,429]) {
+    const refusedPage = {goto:async()=>({status:()=>status})};
+    await assert.rejects(executeBrowserPageScriptStrategyInBoundedPage(refusedPage,boundary,'runner',capability,strategy,
+      {input:{},bindings:{},timeout_ms:1000,max_target_requests:4},undefined,true),error=>{
+      assert.equal(error.code,'request_blocked');
+      assert.deepEqual(error.diagnostic,{kind:'navigation_refused',status,target_requests:1});
+      return true;
+    });
+  }
   await assert.rejects(
     executeBrowserPageScriptStrategyInBoundedPage(page, boundary, 'runner', capability, strategy, {
       input: {},
@@ -1799,6 +1915,15 @@ test('a rejected page program result names what the page was refused before it w
       return true;
     },
   );
+  for (const [index, expected] of [[0, 'title'], [3, undefined], ['page-supplied value', undefined]]) {
+    page.evaluate = async () => ({kind:'failure',code:'result_contract_mismatch',required_key_index:index});
+    await assert.rejects(executeBrowserPageScriptStrategyInBoundedPage(page,boundary,'runner',capability,strategy,
+      {input:{},bindings:{},timeout_ms:1000,max_target_requests:4}), error => {
+      assert.equal(error.diagnostic.kind,'page_program_rejected');
+      assert.equal(error.diagnostic.required_key,expected);
+      return true;
+    });
+  }
   // A program that threw may have read what the page's refused code was
   // meant to put there, so it carries the same list.
   page.evaluate = async () => ({ kind: 'failure', code: 'execution_failed' });
@@ -1824,6 +1949,26 @@ test('a rejected page program result names what the page was refused before it w
     }),
     (error) => error?.code === 'response_too_large' && error.diagnostic === null,
   );
+  // The outer browser deadline covers launch and execution. Its earlier
+  // expiry must be classified using the actual stage inside the page.
+  const outerDeadline = new AbortController();
+  const sharedDeadlineState = { timed_out: false };
+  page.evaluate = async () => {
+    sharedDeadlineState.timed_out = true;
+    outerDeadline.abort();
+    throw new Error('The page closed');
+  };
+  await assert.rejects(
+    executeBrowserPageScriptStrategyInBoundedPage(page, boundary, 'runner', capability, strategy, {
+      input: {},
+      bindings: {},
+      timeout_ms: 1000,
+      max_target_requests: 4,
+      signal: outerDeadline.signal,
+    }, sharedDeadlineState),
+    (error) => error?.code === 'request_timeout' && error.diagnostic?.stage === 'program',
+  );
+
 });
 
 test('a browser deadline names the running stage and the resources the page was refused', () => {

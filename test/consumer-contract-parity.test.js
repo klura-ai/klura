@@ -202,10 +202,12 @@ test('adapter caller bounds equal what the domain caller-bounds parser accepts',
 
 test('every daemon consumer route has exactly one wire contract', () => {
   assert.deepEqual(Object.keys(CONSUMER_WIRE_CONTRACTS).sort(), [
+    '/consumer/action',
     '/consumer/call',
     '/consumer/doctor',
     '/consumer/install',
     '/consumer/installed',
+    '/consumer/installed/describe',
     '/consumer/login/complete',
     '/consumer/login/open',
     '/consumer/remove',
@@ -220,6 +222,7 @@ test('every daemon consumer route has exactly one wire contract', () => {
     '/consumer/runs/wait',
     '/consumer/runs/wait-state',
     '/consumer/search',
+    '/consumer/session/account',
     '/consumer/session/clear',
     '/consumer/show',
   ]);
@@ -332,4 +335,22 @@ test('declared enum lists parse through their owning validators and reject stran
     (error) =>
       error instanceof PublicContractError && error.field === 'consumer.runs.cancel.source',
   );
+});
+
+test('an embedded call scope is wire-only and requires two digests and a named session', () => {
+  const { parseCapabilityCallBody } = require('../dist/consumer/contracts/tool-contracts.js');
+  const scope = { package_digest: 'a'.repeat(64), state_digest: 'b'.repeat(64) };
+  const args = { package_id: 'local-shop', capability: 'favorite', input: {}, session_name: 'test', timeout_ms: null };
+  for (const route of ['/consumer/action', '/consumer/call']) {
+    const pinned = { ...args, approval_scope: scope };
+    assert.deepEqual(parseCapabilityCallBody(route, pinned), pinned);
+    for (const invalid of [null, {}, { ...scope, more: 'invalid' }, { ...scope, state_digest: 'unbound' }]) {
+      assert.throws(() => parseCapabilityCallBody(route, { ...args, approval_scope: invalid }));
+    }
+    assert.throws(() => parseCapabilityCallBody(route, { ...pinned, session_name: null }));
+    assert.deepEqual(parseCapabilityCallBody(route, args), args);
+  }
+  assert.throws(() => parseConsumerArgs(CONSUMER_TOOL_CONTRACTS.call_package_action, {
+    ...args, approval_scope: scope, timeout_ms: 5000,
+  }, 'caller'));
 });

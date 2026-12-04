@@ -27,9 +27,11 @@
 import {
   parseBoundedRecord,
   parseCapabilityId,
+  parseExactRecord,
   parseInteger,
   parsePackageId,
   parsePackageVersion,
+  parseSha256Digest,
   parseSessionName,
   parseStableContractId,
   parseString,
@@ -428,10 +430,18 @@ export const CONSUMER_TOOL_CONTRACTS = {
     cursor: optionalArg(CONSUMER_FIELDS.cursor),
     limit: optionalArg(CONSUMER_FIELDS.pageLimit),
   }),
+  [TOOL_NAMES.describeInstalledPackage]: argsContract({
+    package_id: requiredArg(CONSUMER_FIELDS.packageId),
+    capability: optionalArg(CONSUMER_FIELDS.capabilityId),
+  }),
   [TOOL_NAMES.removePackage]: argsContract({
     package_id: requiredArg(CONSUMER_FIELDS.packageId),
   }),
   [TOOL_NAMES.runConsumerDoctor]: argsContract({}),
+  [TOOL_NAMES.selectPackageAccount]: argsContract({
+    ...packageSessionScopeFields,
+    account: requiredArg(CONSUMER_FIELDS.sessionName),
+  }),
   [TOOL_NAMES.clearPackageSession]: argsContract(packageSessionScopeFields),
   [TOOL_NAMES.openPackageLogin]: argsContract(packageSessionScopeFields),
   [TOOL_NAMES.completePackageLogin]: argsContract({
@@ -442,6 +452,13 @@ export const CONSUMER_TOOL_CONTRACTS = {
     capability: requiredArg(CONSUMER_FIELDS.capabilityId),
     input: requiredArg(CONSUMER_FIELDS.input),
     session_name: optionalArg(CONSUMER_FIELDS.sessionName),
+    timeout_ms: optionalArg(CONSUMER_FIELDS.callTimeoutMs),
+  }),
+  [TOOL_NAMES.callPackageAction]: argsContract({
+    package_id: requiredArg(CONSUMER_FIELDS.packageId),
+    capability: requiredArg(CONSUMER_FIELDS.capabilityId),
+    input: requiredArg(CONSUMER_FIELDS.input),
+    session_name: requiredArg(CONSUMER_FIELDS.sessionName),
     timeout_ms: optionalArg(CONSUMER_FIELDS.callTimeoutMs),
   }),
   [TOOL_NAMES.startScrapeRun]: argsContract({
@@ -565,10 +582,18 @@ export const CONSUMER_WIRE_CONTRACTS = {
     cursor: wireNullable(wirePassthrough),
     limit: wireNullable(wirePassthrough),
   }),
+  '/consumer/installed/describe': wireContract({
+    package_id: wireValue(CONSUMER_FIELDS.packageId),
+    capability: wireNullable(CONSUMER_FIELDS.capabilityId),
+  }),
   '/consumer/remove': wireContract({
     package_id: wireValue(wirePassthrough),
   }),
   '/consumer/doctor': wireContract({}),
+  '/consumer/session/account': wireContract({
+    ...packageSessionScopeWireFields,
+    account: wireValue(CONSUMER_FIELDS.sessionName),
+  }),
   '/consumer/session/clear': wireContract(packageSessionScopeWireFields),
   '/consumer/login/open': wireContract(packageSessionScopeWireFields),
   '/consumer/login/complete': wireContract({
@@ -579,6 +604,13 @@ export const CONSUMER_WIRE_CONTRACTS = {
     capability: wireValue(CONSUMER_FIELDS.capabilityId),
     input: wireValue(CONSUMER_FIELDS.input),
     session_name: wireNullable(CONSUMER_FIELDS.sessionName),
+    timeout_ms: wireNullable(CONSUMER_FIELDS.callTimeoutMs),
+  }),
+  '/consumer/action': wireContract({
+    package_id: wireValue(CONSUMER_FIELDS.packageId),
+    capability: wireValue(CONSUMER_FIELDS.capabilityId),
+    input: wireValue(CONSUMER_FIELDS.input),
+    session_name: wireValue(CONSUMER_FIELDS.sessionName),
     timeout_ms: wireNullable(CONSUMER_FIELDS.callTimeoutMs),
   }),
   '/consumer/run': wireContract({
@@ -633,3 +665,38 @@ export const CONSUMER_WIRE_CONTRACTS = {
     operation_id: wireValue(CONSUMER_FIELDS.runOperationId),
   }),
 } as const;
+
+/** An embedding host can pin a named call to the approved local artifact and browser session.
+ * The pins only narrow execution. The ordinary MCP call arguments do not expose this field. */
+export interface ConsumerApprovalScopeV1 {
+  package_digest: string;
+  state_digest: string;
+}
+
+function parseApprovalScope(value: unknown, field: string): ConsumerApprovalScopeV1 {
+  const record = parseExactRecord(value, field, ['package_digest', 'state_digest']);
+  return {
+    package_digest: parseSha256Digest(record.package_digest, field + '.package_digest'),
+    state_digest: parseSha256Digest(record.state_digest, field + '.state_digest'),
+  };
+}
+
+const SCOPED_CALL_WIRE_CONTRACT = wireContract({
+  ...CONSUMER_WIRE_CONTRACTS['/consumer/action'].fields,
+  approval_scope: wireValue(delegatedField(parseApprovalScope, { type: 'object' })),
+});
+
+export function parseCapabilityCallBody(
+  route: '/consumer/call' | '/consumer/action',
+  body: unknown,
+): ConsumerWireOutputV1<(typeof CONSUMER_WIRE_CONTRACTS)['/consumer/call']['fields']> & {
+  approval_scope?: ConsumerApprovalScopeV1;
+} {
+  const field = route === '/consumer/action' ? 'consumer.action' : 'consumer.call';
+  if (body !== null && typeof body === 'object' && Object.hasOwn(body, 'approval_scope')) {
+    return parseConsumerWireBody(SCOPED_CALL_WIRE_CONTRACT, body, field);
+  }
+  if (route === '/consumer/action')
+    return parseConsumerWireBody(CONSUMER_WIRE_CONTRACTS[route], body, field);
+  return parseConsumerWireBody(CONSUMER_WIRE_CONTRACTS[route], body, field);
+}
