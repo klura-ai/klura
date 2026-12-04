@@ -10,17 +10,11 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const packageJson = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 
-test('published runtime contains the on-demand MCP reference document', () => {
-  assert.ok(
-    packageJson.files.includes('REFERENCE.md'),
-    'package.json files must include REFERENCE.md for klura://reference',
-  );
-});
-
 test('published runtime contains deterministic build metadata and its verifier', () => {
   assert.ok(packageJson.files.includes('dist/build-info.json'));
   assert.ok(packageJson.files.includes('scripts/build-staged.js'));
   assert.ok(packageJson.files.includes('scripts/write-build-info.js'));
+  assert.ok(packageJson.files.includes('scripts/installed-read-equivalence.json'));
 });
 
 // `npm pack` is the one subprocess in the suite that reads the whole checkout.
@@ -35,28 +29,30 @@ function packRuntime(destination) {
       path.join(destination, 'npm-cache'),
       'pack',
       '--ignore-scripts',
-      '--json',
+      '--silent',
       '--pack-destination',
       destination,
     ],
-    { cwd: root, encoding: 'utf8' },
+    { cwd: root, encoding: 'utf8', env: { ...process.env, HUSKY: '0' } },
   );
   assert.equal(
     result.status,
     0,
     `npm pack failed (status ${result.status}, signal ${result.signal}):\n${result.stderr}`,
   );
-  return result.stdout;
+  const archives = fs.readdirSync(destination).filter(name => name.endsWith('.tgz'));
+  assert.equal(archives.length, 1, 'npm pack must produce exactly one local archive');
+  return path.join(destination, archives[0]);
 }
 
 test('packed runtime resolves consumer, compiler, MCP, and agent entrypoints', () => {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'klura-runtime-pack-'));
   try {
-    const packed = JSON.parse(packRuntime(temporary));
-    assert.equal(packed.length, 1);
-    const archive = path.join(temporary, packed[0].filename);
+    const archive = packRuntime(temporary);
     execFileSync('tar', ['-xzf', archive, '-C', temporary]);
     const artifact = path.join(temporary, 'package');
+    assert.equal(fs.existsSync(path.join(artifact, 'REFERENCE.md')), false);
+    assert.ok(fs.statSync(path.join(artifact, 'dist', 'reference-index.md')).isFile());
     const packagedBuildInfo = JSON.parse(
       fs.readFileSync(path.join(artifact, 'dist', 'build-info.json'), 'utf8'),
     );

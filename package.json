@@ -1,6 +1,6 @@
 {
   "name": "@klura/runtime",
-  "version": "0.7.7",
+  "version": "0.7.8",
   "publishConfig": {
     "access": "public"
   },
@@ -14,7 +14,9 @@
     "dist/**/*.js",
     "dist/**/*.d.ts",
     "dist/build-info.json",
+    "dist/reference-index.md",
     "bin/",
+    "browser/isolated/",
     "consumer.js",
     "consumer.d.ts",
     "factory-compiler.js",
@@ -23,8 +25,8 @@
     "mcp-server.js",
     "scripts/build-staged.js",
     "scripts/write-build-info.js",
+    "scripts/installed-read-equivalence.json",
     "SKILL.md",
-    "REFERENCE.md",
     "README.md",
     "NOTICE"
   ],
