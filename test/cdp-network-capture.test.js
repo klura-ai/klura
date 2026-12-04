@@ -16,6 +16,8 @@ import {
   getInterceptedFromSink,
 } from '../dist/drivers/cdp-network-capture.js';
 
+import { collectUnsavedHotXhrEndpoints } from '../dist/audit/drive/xhr-noise.js';
+
 function makeFakeCdp() {
   const handlers = new Map();
   const sends = [];
@@ -50,6 +52,37 @@ test('isStaticAsset drops css/js/image/font extensions', () => {
   assert.equal(isStaticAsset('https://x.com/submit'), false);
 });
 
+test('response MIME type excludes passive asset reads from the capability checklist', async () => {
+  const cdp = makeFakeCdp();
+  const sink = [];
+  await attachCdpNetworkCapture(cdp, sink);
+
+  for (const [pathname, method, mimeType] of [
+    ['/catalog/feature.avif', 'GET', 'Image/AVIF; optional=1'],
+    ['/catalog/font', 'HEAD', 'font/woff2'],
+    ['/catalog/product.avif', 'GET', 'application/json'],
+    ['/catalog/unknown', 'GET', undefined],
+    ['/catalog/image-upload', 'POST', 'image/avif'],
+  ]) {
+    cdp.emit('Network.requestWillBeSent', {
+      requestId: pathname,
+      request: { url: 'https://x.com' + pathname, method },
+      type: 'Fetch',
+    });
+    cdp.emit('Network.responseReceived', {
+      requestId: pathname,
+      response: { status: 200, mimeType },
+    });
+  }
+  const captured = getInterceptedFromSink({ intercepted: sink });
+  assert.equal(captured.length, 5);
+  assert.equal(captured[0].responseMimeType, 'image/avif');
+  assert.deepEqual(
+    collectUnsavedHotXhrEndpoints(captured, [], '').map(({ urlPath }) => urlPath),
+    ['/catalog/product.avif', '/catalog/unknown', '/catalog/image-upload'],
+  );
+});
+
 test('isStaticAsset handles malformed URLs without crashing', () => {
   assert.equal(isStaticAsset('not-a-url'), false);
   assert.equal(isStaticAsset(''), false);
@@ -78,6 +111,41 @@ test('XHR / Fetch / Document / EventSource / Preflight / Other types are kept', 
     });
     assert.equal(sink.length, 1, `type "${type}" should be kept`);
   }
+});
+
+test('capture redacts credential fields, secrets in URLs, and auth headers', async () => {
+  const cdp = makeFakeCdp();
+  const sink = [];
+  await attachCdpNetworkCapture(cdp, sink);
+  cdp.emit('Network.requestWillBeSent', {
+    requestId: 'secret-request',
+    request: {
+      url: 'https://x.com/api/reset?access_token=query-secret&account=keep',
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: 'Bearer header-secret',
+        cookie: 'session=cookie-secret',
+      },
+      postData: JSON.stringify({
+        user: 'keep-me',
+        variables: { newPassword: 'browser-encrypted-password', csrfToken: 'csrf-secret' },
+      }),
+    },
+    type: 'XHR',
+  });
+
+  assert.equal(sink.length, 1);
+  assert.doesNotMatch(
+    JSON.stringify(sink[0]),
+    /query-secret|header-secret|cookie-secret|browser-encrypted-password|csrf-secret/,
+  );
+  assert.match(sink[0].url, /access_token=%5BREDACTED%5D/);
+  assert.equal(sink[0].headers.authorization, '[REDACTED]');
+  assert.equal(sink[0].headers.cookie, '[REDACTED]');
+  assert.equal(sink[0].postData.user, 'keep-me');
+  assert.equal(sink[0].postData.variables.newPassword, '[REDACTED]');
+  assert.equal(sink[0].postData.variables.csrfToken, '[REDACTED]');
 });
 
 test('non-data resource types (Image, Stylesheet, Script, Media, Font, etc.) are dropped', async () => {
@@ -279,7 +347,7 @@ test('POST is captured regardless of URL', async () => {
   assert.deepEqual(entries[0].postData, { name: 'alice' });
 });
 
-test('non-JSON postData is preserved as-is', async () => {
+test('non-JSON postData is preserved except structurally named credential fields', async () => {
   const cdp = makeFakeCdp();
   const sink = [];
   await attachCdpNetworkCapture(cdp, sink);
@@ -294,7 +362,7 @@ test('non-JSON postData is preserved as-is', async () => {
     },
   });
 
-  assert.equal(sink[0].postData, 'authenticity_token=abc&name=alice');
+  assert.equal(sink[0].postData, 'authenticity_token=%5BREDACTED%5D&name=alice');
 });
 
 test('Document type sets isNavigation flag', async () => {
@@ -431,6 +499,9 @@ test('loadingFinished clips oversized bodies with a marker', async () => {
   assert.ok(stored.length > 256 * 1024, 'stored must include marker suffix');
   assert.ok(stored.length < 260 * 1024, 'stored must not include the whole 400 KB');
   assert.match(stored, /responseBody clipped at 262144 bytes/);
+  const [captured] = getInterceptedFromSink({intercepted: sink});
+  assert.equal(captured.responseBody_truncated, true);
+  assert.equal(captured.responseBodyFormat, 'text');
 });
 
 test('Static asset requests are dropped even if POST', async () => {
@@ -443,4 +514,109 @@ test('Static asset requests are dropped even if POST', async () => {
     request: { url: 'https://x.com/style.css', method: 'POST', headers: {} },
   });
   assert.equal(sink.length, 0);
+});
+
+test('remembers whether a complete browser answer was JSON or encoded data', async () => {
+  const cdp = makeFakeCdp();
+  cdp._responseBodies = { json: {body:'{"amount":1234}'}, binary:{body:'1234',base64Encoded:true} };
+  const sink=[];
+  await attachCdpNetworkCapture(cdp,sink);
+  for (const id of Object.keys(cdp._responseBodies)) {
+    cdp.emit('Network.requestWillBeSent',{requestId:id,request:{url:'https://x.com/api/'+id,method:'GET',headers:{}}});
+    cdp.emit('Network.loadingFinished',{requestId:id});
+  }
+  await new Promise(resolve=>setImmediate(resolve));
+  const [json,binary]=getInterceptedFromSink({intercepted:sink});
+  assert.deepEqual(json.responseBody,{amount:1234});
+  assert.equal(json.responseBodyFormat,'json');
+  assert.equal(binary.responseBody,'1234');
+  assert.equal(binary.responseBodyFormat,'base64');
+  assert.equal(json.responseBody_truncated,false);
+  assert.equal(binary.responseBody_truncated,false);
+});
+
+
+test('document extra-info correlates direct network hops without retaining credential values', async () => {
+  const cases = [
+    {name:'early', early:true, want:'absent'},
+    {name:'late', want:'absent'},
+    {name:'cookie', headers:{Cookie:'fixture-private'}, want:'present'},
+    {name:'associated cookie sent', associated:[{blockedReasons:[]}], want:'present'},
+    {name:'associated cookie blocked', associated:[{blockedReasons:['SecureOnly']}], want:'absent'},
+    {name:'missing cookie disposition', associated:null, want:'unconfirmed'},
+    {name:'invalid cookie disposition', associated:[{}], want:'unconfirmed'},
+    {name:'auth', headers:{Authorization:'fixture-private'}, want:'present'},
+    {name:'custom', headers:{'X-Unreviewed':'fixture-private'}, want:'unconfirmed'},
+    {name:'missing', skip:true, want:'unconfirmed'},
+    {name:'duplicate', duplicate:true, want:'unconfirmed'},
+    {name:'redirect', redirect:true, want:'unconfirmed'},
+    {name:'service worker', fromServiceWorker:true, want:'unconfirmed'},
+    {name:'disk cache', fromDiskCache:true, want:'unconfirmed'},
+    {name:'revalidated', wireStatus:304, want:'unconfirmed'},
+  ];
+  for (const sample of cases) {
+    const cdp=makeFakeCdp(), sink=[], requestId='test', url='https://public.test/items';
+    await attachCdpNetworkCapture(cdp,sink);
+    const extra=()=>cdp.emit('Network.requestWillBeSentExtraInfo',{
+      requestId, associatedCookies: sample.associated === undefined ? [] : sample.associated, headers:{Host:'public.test',Accept:'text/html',...sample.headers},
+    });
+    const response=()=>cdp.emit('Network.responseReceivedExtraInfo',{requestId,statusCode:sample.wireStatus ?? 200,
+      headers:{'set-cookie':'fixture=fixture-private; Secure'}});
+    if(sample.early){extra();response();}
+    cdp.emit('Network.requestWillBeSent',{requestId,type:'Document',request:{method:'GET',url,headers:{}},
+      ...(sample.redirect ? {redirectResponse:{status:302,headers:{location:url}}} : {})});
+    cdp.emit('Network.responseReceived',{requestId,hasExtraInfo:true,response:{status:200,mimeType:'text/html',
+      fromServiceWorker:sample.fromServiceWorker,fromDiskCache:sample.fromDiskCache}});
+    if(!sample.early){if(!sample.skip)extra();response();}
+    if(sample.duplicate)extra();
+    const [doc]=getInterceptedFromSink({intercepted:sink});
+    assert.equal(doc.documentCredentialHeaders,sample.want,sample.name);
+    assert.ok(doc.responseSetCookie,sample.name);
+    assert.ok(!JSON.stringify(doc).includes('fixture-private'),sample.name);
+  }
+});
+
+test('ordered public HTML retains complete documents within a bounded replay budget', async () => {
+  const cdp = makeFakeCdp();
+  const sink = [];
+  await attachCdpNetworkCapture(cdp, sink, undefined, url => url.startsWith('https://public.test/'));
+  async function capture(body, options = {}) {
+    const requestId = String(sink.length);
+    const url = options.url ?? 'https://public.test/record/' + requestId;
+    cdp.emit('Network.requestWillBeSent', {requestId, type:options.type ?? 'Document',
+      request:{method:'GET', url, headers:{}}});
+    cdp.emit('Network.requestWillBeSentExtraInfo', {requestId, associatedCookies:[],
+      headers:{Host:new URL(url).host, ...options.headers}});
+    cdp.emit('Network.responseReceived', {requestId, hasExtraInfo:true,
+      response:{status:200, mimeType:'text/html', charset:options.charset}});
+    cdp.emit('Network.responseReceivedExtraInfo', {requestId, statusCode:200, headers:{}});
+    cdp._responseBodies ??= {};
+    cdp._responseBodies[requestId] = {body, base64Encoded:options.encoded === true};
+    cdp.emit('Network.loadingFinished', {requestId});
+    await new Promise(resolve => setImmediate(resolve));
+    return sink.at(-1);
+  }
+  const calendar = '<!doctype html><meta charset="UTF-8"><p>Mässa</p>' + ' '.repeat(208_000) + '<p>Slut</p>';
+  const encoded = Buffer.from(calendar).toString('base64');
+  const options = {encoded:true,url:'https://other.test/calendar'};
+  const decoded = await capture(encoded,options);
+  assert.equal(decoded.responseBodyFormat,'text');
+  assert.equal(decoded.responseBody_truncated,false);
+  assert.equal(decoded.responseBody,calendar);
+  for (const settings of [{charset:'windows-1252'}, {headers:{Cookie:'private'}}, {type:'Fetch'}]) {
+    assert.equal((await capture(encoded,{...options,...settings})).responseBodyFormat,'base64');
+  }
+  const invalid = Buffer.from([0xff,0xfe,0xff]).toString('base64');
+  assert.equal((await capture(invalid,{...options,charset:'utf-8'})).responseBodyFormat,'base64');
+  const html = '<!doctype html>' + ' '.repeat(990_000) + '<title>Tail</title>';
+  for (const options of [{url:'https://other.test/record'}, {headers:{Cookie:'private'}}, {type:'Fetch'}]) {
+    assert.equal((await capture(html, options)).responseBody_truncated, true);
+  }
+  assert.equal((await capture('é'.repeat(510_000))).responseBody_truncated, true);
+  for (let i = 0; i < 4; i++) {
+    const doc = await capture(html);
+    assert.equal(doc.responseBody, html);
+    assert.equal(doc.responseBody_truncated, false);
+  }
+  assert.equal((await capture(html)).responseBody_truncated, true);
 });

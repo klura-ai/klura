@@ -8,6 +8,7 @@
 // classification is the LLM's job, the runtime just decides how much raw data
 // fits without blowing budget.
 
+import { captureBodyWasClipped } from './captured-body';
 import type {
   InterceptedRequest,
   NetworkLogOptions,
@@ -19,6 +20,12 @@ import { hashWsFrame } from './ws-pin';
 import { detectComplexEnvelope } from './envelope-advisories';
 import type { EnvelopeAdvisory } from './envelope-advisories';
 import { MAX_TOOL_OUTPUT_CHARS, sliceLargeString } from './response-size';
+import {
+  redactCredentialHeaders,
+  redactCredentialPayload,
+  redactCredentialUrl,
+  redactCredentialValue,
+} from '../gate/credential-secrets';
 
 // Headroom for everything OTHER than responseBody in a {i, full:true} detail
 // response — method/URL/headers/postData JSON overhead. Budget minus this is
@@ -107,6 +114,33 @@ function toSummary(entry: InterceptedRequest, i: number): NetworkLogSummary {
   if (entry.redirectUrl) summary.redirectUrl = entry.redirectUrl;
   if (typeof entry.timestamp === 'number') summary.ts = entry.timestamp;
   return summary;
+}
+
+function redactNetworkEntry(entry: InterceptedRequest): InterceptedRequest {
+  const contentType = Object.entries(entry.headers).find(
+    ([key]) => key.toLowerCase() === 'content-type',
+  )?.[1];
+  return {
+    ...entry,
+    url: redactCredentialUrl(entry.url),
+    headers: redactCredentialHeaders(entry.headers),
+    postData: redactCredentialPayload(entry.postData, contentType),
+    responseBody: redactCredentialValue(entry.responseBody),
+    ...(entry.redirectUrl ? { redirectUrl: redactCredentialUrl(entry.redirectUrl) } : {}),
+  };
+}
+
+function nextPage(
+  page: number,
+  totalPages: number,
+): Pick<NetworkLogResponse, 'has_more' | 'next_page_override' | 'next_page_hint'> {
+  const hasMore = page < totalPages;
+  if (!hasMore) return { has_more: false };
+  return {
+    has_more: true,
+    next_page_override: { page: page + 1 },
+    next_page_hint: 'Call get_network_log again with the same arguments, changing only page.',
+  };
 }
 
 function resolvePageSize(
@@ -221,11 +255,11 @@ function toDetailLite(entry: InterceptedRequest, i: number): InterceptedRequest 
     defaultMaxLength: DETAIL_LITE_RESPONSE_BODY_CAP,
     hintFetchNext: (end, remaining) =>
       `preview clipped at char ${end} of ${bodyStr.length}; ${remaining} chars remaining. ` +
-      `fetch the full body with {i: ${i}, full: true, body_offset: ${end}} or pivot to ` +
+      `read more of the saved body with {i: ${i}, full: true, body_offset: ${end}} or pivot to ` +
       `find_in_page for targeted extraction.`,
   });
   if (!sliced.truncated) {
-    return { ...entry, i, responseBody: sliced.slice };
+    return { ...entry, i, responseBody: sliced.slice, ...captureLimitHint(entry) };
   }
   return {
     ...entry,
@@ -235,7 +269,7 @@ function toDetailLite(entry: InterceptedRequest, i: number): InterceptedRequest 
     responseBody_total_chars: sliced.total_chars,
     responseBody_slice_start: sliced.slice_start,
     responseBody_slice_end: sliced.slice_end,
-    responseBody_hint: sliced.hint,
+    ...captureLimitHint(entry, sliced.hint),
   };
 }
 
@@ -295,7 +329,7 @@ function sliceDetailResponseBody(
     },
   });
   if (!sliced.truncated) {
-    return { ...entry, responseBody: sliced.slice };
+    return { ...entry, responseBody: sliced.slice, ...captureLimitHint(entry) };
   }
   return {
     ...entry,
@@ -304,12 +338,28 @@ function sliceDetailResponseBody(
     responseBody_total_chars: sliced.total_chars,
     responseBody_slice_start: sliced.slice_start,
     responseBody_slice_end: sliced.slice_end,
-    responseBody_hint: sliced.hint,
+    ...captureLimitHint(entry, sliced.hint),
   };
 }
 
+function captureLimitHint(
+  entry: InterceptedRequest,
+  sliceHint?: string,
+): Pick<InterceptedRequest, 'responseBody_hint' | 'responseBody_capture_truncated'> {
+  if (captureBodyWasClipped(entry)) {
+    const notice =
+      'Only a prefix of this response was recorded. Offsets can read the saved prefix only. Use another complete observation for a read example.';
+    return {
+      responseBody_capture_truncated: true,
+      responseBody_hint: sliceHint ? notice + ' ' + sliceHint : notice,
+    };
+  }
+  return sliceHint ? { responseBody_hint: sliceHint } : {};
+}
+
 function summarizeWsFrame(frame: WebSocketFrame, i: number): WsFrameSummary {
-  const payload = typeof frame.payload === 'string' ? frame.payload : '';
+  const payload =
+    typeof frame.payload === 'string' ? String(redactCredentialValue(frame.payload)) : '';
   const base: Omit<WsFrameSummary, 'payload'> = {
     i,
     ws_hash: hashWsFrame(frame),
@@ -419,12 +469,13 @@ interface TryGeneratorStatsLite {
 }
 
 export function shapeNetworkLog(
-  raw: InterceptedRequest[],
+  captured: InterceptedRequest[],
   opts: NetworkLogOptions = {},
   rawWs: ReadonlyArray<WebSocketFrame> = [],
   tryGeneratorStats: TryGeneratorStatsLite | null = null,
   sessionRoundCount?: number,
 ): NetworkLogResponse {
+  const raw = captured.map(redactNetworkEntry);
   const total = raw.length;
   const wsFramesTotal = rawWs.length;
 
@@ -449,7 +500,11 @@ export function shapeNetworkLog(
     }
     return {
       requests: [],
-      wsFrame: frame,
+      wsFrame: {
+        ...frame,
+        url: redactCredentialUrl(frame.url),
+        payload: String(redactCredentialValue(frame.payload)),
+      },
       wsFramesTotal,
       total,
       total_filtered: 0,
@@ -481,8 +536,14 @@ export function shapeNetworkLog(
         warning: `no entry at index ${opts.i} (total: ${total})`,
       };
     }
+    const detail = sliceDetailResponseBody(entry, opts.body_offset, opts.body_length);
+    const end = detail.responseBody_slice_end;
+    const totalChars = detail.responseBody_total_chars;
     return {
-      requests: sliceDetailResponseBody(entry, opts.body_offset, opts.body_length),
+      requests: detail,
+      ...(end !== undefined && totalChars !== undefined && end < totalChars
+        ? { next_body_override: { body_offset: end } }
+        : {}),
       total,
       total_filtered: 1,
       returned: 1,
@@ -613,9 +674,7 @@ export function shapeNetworkLog(
       const pageEntries = pages[pageLite - 1] ?? [];
       const warnings: string[] = [];
       if (totalPagesDetailLite > 1) {
-        warnings.push(
-          `narrowed set paginated into ${totalPagesDetailLite} detail-lite pages; call again with {page: N} to walk the rest`,
-        );
+        warnings.push(`narrowed set paginated into ${totalPagesDetailLite} detail-lite pages`);
       }
       if (skippedGiants.length > 0) {
         warnings.push(
@@ -645,7 +704,7 @@ export function shapeNetworkLog(
         page: pageLite,
         page_size: pageEntries.length,
         total_pages: totalPagesDetailLite,
-        has_more: pageLite < totalPagesDetailLite,
+        ...nextPage(pageLite, totalPagesDetailLite),
         requests: pageEntries,
         returned: pageEntries.length,
         mode: 'detail-lite',
@@ -669,7 +728,6 @@ export function shapeNetworkLog(
   const page = requestedPage < 1 ? 1 : requestedPage;
   const pageStart = (page - 1) * pageSize;
   const pageSlice = indexed.slice(pageStart, pageStart + pageSize);
-  const hasMore = page < totalPages;
 
   const warnings: string[] = [];
   if (clampWarning) warnings.push(clampWarning);
@@ -692,7 +750,7 @@ export function shapeNetworkLog(
     page,
     page_size: pageSize,
     total_pages: totalPages,
-    has_more: hasMore,
+    ...nextPage(page, totalPages),
     ...wsFramesEnvelope,
     ...(warnings.length ? { warning: warnings.join('; ') } : {}),
     ...(advisory ? { _advisory: advisory } : {}),

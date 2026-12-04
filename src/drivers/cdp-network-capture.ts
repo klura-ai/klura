@@ -18,8 +18,16 @@
 // view, and seeing 200 CSS/font/image requests per page swamps the interesting
 // traffic.
 
+import { load } from 'cheerio';
+import { documentRequestHeaders } from './document-request-headers';
 import type { InterceptedRequest, LoadedScript } from './types/network';
 import type { Session } from './types/session';
+import {
+  redactCredentialHeaders,
+  redactCredentialPayload,
+  redactCredentialUrl,
+  redactCredentialValue,
+} from '../gate/credential-secrets';
 
 // CDPSession is Playwright's type — we import it structurally to stay
 // driver-agnostic. The fields we touch are on() for event subscription and
@@ -35,9 +43,12 @@ interface CDPLike {
  * pages with large HTML / JSON responses. 256 KB is generous enough that
  * realistic graphql / REST responses land verbatim; the cap mainly exists to
  * stop a rogue full-page HTML dump or a streaming endpoint from eating
- * gigabytes of RAM in a single session.
+ * gigabytes of RAM in a single session. An ordered anonymous document can use
+ * the installed reader's larger limit within a separate capture budget.
  */
 const RESPONSE_BODY_CAP_CHARS = 256 * 1024;
+// The generated document reader permits responses of up to one million bytes.
+const ORDERED_DOCUMENT_MAX_BYTES = 1_000_000;
 
 const STATIC_EXTENSIONS = new Set([
   '.css',
@@ -95,6 +106,7 @@ interface CdpResponseHeaders {
 interface RequestWillBeSentParams {
   requestId: string;
   request: CdpRequest;
+  initiator?: { stack?: { callFrames?: Array<{ url?: string }> } };
   type?: string;
   /** Seconds since Unix epoch. */
   wallTime?: number;
@@ -105,9 +117,15 @@ interface RequestWillBeSentParams {
 }
 
 interface ResponseReceivedParams {
+  hasExtraInfo?: boolean;
   requestId: string;
   response: {
     status: number;
+    mimeType?: string;
+    charset?: string;
+    fromDiskCache?: boolean;
+    fromServiceWorker?: boolean;
+    fromPrefetchCache?: boolean;
     headers?: CdpResponseHeaders;
   };
 }
@@ -136,6 +154,38 @@ interface GetResponseBodyResult {
 
 interface RawIntercepted extends InterceptedRequest {
   headers: Record<string, string>;
+  documentCharset?: string;
+}
+
+// Chrome can base64-wrap an ordinary HTML navigation. Convert only bounded,
+// anonymous UTF-8 documents before applying the existing redaction and caps.
+function decodedPublicHtml(entry: RawIntercepted, body: string): string | undefined {
+  if (
+    !entry.isNavigation ||
+    entry.method !== 'GET' ||
+    entry.status !== 200 ||
+    entry.postData !== null ||
+    entry.documentCredentialHeaders !== 'absent' ||
+    entry.responseMimeType !== 'text/html' ||
+    body.length > 4 * Math.ceil(ORDERED_DOCUMENT_MAX_BYTES / 3)
+  )
+    return;
+  const bytes = Buffer.from(body, 'base64');
+  if (bytes.length > ORDERED_DOCUMENT_MAX_BYTES || bytes.toString('base64') !== body) return;
+  let charset = entry.documentCharset;
+  if (!charset && bytes.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))) charset = 'utf-8';
+  if (!charset) {
+    const head = load(bytes.toString('latin1', 0, 1024));
+    charset = head('head meta[charset], head meta[http-equiv="content-type" i]')
+      .first()
+      .attr('charset');
+  }
+  if (!charset || !/^utf-?8$/i.test(charset.trim())) return;
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return;
+  }
 }
 
 /**
@@ -152,7 +202,10 @@ export async function attachCdpNetworkCapture(
   cdp: CDPLike,
   sink: RawIntercepted[],
   loadedScripts?: LoadedScript[],
+  isOrderedPage?: (url: string) => boolean,
 ): Promise<void> {
+  // Count the entire extended document, including when several finish together.
+  let remainingDocumentBytes = 4 * ORDERED_DOCUMENT_MAX_BYTES;
   await cdp.send('Network.enable');
 
   // CDP's Network.responseReceived doesn't carry the URL in a form convenient
@@ -171,6 +224,16 @@ export async function attachCdpNetworkCapture(
   // event ledger so source-discovery tools still see every external bundle,
   // including extensionless module URLs and resources loaded after navigation.
   const scriptByReqId = new Map<string, LoadedScript>();
+
+  const documentHeaders = documentRequestHeaders();
+  cdp.on('Network.requestWillBeSentExtraInfo', (raw) => {
+    const { requestId, headers, associatedCookies } = raw as {
+      requestId: string;
+      headers?: Record<string, string>;
+      associatedCookies?: unknown;
+    };
+    documentHeaders.request(requestId, headers, associatedCookies);
+  });
 
   cdp.on('Network.requestWillBeSent', (raw) => {
     const params = raw as RequestWillBeSentParams;
@@ -202,7 +265,7 @@ export async function attachCdpNetworkCapture(
         const loc =
           params.redirectResponse.headers?.['location'] ??
           params.redirectResponse.headers?.['Location'];
-        if (loc) prev.redirectUrl = loc;
+        if (loc) prev.redirectUrl = redactCredentialUrl(loc);
         // Set-Cookie on a 3xx redirect arrives via Network.responseReceivedExtraInfo
         // (CDP omits it from regular response.headers for security policy).
         // The extraInfo handler below populates setCookieNames against this
@@ -226,10 +289,14 @@ export async function attachCdpNetworkCapture(
     // requestWillBeSent) drop here as a backstop on top of isStaticAsset.
     if (params.type && !KEEP_RESOURCE_TYPES.has(params.type)) return;
 
+    const requestHeaders = request.headers ?? {};
+    const contentType = Object.entries(requestHeaders).find(
+      ([key]) => key.toLowerCase() === 'content-type',
+    )?.[1];
     const entry: RawIntercepted = {
       method: request.method,
-      url: request.url,
-      headers: request.headers ?? {},
+      url: redactCredentialUrl(request.url),
+      headers: redactCredentialHeaders(requestHeaders),
       postData: null,
       status: null,
       responseBody: null,
@@ -238,12 +305,24 @@ export async function attachCdpNetworkCapture(
     // CDP resource type 'Document' = top-level navigation. Flag so T1 form-POST
     // recognition can treat this as an HTML form submission, not a JSON API
     // call.
-    if (params.type === 'Document') entry.isNavigation = true;
+    if (params.type === 'Document') {
+      entry.isNavigation = true;
+      documentHeaders.start(params.requestId, entry, Boolean(params.redirectResponse));
+    }
+    if ((params.type === 'XHR' || params.type === 'Fetch') && !params.redirectResponse) {
+      const label = params.initiator?.stack?.callFrames?.find((frame) =>
+        /^klura-verify-[a-f0-9-]{36}\.js$/.test(frame.url ?? ''),
+      )?.url;
+      if (label) entry.diagnosticScriptLabel = label;
+    }
     if (request.postData) {
       try {
-        entry.postData = JSON.parse(request.postData) as unknown;
+        entry.postData = redactCredentialPayload(
+          JSON.parse(request.postData) as unknown,
+          contentType,
+        );
       } catch {
-        entry.postData = request.postData;
+        entry.postData = redactCredentialPayload(request.postData, contentType);
       }
     }
     sink.push(entry);
@@ -258,9 +337,33 @@ export async function attachCdpNetworkCapture(
     const entry = byReqId.get(params.requestId);
     if (!entry) return;
     entry.status = params.response.status;
+    if (entry.isNavigation) {
+      const response = params.response;
+      documentHeaders.response(
+        params.requestId,
+        entry.method === 'GET' &&
+          params.hasExtraInfo === true &&
+          response.status === 200 &&
+          !response.fromDiskCache &&
+          !response.fromServiceWorker &&
+          !response.fromPrefetchCache,
+      );
+    }
+    const mimeType = params.response.mimeType?.split(';', 1)[0]?.trim().toLowerCase();
+    if (mimeType) entry.responseMimeType = mimeType;
+    if (entry.isNavigation && mimeType === 'text/html') {
+      const contentType = Object.entries(params.response.headers ?? {}).find(
+        ([name]) => name.toLowerCase() === 'content-type',
+      )?.[1];
+      entry.documentCharset =
+        params.response.charset?.trim() ||
+        /(?:^|;)\s*charset\s*=\s*["']?([^;\s"']+)/i.exec(
+          contentType ?? params.response.mimeType ?? '',
+        )?.[1];
+    }
     if (params.response.status >= 300 && params.response.status < 400) {
       const loc = params.response.headers?.['location'] ?? params.response.headers?.['Location'];
-      if (loc) entry.redirectUrl = loc;
+      if (loc) entry.redirectUrl = redactCredentialUrl(loc);
     }
     // Set-Cookie isn't on params.response.headers — CDP delivers it via
     // Network.responseReceivedExtraInfo (security carve-out). See the
@@ -283,6 +386,7 @@ export async function attachCdpNetworkCapture(
   // fails when the agent tries to save the login capability itself.
   cdp.on('Network.responseReceivedExtraInfo', (raw) => {
     const params = raw as ResponseReceivedExtraInfoParams;
+    documentHeaders.wireResponse(params.requestId, params.statusCode, params.headers);
     const setCookie = params.headers?.['set-cookie'] ?? params.headers?.['Set-Cookie'];
     if (typeof setCookie !== 'string' || setCookie.length === 0) return;
     const names: string[] = [];
@@ -330,24 +434,58 @@ export async function attachCdpNetworkCapture(
     cdp
       .send('Network.getResponseBody', { requestId: params.requestId })
       .then((result) => {
-        const { body } = result as GetResponseBodyResult;
-        if (!body) return;
+        const wire = result as GetResponseBodyResult;
+        if (!wire.body) return;
+        const decodedHtml = wire.base64Encoded ? decodedPublicHtml(entry, wire.body) : undefined;
+        const body = decodedHtml ?? wire.body;
         // Store the parsed JSON when possible (structured access for downstream
         // consumers that classify by shape), fall back to the raw string
         // otherwise (HTML, form responses, plaintext) so diagnostic dumps and
-        // text_contains searches can still grep it. Cap at
-        // RESPONSE_BODY_CAP_CHARS to bound memory; over-cap bodies are clipped
-        // with a marker.
+        // text_contains searches can still grep it.
         let stored: unknown;
-        try {
-          stored = JSON.parse(body);
-        } catch {
+        if (decodedHtml !== undefined) {
+          stored = decodedHtml;
+          entry.responseBodyFormat = 'text';
+        } else if (wire.base64Encoded) {
           stored = body;
+          entry.responseBodyFormat = 'base64';
+        } else {
+          try {
+            stored = JSON.parse(body);
+            entry.responseBodyFormat = 'json';
+          } catch {
+            stored = body;
+            entry.responseBodyFormat = 'text';
+          }
         }
+        stored = redactCredentialValue(stored);
+        entry.responseBody_truncated = false;
         if (typeof stored === 'string' && stored.length > RESPONSE_BODY_CAP_CHARS) {
-          stored =
-            stored.slice(0, RESPONSE_BODY_CAP_CHARS) +
-            `\n…[responseBody clipped at ${RESPONSE_BODY_CAP_CHARS} bytes; original was ${body.length}]`;
+          const orderedHtml =
+            entry.isNavigation &&
+            entry.method === 'GET' &&
+            entry.postData === null &&
+            entry.documentCredentialHeaders === 'absent' &&
+            entry.status === 200 &&
+            entry.responseMimeType === 'text/html' &&
+            entry.responseBodyFormat === 'text' &&
+            body.length <= ORDERED_DOCUMENT_MAX_BYTES &&
+            isOrderedPage?.(entry.url);
+          const bytes = orderedHtml
+            ? Math.max(Buffer.byteLength(body), Buffer.byteLength(stored))
+            : 0;
+          if (
+            orderedHtml &&
+            bytes <= ORDERED_DOCUMENT_MAX_BYTES &&
+            bytes <= remainingDocumentBytes
+          ) {
+            remainingDocumentBytes -= bytes;
+          } else {
+            entry.responseBody_truncated = true;
+            stored =
+              stored.slice(0, RESPONSE_BODY_CAP_CHARS) +
+              `\n…[responseBody clipped at ${RESPONSE_BODY_CAP_CHARS} bytes; original was ${body.length}]`;
+          }
         }
         entry.responseBody = stored;
       })
@@ -377,8 +515,18 @@ export function getInterceptedFromSink(session: Session): InterceptedRequest[] {
       postData: raw.postData,
       status: raw.status,
       responseBody: raw.responseBody,
+      ...(raw.responseMimeType ? { responseMimeType: raw.responseMimeType } : {}),
+      ...(raw.responseBodyFormat ? { responseBodyFormat: raw.responseBodyFormat } : {}),
+      ...(typeof raw.responseBody_truncated === 'boolean'
+        ? { responseBody_truncated: raw.responseBody_truncated }
+        : {}),
       ...(typeof raw.timestamp === 'number' ? { timestamp: raw.timestamp } : {}),
       ...(raw.isNavigation ? { isNavigation: true } : {}),
+      ...(raw.documentCredentialHeaders
+        ? { documentCredentialHeaders: raw.documentCredentialHeaders }
+        : {}),
+      ...(raw.responseSetCookie ? { responseSetCookie: true } : {}),
+      ...(raw.diagnosticScriptLabel ? { diagnosticScriptLabel: raw.diagnosticScriptLabel } : {}),
       ...(raw.redirectUrl ? { redirectUrl: raw.redirectUrl } : {}),
       ...(raw.setCookieNames && raw.setCookieNames.length > 0
         ? { setCookieNames: raw.setCookieNames }

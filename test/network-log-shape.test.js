@@ -5,7 +5,29 @@
 import test from 'node:test';
 import assert from 'node:assert';
 import { randomBytes } from 'node:crypto';
+import { addCapturedJsonFields } from '../dist/response/captured-json-fields.js';
 import { shapeNetworkLog } from '../dist/response/network-log-shape.js';
+import { TOOL_REGISTRY } from '../dist/index.js';
+
+test('indexed HTTP body continuation uses advertised arguments and recovers every UTF-16 code unit', () => {
+  const { properties } = TOOL_REGISTRY.find(tool => tool.name === 'get_network_log').inputSchema;
+  assert.equal(properties.body_offset.minimum, 0);
+  assert.equal(properties.body_length.minimum, 1);
+  const body = 'vår🌿日本🌍';
+  const capture = [fakeEntry({ responseBody: body })];
+  const input = { i: 0, full: true, body_length: 2 };
+  let text = '';
+  let page = shapeNetworkLog(capture, input);
+  while (page.next_body_override) {
+    text += page.requests.responseBody;
+    assert.deepEqual(page.next_body_override, { body_offset: text.length });
+    assert.ok(text.length < body.length);
+    page = shapeNetworkLog(capture, { ...input, ...page.next_body_override });
+  }
+  assert.equal(text + page.requests.responseBody, body);
+  assert.equal(page.next_body_override, undefined);
+  assert.equal(shapeNetworkLog(capture, { i: 3, full: true }).next_body_override, undefined);
+});
 
 function fakeEntry(overrides = {}) {
   return {
@@ -59,9 +81,15 @@ test('default summary shape — i, method, url, status, sizes, contentType, no h
 
 test('case-insensitive content-type extraction with charset stripping', () => {
   const variants = [
-    { headers: { 'Content-Type': 'application/json; charset=utf-8' }, expected: 'application/json' },
+    {
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      expected: 'application/json',
+    },
     { headers: { 'CONTENT-TYPE': 'text/html' }, expected: 'text/html' },
-    { headers: { 'content-type': 'multipart/form-data; boundary=---xyz' }, expected: 'multipart/form-data' },
+    {
+      headers: { 'content-type': 'multipart/form-data; boundary=---xyz' },
+      expected: 'multipart/form-data',
+    },
   ];
   for (const { headers, expected } of variants) {
     const r = shapeNetworkLog([fakeEntry({ headers })]);
@@ -84,6 +112,32 @@ test('detail by index returns single raw entry verbatim', () => {
   assert.strictEqual(r.requests.url, 'https://example.com/api/5');
   // Headers preserved verbatim — even unusual names
   assert.strictEqual(r.requests.headers['x-weird-header'], 'val-5');
+});
+
+test('detail responses redact credential fields and headers before reaching the agent', () => {
+  const secret = 'encrypted-password-payload';
+  const r = shapeNetworkLog(
+    [
+      fakeEntry({
+        url: 'https://example.com/reset?token=url-secret&mode=account',
+        headers: {
+          'content-type': 'application/json',
+          authorization: 'Bearer header-secret',
+          cookie: 'session=cookie-secret',
+        },
+        postData: { user: 'keep', password: secret, csrfToken: 'csrf-secret' },
+        responseBody: JSON.stringify({ ok: true, newPassword: secret, displayName: 'keep' }),
+      }),
+    ],
+    { i: 0, full: true },
+  );
+  const serialized = JSON.stringify(r);
+  for (const value of [secret, 'url-secret', 'header-secret', 'cookie-secret', 'csrf-secret']) {
+    assert.doesNotMatch(serialized, new RegExp(value));
+  }
+  assert.match(serialized, /\[REDACTED\]/);
+  assert.match(serialized, /"user":"keep"/);
+  assert.equal(JSON.parse(r.requests.responseBody).displayName, 'keep');
 });
 
 test('detail by index out of range returns empty + warning', () => {
@@ -166,7 +220,40 @@ test('summary pagination — page 2 + page 3 + beyond', () => {
   const p10 = shapeNetworkLog(raw, { page: 10 });
   assert.strictEqual(p10.returned, 0);
   assert.strictEqual(p10.has_more, false);
+  assert.equal('next_page_override' in p10, false);
   assert.match(p10.warning, /beyond total_pages/);
+});
+
+test('next page overrides preserve the original filter, page size and detail mode', () => {
+  const captured = Array.from({ length: 14 }, (_, i) =>
+    fakeEntry({
+      url: i % 2 === 0 ? 'https://example.com/catalog' : 'https://example.com/unrelated',
+      headers: { 'x-padding': 'x'.repeat(6000) },
+      responseBody: 'filter marker',
+    }),
+  );
+  const filters = { url_contains: '/catalog', text_contains: 'filter marker', last: 5 };
+  for (const [mode, input] of [
+    ['summary', { ...filters, page_size: 2 }],
+    ['detail-list', { ...filters, page_size: 2, full: true }],
+    ['detail-lite', filters],
+  ]) {
+    const seen = [];
+    let page = shapeNetworkLog(captured, input);
+    assert.equal(page.mode, mode);
+    assert.equal(page.has_more, true);
+    while (true) {
+      seen.push(...page.requests.map(entry => entry.i));
+      if (!page.has_more) break;
+      assert.deepEqual(page.next_page_override, { page: page.page + 1 });
+      assert.match(page.next_page_hint, /same arguments/);
+      page = shapeNetworkLog(captured, { ...input, ...page.next_page_override });
+      assert.equal(page.mode, mode);
+    }
+    assert.deepEqual(seen, [4, 6, 8, 10, 12]);
+    assert.equal('next_page_override' in page, false);
+    assert.equal('next_page_hint' in page, false);
+  }
 });
 
 test('summary pagination + url_contains — paginates the filtered set', () => {
@@ -188,6 +275,11 @@ test('page_size clamping — too big clamps with warning', () => {
   assert.strictEqual(r.page_size, 200);
   assert.match(r.warning, /clamped from 500 to 200/);
   assert.strictEqual(r.returned, 200);
+  assert.deepEqual(r.next_page_override, { page: 2 });
+  const end = shapeNetworkLog(raw, { page_size: 500, ...r.next_page_override });
+  assert.equal(end.requests[0].i, 200);
+  assert.equal(end.returned, 100);
+  assert.equal('next_page_override' in end, false);
 });
 
 test('page_size 0 or negative falls back to default with no warning', () => {
@@ -288,21 +380,25 @@ test('summary never leaks header names — adversarial regression', () => {
 });
 
 test('entry with no headers still produces valid summary (no contentType)', () => {
-  const raw = [{
-    method: 'POST',
-    url: 'https://example.com/api',
-    headers: {},
-    postData: { x: 1 },
-    status: 200,
-    responseBody: null,
-  }];
+  const raw = [
+    {
+      method: 'POST',
+      url: 'https://example.com/api',
+      headers: {},
+      postData: { x: 1 },
+      status: 200,
+      responseBody: null,
+    },
+  ];
   const r = shapeNetworkLog(raw);
   assert.strictEqual(r.requests[0].contentType, undefined);
   assert.strictEqual(r.requests[0].method, 'POST');
 });
 
 test('isNavigation and redirectUrl flow through to summary', () => {
-  const raw = [fakeEntry({ isNavigation: true, redirectUrl: 'https://example.com/done', status: 302 })];
+  const raw = [
+    fakeEntry({ isNavigation: true, redirectUrl: 'https://example.com/done', status: 302 }),
+  ];
   const r = shapeNetworkLog(raw);
   assert.strictEqual(r.requests[0].isNavigation, true);
   assert.strictEqual(r.requests[0].redirectUrl, 'https://example.com/done');
@@ -493,6 +589,25 @@ test('detail-lite: large responseBody clipped with truncation markers', () => {
     'expected responseBody_hint pointing at the next chunk',
   );
   assert.strictEqual(entry.responseBody.length, 512);
+});
+
+test('a capture limit remains visible on the first preview and the last available slice', () => {
+  const body = 'a'.repeat(1200);
+  for (const entry of [
+    fakeEntry({ responseBody: body, responseBody_truncated: true }),
+    fakeEntry({ responseBody: body + '\n…[responseBody clipped at 1200 bytes; original was 1400]' }),
+  ]) {
+    const preview = shapeNetworkLog([entry], { url_contains: entry.url });
+    const tail = shapeNetworkLog([entry], { i: 0, full: true, body_offset: 1100, body_length: 500 });
+    assert.match(preview.requests[0].responseBody_hint, /Only a prefix.*recorded/);
+    assert.equal(preview.requests[0].responseBody_capture_truncated, true);
+    assert.match(tail.requests.responseBody_hint, /Only a prefix.*recorded/);
+    assert.equal(tail.requests.responseBody_capture_truncated, true);
+    assert.equal(tail.next_body_override, undefined);
+  }
+  const normal = shapeNetworkLog([fakeEntry({ responseBody: body })], { i: 0, full: true, body_length: 100 });
+  assert.doesNotMatch(normal.requests.responseBody_hint, /Only a prefix/);
+  assert.equal(normal.requests.responseBody_capture_truncated, undefined);
 });
 
 test('detail-lite: small responseBody not marked truncated', () => {
@@ -715,9 +830,7 @@ test('text_contains filter also matches ws frame payloads', () => {
 });
 
 test('unfiltered wsFrames capped at 30 with warning', () => {
-  const ws = Array.from({ length: 50 }, (_, i) =>
-    fakeWsFrame({ payload: `frame-${i}` }),
-  );
+  const ws = Array.from({ length: 50 }, (_, i) => fakeWsFrame({ payload: `frame-${i}` }));
   const r = shapeNetworkLog([], {}, ws);
   assert.strictEqual(r.wsFramesTotal, 50);
   assert.strictEqual(r.wsFrames.length, 30);
@@ -728,9 +841,7 @@ test('unfiltered wsFrames capped at 30 with warning', () => {
 });
 
 test('text_contains bypasses the 30-frame cap', () => {
-  const ws = Array.from({ length: 50 }, (_, i) =>
-    fakeWsFrame({ payload: `has-target-${i}` }),
-  );
+  const ws = Array.from({ length: 50 }, (_, i) => fakeWsFrame({ payload: `has-target-${i}` }));
   const r = shapeNetworkLog([], { text_contains: 'has-target' }, ws);
   assert.strictEqual(r.wsFramesFiltered, 50);
   assert.strictEqual(r.wsFrames.length, 50);
@@ -738,10 +849,7 @@ test('text_contains bypasses the 30-frame cap', () => {
 
 test('{ws_i, full: true} returns the untrimmed frame', () => {
   const longPayload = 'q'.repeat(2000);
-  const ws = [
-    fakeWsFrame({ payload: 'short' }),
-    fakeWsFrame({ payload: longPayload }),
-  ];
+  const ws = [fakeWsFrame({ payload: 'short' }), fakeWsFrame({ payload: longPayload })];
   const r = shapeNetworkLog([], { ws_i: 1, full: true }, ws);
   assert.strictEqual(r.mode, 'detail');
   assert.strictEqual(r.wsFrame.payload, longPayload);
@@ -778,9 +886,7 @@ function binaryWsFrameWithLiteral(literal, overrides = {}) {
 }
 
 test('_advisory: plain JSON over WS does not fire any detector', () => {
-  const ws = [
-    fakeWsFrame({ payload: '{"type":"publish","text":"klura-test-literal"}' }),
-  ];
+  const ws = [fakeWsFrame({ payload: '{"type":"publish","text":"klura-test-literal"}' })];
   const r = shapeNetworkLog([], { text_contains: 'klura-test-literal' }, ws);
   assert.strictEqual(r._advisory, undefined);
 });
@@ -817,9 +923,7 @@ test('_advisory: binary WS write carrying the literal fires binary_ws_frame', ()
 });
 
 test('_advisory: binary WS write where literal NOT in payload does not fire (anchored to filter)', () => {
-  const ws = [
-    binaryWsFrameWithLiteral('something-else-entirely'),
-  ];
+  const ws = [binaryWsFrameWithLiteral('something-else-entirely')];
   const r = shapeNetworkLog([], { text_contains: 'klura-test-literal' }, ws);
   assert.strictEqual(r._advisory, undefined);
 });
@@ -872,13 +976,7 @@ test('_advisory: round count is stamped onto evidence when provided', () => {
 test('_advisory: low round count still emits the advisory kind', () => {
   const ws = [binaryWsFrameWithLiteral('klura-test-literal')];
   const stats = { total: 0, with_verify_against: 0, ok_true: 0, verified_ok: 0 };
-  const r = shapeNetworkLog(
-    [],
-    { text_contains: 'klura-test-literal' },
-    ws,
-    stats,
-    8,
-  );
+  const r = shapeNetworkLog([], { text_contains: 'klura-test-literal' }, ws, stats, 8);
   assert.strictEqual(r._advisory.kind, 'binary_ws_frame');
 });
 
@@ -901,7 +999,8 @@ test('_advisory: multipart with binary part fires multipart_binary_body_observed
     '------WebKitFormBoundaryAbc\r\n' +
     'Content-Disposition: form-data; name="file"; filename="x.png"\r\n' +
     'Content-Type: image/png\r\n\r\n' +
-    binaryPart + '\r\n' +
+    binaryPart +
+    '\r\n' +
     '------WebKitFormBoundaryAbc--\r\n';
   const raw = [
     fakeEntry({
@@ -960,8 +1059,37 @@ test('_advisory: literal in plain (non-escaped) JSON does not fire escaped envel
 
 test('_advisory: protobuf binary HTTP body fires binary_http_body_observed', () => {
   const binaryBody = String.fromCharCode(
-    0x0a, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x10, 0x01, 0x18, 0xff, 0xff, 0x03,
-    0x22, 0x10, 0x00, 0x01, 0x02, 0x03, 0xfe, 0xfd, 0xfc, 0xfb, 0xfa, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86,
+    0x0a,
+    0x05,
+    0x68,
+    0x65,
+    0x6c,
+    0x6c,
+    0x6f,
+    0x10,
+    0x01,
+    0x18,
+    0xff,
+    0xff,
+    0x03,
+    0x22,
+    0x10,
+    0x00,
+    0x01,
+    0x02,
+    0x03,
+    0xfe,
+    0xfd,
+    0xfc,
+    0xfb,
+    0xfa,
+    0x80,
+    0x81,
+    0x82,
+    0x83,
+    0x84,
+    0x85,
+    0x86,
   );
   const raw = [
     fakeEntry({
@@ -1073,8 +1201,7 @@ function leadingHeaderFrameWithLiteral(literal, overrides = {}) {
   // 0.15 threshold, so only arm 2 fires.
   const header = String.fromCharCode(0x32, 0xfd, 0x09, 0x00);
   const topic = '/ls_req' + String.fromCharCode(0x00) + 'topic_inbox_v1_long_printable_path';
-  const jsonBody =
-    `{"epoch_id":"123456","otid":"7891011","tasks":[{"label":"send","text":"${literal}","trace_id":"abc-def","ts":1700000000}]}`;
+  const jsonBody = `{"epoch_id":"123456","otid":"7891011","tasks":[{"label":"send","text":"${literal}","trace_id":"abc-def","ts":1700000000}]}`;
   return fakeWsFrame({
     payload: header + topic + jsonBody,
     direction: 'sent',
@@ -1146,4 +1273,34 @@ test('_advisory: high-ratio binary frame still surfaces signature high_non_print
   const r = shapeNetworkLog([], { text_contains: 'klura-test-literal' }, ws);
   assert.ok(r._advisory);
   assert.strictEqual(r._advisory.evidence.signature, 'high_non_printable_ratio');
+});
+
+test('an indexed JSON read exposes bounded field names from one captured record', () => {
+  const record = { padding:'x'.repeat(4000), schedule:{ kickoff:'private example value' },
+    rounds:[{number:1}], authorization:{hidden:true}, ['__proto__']:{bad:true} };
+  const entry = fakeEntry({method:'GET',responseBody:[record],responseBodyFormat:'json'});
+  const options = {i:0,full:true,body_length:600};
+  function inspect(input, args=options) {
+    const reply = shapeNetworkLog([input],args);
+    const original = JSON.stringify(reply.requests);
+    addCapturedJsonFields(reply,input);
+    assert.equal(JSON.stringify(reply.requests),original);
+    return reply;
+  }
+  const page = inspect(entry);
+  assert.deepEqual(page.response_body_sampled_fields,{at:'/0',keys:['padding','schedule','rounds'],
+    child_keys:{schedule:['kickoff'],'rounds/0':['number']}});
+  assert.deepEqual(page.next_body_override,{body_offset:600});
+  assert.equal(inspect({...entry,responseBody:record}).response_body_sampled_fields.at,'');
+  for (const input of [{...entry,status:503},{...entry,method:'POST'},
+    {...entry,responseBody_truncated:true},{...entry,responseBodyFormat:'base64'},
+    {...entry,responseBody:[]},{...entry,responseBody:[{}]}]) {
+    assert.equal(inspect(input).response_body_sampled_fields,undefined);
+  }
+  for (const args of [{}, {...options,body_offset:600},{...options,body_length:1}])
+    assert.equal(inspect(entry,args).response_body_sampled_fields,undefined);
+  const wide = Object.fromEntries(Array.from({length:60},(_,i)=>['field'+i,record]));
+  const bounded = inspect({...entry,responseBody:[wide]}).response_body_sampled_fields;
+  assert.ok(bounded.keys.length <= 40);
+  assert.ok(JSON.stringify(bounded).length <= 2000);
 });

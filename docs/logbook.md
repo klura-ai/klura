@@ -193,7 +193,7 @@ The map graph's `GraphConfig` turns these knobs on:
 
 The `re_persistence_gate` blocks `end_drive` when the threshold fires AND the session persisted nothing — no `record_observed_capability`, no `save_verified_expression`, no `add_discovery_note`, no `add_resume_pointer`. Escape: persist at least one record, or retry with the server-minted `acknowledge_no_progress` token from the rejection.
 
-For the full schema, the `platform_map` teaser shape on `start_session`, and worked examples, see [klura://reference#platform-surface-map](../REFERENCE.md#platform-surface-map). For the FSM topology and per-graph `GraphConfig` reference, see [session-phases.md](session-phases.md).
+See [session phases](session-phases.md#the-three-graphs) for the transitions each graph supports.
 
 ## Abort ledger
 
@@ -233,6 +233,10 @@ Per close, the adapter emits:
 
 The working-dir module partitions the stream into the session archive, updates `logbook.json` (per-capability counters, lift_attempts ledger, recency stats), and recomputes derived signals.
 
+In a shared session, `meta.declared_capabilities` lists the declared functions. `meta.capability` still identifies the primary function. A request in that session may be relevant to several functions.
+
+For HTTP entries, `contentType` comes from the request. Chrome reports the response media type separately in `responseMimeType`. When available, `responseBodyFormat` distinguishes decoded JSON, text and base64, and `responseBody_truncated` records whether Chrome capture clipped the retained body. A recorded redirect or response that set a cookie carries a boolean marker. Older archives can lack these fields. A public read derived from a captured response requires usable evidence for its example. A clipped HTML page can contain a matching title and still be incomplete.
+
 ### Durability: the capture journal
 
 `end_drive` is the only point that folds the captures into the logbook from live memory — so a session that exits without it (`max_turns`, agent-SDK crash, SIGTERM) would otherwise lose everything it captured. The capture journal closes that gap. On graphs that set `journalCaptures` (discover + map), the capture-producing tools (`perform_action`, `start_session`, `js_eval`) snapshot the session's `CaptureEvent[]` — rebuilt from the same `buildCaptureEvents` reshape, so it has fidelity parity with a clean close — to a per-session file under `workdir/_journals/<session_id>.json`, rewritten atomically (`tmp`→`rename`) at each boundary.
@@ -266,7 +270,7 @@ Three agent-facing tools read the logbook:
 | --- | --- |
 | `get_platform_logbook({platform})` | The full `PlatformLogbook` — counters, lift_attempts, and the derived `field_stability` report for every capability. Useful when the agent wants to scan the whole platform's history. |
 | `get_strategy_events({platform, capability?, limit?})` | Most-recent-first slice of `strategy_events[]` across the platform (or narrowed to one capability). Useful for "what changed about this skill lately?" — discoveries, demotions, heals. |
-| `end_drive` RE handoff | For each unresolved capability, inlines `triage[<cap>]: { current_tier, prior_attempts, discovery_artifact? }` — cross-session facts only, no verdicts. The LLM reads the raw captures + `get_platform_logbook` + the artifact and decides whether to lift. Detail: `klura://reference#triage-protocol`. |
+| `end_drive` RE handoff | For each unresolved capability, inlines `triage[<cap>]: { current_tier, prior_attempts, discovery_artifact? }` — cross-session facts only, no verdicts. The LLM reads the raw captures + `get_platform_logbook` + the artifact and decides whether to lift. See [the triage plan](session-phases.md#what-submit_triage_plan-does). |
 | `start_session(...)` | When auto-executing a warm strategy that is below the LIFT threshold AND the logbook shows ≤ N prior failed attempts, returns `revisit_prompt` so the agent can ask the user whether to re-attempt the lift. |
 
 Internal readers:

@@ -14,6 +14,7 @@ interface InterceptedLike {
   method?: string;
   url?: string;
   isNavigation?: boolean;
+  responseMimeType?: string;
 }
 
 interface SavedCapLike {
@@ -170,6 +171,16 @@ export function collectUnsavedHotXhrEndpoints(
     if (typeof status !== 'number' || status < 200 || status >= 300) continue;
     if (req.isNavigation === true) continue;
     if (typeof req.url !== 'string') continue;
+    const method = typeof req.method === 'string' ? req.method.toUpperCase() : 'GET';
+    // Fetch and preload requests can return a static asset even when CDP
+    // classifies the request as XHR or Fetch. Keep it in the network log,
+    // while omitting it from the capability checklist.
+    if (
+      (method === 'GET' || method === 'HEAD') &&
+      (req.responseMimeType?.startsWith('image/') || req.responseMimeType?.startsWith('font/'))
+    ) {
+      continue;
+    }
     let parsed: URL;
     try {
       parsed = new URL(req.url);
@@ -188,8 +199,10 @@ export function collectUnsavedHotXhrEndpoints(
     if (looksLikeTracking(urlPath)) continue;
     if (ackedNoise.has(urlPath)) continue;
     if (savedPatterns.some((re) => re.test(urlPath))) continue;
-    const method = typeof req.method === 'string' ? req.method.toUpperCase() : 'GET';
-    const key = `${method} ${urlPath}`;
+    // Deduplicate on the complete path before presenting the bounded form.
+    // Distinct long paths can share the same 200-character display prefix;
+    // using `urlPath` here silently dropped those siblings from the audit.
+    const key = `${method} ${parsed.pathname}`;
     if (seen.has(key)) continue;
     seen.add(key);
     out.push({ method, urlPath, sampleUrl: req.url });
