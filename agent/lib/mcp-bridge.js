@@ -15,6 +15,50 @@
 
 const { loadMcpServer } = require('./klura-modules');
 
+const HELP_RESOURCE = 'klura://reference';
+const HELP_FUNCTION = {
+  name: 'read_klura_help',
+  description: 'Read optional help from this Klura MCP server. Omit topic to list available topics.',
+  parameters: {
+    type: 'object',
+    properties: {
+      topic: { type: 'string', description: 'A topic name or its klura://reference#… address.' },
+    },
+    additionalProperties: false,
+  },
+};
+
+async function readHelp(client, args) {
+  let text;
+  let isError = false;
+  try {
+    if ((args != null && (typeof args !== 'object' || Array.isArray(args))) ||
+        Object.keys(args ?? {}).some(key => key !== 'topic') ||
+        (args?.topic !== undefined && typeof args.topic !== 'string')) {
+      throw new Error('Provide a topic name or omit topic to read the index.');
+    }
+    const requested = (args?.topic ?? '').trim();
+    let uri = HELP_RESOURCE;
+    if (requested && requested !== HELP_RESOURCE && requested !== HELP_RESOURCE + '#') {
+      const topic = requested.startsWith(HELP_RESOURCE + '#')
+        ? requested.slice(HELP_RESOURCE.length + 1)
+        : requested.replace(/^#/, '');
+      if (!/^[a-z0-9][a-z0-9-]*$/i.test(topic)) {
+        throw new Error('Expected a Klura help topic. Omit topic to read the index.');
+      }
+      uri += '#' + topic;
+    }
+    const result = await client.readResource({ uri });
+    const content = result.contents.find(item => item.uri === uri && typeof item.text === 'string');
+    if (!content) throw new Error('The MCP server returned no text for ' + uri);
+    text = content.text;
+  } catch (error) {
+    isError = true;
+    text = error instanceof Error ? error.message : String(error);
+  }
+  return { raw: { content: [{ type: 'text', text }], isError }, text, parsed: text, obligationText: null, isError };
+}
+
 /** Create a fresh, unconnected klura MCP server instance. */
 async function createKluraServer(options = {}) {
   const { createKluraMcpServer } = loadMcpServer();
@@ -45,11 +89,20 @@ async function bridgeServer(server) {
     },
   }));
   const toolNames = list.tools.map((t) => t.name);
+  // Chat-completions models can request a function call. Adapt an explicit help
+  // request to MCP resources/read on this connection, without preloading a topic.
+  const exposeHelp = !!client.getServerCapabilities()?.resources && !toolNames.includes(HELP_FUNCTION.name);
+  if (exposeHelp) {
+    tools.push({ type: 'function', function: HELP_FUNCTION });
+    toolNames.push(HELP_FUNCTION.name);
+  }
+
 
   // Dispatch one tool call. klura's MCP server emits multiple text blocks: an
   // optional leading `[klura obligation]:` block and a `[Tool result for X]:`
   // payload block. Return both, plus the parsed payload.
   async function dispatch(name, args) {
+    if (exposeHelp && name === HELP_FUNCTION.name) return readHelp(client, args);
     const r = await client.callTool({ name, arguments: args || {} });
     const blocks = r.content || [];
     const obligationBlock = blocks.find(

@@ -15,6 +15,7 @@ const path = require('path');
 
 const BUILTIN = {
   openai: '@klura/agent-openai',
+  ollama: '@klura/agent-openai',
   'claude-code': '@klura/agent-claude-code',
 };
 
@@ -25,7 +26,7 @@ const BUILTIN = {
 function resolveProviderFactory(spec) {
   if (!spec || typeof spec !== 'string') {
     throw new Error(
-      'agent: no provider configured. Set config.agent.provider ("openai" or "claude-code").',
+      'agent: no provider configured. Set config.agent.provider ("ollama", "openai" or "claude-code").',
     );
   }
   const builtinPkg = BUILTIN[spec];
@@ -33,7 +34,12 @@ function resolveProviderFactory(spec) {
   // (runtime/agent/lib/ -> <workspace>/agent-openai etc.).
   // Custom ids: try as a package name, then as a filesystem path.
   const candidates = builtinPkg
-    ? [builtinPkg, path.join(__dirname, '..', '..', '..', builtinPkg.replace('@klura/', ''))]
+    ? [
+        builtinPkg,
+        ...['', 'klura-'].map(prefix =>
+          path.resolve(__dirname, '../../..', prefix + builtinPkg.replace('@klura/', '')),
+        ),
+      ]
     : [spec, path.resolve(spec)];
 
   let mod = null;
@@ -62,6 +68,15 @@ function resolveProviderFactory(spec) {
   const factory = mod.createProvider || mod.default || mod;
   if (typeof factory !== 'function') {
     throw new Error(`agent: provider "${spec}" does not export a createProvider() factory.`);
+  }
+  if (spec === 'ollama') {
+    // Pin the chosen endpoint and credentials even with older compatible providers.
+    return config => factory({
+      ...config,
+      ollama: true,
+      baseUrl: config.baseUrl || process.env.KLURA_OLLAMA_BASE_URL || 'http://127.0.0.1:11434/v1',
+      apiKey: config.apiKey || 'ollama',
+    });
   }
   return factory;
 }

@@ -188,6 +188,7 @@ async function runRecoveryAgent(opts = {}) {
     transcript.event(ev);
     if (ev.type === 'text' && ev.text) stderr.write(`${ev.text}\n`);
     else if (ev.type === 'tool_call') trace(`→ ${ev.tool}`);
+    else if (ev.type === 'notice' && ev.text) trace(ev.text);
   };
   // `klura execute --agent` is run by a human at a terminal — so when the
   // recovery agent ends a turn to ask a question (most importantly the
