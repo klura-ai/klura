@@ -6,6 +6,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'klura-recover-journal-'));
 process.env.KLURA_HOME = TMP;
@@ -77,4 +79,45 @@ test('fresh journal is folded under the same sweep call', () => {
   recoverOrphanedJournals({ activeSessionIds: new Set(), maxAgeMs: JOURNAL_SWEEP_MAX_AGE_MS });
   assert.equal(readJournalSnapshot('fresh_E'), null);
   assert.ok(loadLogbook('recov-E').url_graph.nodes.length >= 1);
+});
+
+test('disposing without writer ownership preserves a recoverable snapshot', async () => {
+  const { deleteActiveJournal, writeActiveJournalSnapshot } = await import('../dist/working-dir/capture-journal.js');
+  const sid='dispose_F';
+  writeJournalSnapshot(sid, snap(sid,'recov-F'));
+  deleteActiveJournal(sid);
+  assert.ok(readJournalSnapshot(sid));
+  assert.ok(writeActiveJournalSnapshot(sid,snap(sid,'recov-F')));
+  recoverOrphanedJournals({activeSessionIds:new Set(),maxAgeMs:-1});
+  assert.ok(readJournalSnapshot(sid));
+  deleteActiveJournal(sid);
+  assert.equal(readJournalSnapshot(sid),null);
+});
+
+test('startup recovery preserves another live writer and recovers after that writer exits', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'klura-journal-processes-'));
+  t.after(() => fs.rmSync(home, {recursive:true, force:true}));
+  const journal = fileURLToPath(new URL('../dist/working-dir/capture-journal.js', import.meta.url));
+  const runtime = fileURLToPath(new URL('../dist', import.meta.url));
+  const sid = 'sess_10000000000f';
+  const snapshot = snap(sid, 'owner');
+  const file = path.join(home, 'workdir', '_journals', sid + '.json');
+  const archive = path.join(home, 'workdir', 'owner', 'sessions', sid, 'archive.json');
+  const run = script => execFileSync(process.execPath, ['-e', script], {
+    env: {...process.env, KLURA_HOME:home}, timeout:20000,
+  });
+  // A second Klura startup sees none of the writer's in-memory session IDs.
+  const start = 'require(' + JSON.stringify(runtime) + ')';
+  run(`
+    const assert = require('node:assert/strict');
+    const fs = require('node:fs');
+    const journal = require(${JSON.stringify(journal)});
+    assert.ok(journal.writeActiveJournalSnapshot(${JSON.stringify(sid)}, ${JSON.stringify(snapshot)}));
+    require('node:child_process').execFileSync(process.execPath, ['-e', ${JSON.stringify(start)}], {timeout:10000});
+    assert.ok(fs.existsSync(${JSON.stringify(file)}));
+    assert.ok(!fs.existsSync(${JSON.stringify(archive)}));
+  `);
+  run(start);
+  assert.equal(fs.existsSync(file), false);
+  assert.ok(fs.existsSync(archive));
 });

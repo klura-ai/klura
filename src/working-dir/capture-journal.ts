@@ -1,3 +1,9 @@
+import {
+  tryAcquireOwnerFileLock,
+  releaseOwnerFileLock,
+  writeTextAtomically,
+  type OwnerFileLockHandle,
+} from '../utils/owner-file-lock';
 // Capture journal — per-session durable snapshot of the capture stream.
 //
 // A discovery/map session's capture stream (HTTP, WS, navigations, forms,
@@ -40,19 +46,33 @@ export function journalPath(sessionId: string): string {
   return path.join(journalsRoot(), `${sessionId}.json`);
 }
 
+const activeWriters = new Map<string, OwnerFileLockHandle>();
+
+export function journalOwnerLockPath(id: string): string {
+  return journalPath(id) + '.owner';
+}
+
+/** Keep the writer's ownership through idle model turns until session disposal. */
+export function writeActiveJournalSnapshot(id: string, snapshot: JournalSnapshot): boolean {
+  const key = journalOwnerLockPath(id);
+  if (!activeWriters.has(key)) {
+    const owner = tryAcquireOwnerFileLock(key);
+    if (!owner) return false;
+    activeWriters.set(key, owner);
+  }
+  return writeJournalSnapshot(id, snapshot);
+}
+
 /**
  * Atomically overwrite the session's snapshot. Best-effort: a write failure
  * must never break the tool call that triggered the checkpoint.
  */
-export function writeJournalSnapshot(sessionId: string, snap: JournalSnapshot): void {
+export function writeJournalSnapshot(sessionId: string, snap: JournalSnapshot): boolean {
   try {
-    fs.mkdirSync(journalsRoot(), { recursive: true });
-    const p = journalPath(sessionId);
-    const tmp = `${p}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(snap));
-    fs.renameSync(tmp, p);
+    writeTextAtomically(journalPath(sessionId), JSON.stringify(snap), { mode: 0o600 });
+    return true;
   } catch {
-    /* best-effort durability — swallow */
+    return false;
   }
 }
 
@@ -74,7 +94,19 @@ export function deleteJournal(sessionId: string): void {
   try {
     fs.rmSync(journalPath(sessionId), { force: true });
   } catch {
-    /* swallow */
+    /* best-effort cleanup */
+  }
+}
+
+export function deleteActiveJournal(sessionId: string): void {
+  const key = journalOwnerLockPath(sessionId);
+  const owner = activeWriters.get(key);
+  if (!owner) return;
+  try {
+    deleteJournal(sessionId);
+  } finally {
+    activeWriters.delete(key);
+    releaseOwnerFileLock(owner);
   }
 }
 

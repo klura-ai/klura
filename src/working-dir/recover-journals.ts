@@ -8,7 +8,13 @@
 // live session ids so a still-writing session's journal is never folded
 // mid-flight.
 
-import { deleteJournal, journalAgeMs, listJournalSessionIds } from './capture-journal';
+import { tryAcquireOwnerFileLock, releaseOwnerFileLock } from '../utils/owner-file-lock';
+import {
+  journalOwnerLockPath,
+  deleteJournal,
+  journalAgeMs,
+  listJournalSessionIds,
+} from './capture-journal';
 import { flushFromJournal } from './flush-from-journal';
 
 /** Orphans this old are swept without folding — a journal whose platform is
@@ -27,14 +33,17 @@ export function recoverOrphanedJournals(opts: RecoverOptions): void {
   const now = Date.now();
   for (const sessionId of listJournalSessionIds()) {
     if (opts.activeSessionIds.has(sessionId)) continue;
-    if (opts.maxAgeMs !== undefined && journalAgeMs(sessionId, now) > opts.maxAgeMs) {
-      deleteJournal(sessionId);
-      continue;
-    }
+    let owner;
     try {
-      flushFromJournal(sessionId, { inferCaps: true });
+      owner = tryAcquireOwnerFileLock(journalOwnerLockPath(sessionId));
+      if (!owner) continue;
+      if (opts.maxAgeMs !== undefined && journalAgeMs(sessionId, now) > opts.maxAgeMs)
+        deleteJournal(sessionId);
+      else flushFromJournal(sessionId, { inferCaps: true });
     } catch {
       /* one bad journal must not block the rest */
+    } finally {
+      if (owner) releaseOwnerFileLock(owner);
     }
   }
 }
