@@ -26,6 +26,8 @@ process.on('exit', () => {
   }
 });
 
+await import('../dist/runtime-state/index.js');
+
 const {
   registerInterruptionHandler,
   unregisterInterruptionHandler,

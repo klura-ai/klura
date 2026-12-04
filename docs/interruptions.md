@@ -93,15 +93,11 @@ registerInterruptionHandler({
 });
 ```
 
-## Credential autofill (shipped plugin)
+## Account sign-in (shipped plugin)
 
-klura ships `runtime/src/plugins/credential-autofill/` — a plugin, not runtime core. Triggers on agent-detected auth-wall:
+Choose the registered `credential-autofill` handler when the agent sees an account wall or login form and the user needs to sign in. The handler requests a viewer handover for the current session. The daemon opens the viewer and includes its URL in the handover. The user signs in directly in that browser.
 
-- Pick when `event.context.reason` is `"auth_wall_seen"` / `"login_form_visible"` AND `event.context.platform` is a slug with stored credentials.
-- Returns `{status: 'resolved', value: {username, password, identity_fields}}`.
-- Falls back to `{status: 'handover', target: 'viewer'}` when creds are absent, so picking it when creds aren't stored is safe — it degrades to the interactive path.
-
-Stripping the file leaves a fully-functional runtime; every login falls through to a viewer spin-up via `start_remote_session`.
+For automated sign-in with a configured vault, execute the platform’s saved login capability with its secret reference. See the [authentication flow](credentials.md#authentication-flow).
 
 ## Nags are NOT interruptions
 

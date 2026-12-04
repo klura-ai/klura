@@ -4,16 +4,13 @@ The remote viewer is one of several possible resolution targets for the interrup
 
 ## When the viewer fires
 
-The viewer is the `target: 'viewer'` branch of an `InterruptionResolution`. The runtime defaults register `default-handover-viewer` for the blocker-class kinds (`recorded_step_failed`, `captcha_challenge`, `2fa_challenge`, `session_expired`, `auth_wall_encountered`). Enterprise / test plugins can pre-empt at lower priority numbers — see the priority table in [interruptions.md](interruptions.md).
+When the agent sees a login form, CAPTCHA, or 2FA prompt, it can list the registered interruption handlers and choose one by name. A handler may request a viewer handover. When the runtime detects a failed recorded step or an expired session, it dispatches the typed checkpoint directly. The default checkpoint handler opens the viewer and returns its URL. See [interruptions](interruptions.md) and [checkpoints](checkpoints.md).
 
-`start_remote_session(sessionId, prompt)` is the direct tool surface the agent calls when it chooses to hand off without waiting for a runtime-emitted event. Under the hood it mints the same handover resolution the interruption framework emits; `wait_for_remote(sessionId, timeout?)` blocks until the operator clicks Done; `stop_remote_session(sessionId)` closes the viewer. Use the tools instead of bash polling — they subscribe to the viewer's lifecycle events rather than polling on a timer.
+The agent can also open the viewer directly with `start_remote_session(sessionId, prompt)`. `wait_for_remote(sessionId, timeout?)` waits for the operator to click Done, and `stop_remote_session(sessionId)` closes the viewer. These tools subscribe to the viewer's lifecycle events.
 
 ## Credential resolution
 
-Auth walls fire an `auth_wall_encountered` interruption (see [interruptions.md](interruptions.md) kind reference). Two standard resolution shapes:
-
-- **Credential-cache handler** — a plugin reads `identities.json` + secret resolvers, emits `{status: 'resolved', patch: {credentials}}`, and execution continues without human intervention. This is the preferred path for any flow where the user has already configured their password manager.
-- **Viewer handover** — no plugin could resolve, the default handler opens the viewer, the user signs in manually.
+The built-in `credential-autofill` interruption handler opens the viewer for the current session. The operator signs in to the selected account and clicks Done. For automated sign-in, run a saved login with a secret reference to the account’s vault entry.
 
 Credentials themselves are handled through two mechanisms:
 
@@ -24,24 +21,17 @@ Credentials themselves are handled through two mechanisms:
 **Resolution order** for each `{{placeholder}}` in a strategy:
 
 1. Explicit `args` from `execute()` call
-2. `identities.json[platform]` fields
+2. Fields from the selected platform identity. A missing named identity supplies no fields.
 3. `{{secret:scheme:ref}}` shell-command resolver
 4. Unresolved — left as `{{placeholder}}`
 
-**When `execute` returns `needs_reauth`**: cookies are stale, not the strategy. Reauth priority:
-
-1. Credential-cache interruption handler (resolved inline, no viewer)
-2. `execute(platform, 'login')` if a login capability + secret resolver exist
-3. Viewer handover (safest for the rare manual case — password never in LLM context)
-4. User pastes credentials in chat (last resort)
-
-Login flows are saved as capabilities with `{{email}}`, `{{password}}` placeholders, enabling automated reauth.
+When `execute` returns `needs_reauth`, renew the selected account session and retry the original operation. The user can sign in through the viewer. For automated reauthentication, run the platform’s saved `login` capability with its configured secret resolver. See [authentication flow](credentials.md#authentication-flow).
 
 ## Remote session lifecycle
 
 A remote session is the tunneled, interactive view of the daemon's browser. Lifecycle:
 
-1. **Open.** An interruption handler returns `{status: 'handover', target: 'viewer', prompt}`, or the agent calls `start_remote_session(sessionId, prompt)` directly. The runtime spins up the viewer backend (see below), registers a one-shot "done" listener, and attaches a `viewer_url` to the caller's response.
+1. **Open.** A handler that opens the viewer returns a `viewer_url`, or the agent opens it directly with `start_remote_session(sessionId, prompt)`.
 2. **Operator connects.** The user opens the URL on any device. The daemon's browser is already driving the target site — the operator sees real cursor, real pixels, and the prompt overlaid at the top of the viewer.
 3. **Operator signals done.** Clicking Done fires a lifecycle event the runtime is subscribed to; `wait_for_remote` returns.
 4. **Runtime resumes.** The LLM continues automating via the daemon's API while the viewer-side session lingers until `stop_remote_session` is called or the session closes.
@@ -58,4 +48,4 @@ Touch dispatch (mobile-emulated sessions) currently routes through a session-sco
 
 ## Autonomous runs without a human
 
-Viewer behavior is plugin-orchestrated. There's no flag to skip the viewer — instead, an integration can register higher-priority interruption handlers that return `{status: 'resolved', ...}` synthetic answers (captcha → `APPLE`, 2FA → skip) or `{status: 'continue'}` so the runtime never reaches the default handover-to-viewer path. The runtime core is unaware of whether a human is present; it just dispatches events through the interruption + checkpoint registries. See [interruptions.md](interruptions.md) for the plugin pattern.
+An integration can register a named interruption handler for the agent to select. For runtime-detected checkpoints, the most recently registered handler claiming the checkpoint kind handles the event. Tests can supply fixture handlers through either registry. See [interruptions](interruptions.md) and [checkpoints](checkpoints.md).

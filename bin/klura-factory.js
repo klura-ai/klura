@@ -613,22 +613,23 @@ async function main() {
 async function handlePackageExport() {
   const platform = args[1];
   const reviewPath = parseFlag('--review');
+  const capability = parseFlag('--capability');
   const toolsRepositoryPath = parseFlag('--tools-repo');
-  if (!platform || !reviewPath || !toolsRepositoryPath) {
+  if (!platform || Boolean(reviewPath) === Boolean(capability) || !toolsRepositoryPath) {
     console.error(
-      'Usage: klura factory export <platform> --review <review.json> --tools-repo <absolute-path>',
+      'Usage: klura factory export <platform> (--capability <name> | --review <review.json>) --tools-repo <absolute-path>',
     );
     process.exit(1);
   }
   const fs = require('node:fs');
   const path = require('node:path');
-  const { exportPlatformPackageToTools } = require(
+  const { exportVerifiedPlatformPackageToTools } = require(
     '../dist/factory/public-package/platform-export',
   );
-  const result = await exportPlatformPackageToTools({
+  const result = await exportVerifiedPlatformPackageToTools({
     platform,
     tools_repository_path: path.resolve(toolsRepositoryPath),
-    review: JSON.parse(fs.readFileSync(path.resolve(reviewPath), 'utf8')),
+    ...(capability ? {capability} : {review:JSON.parse(fs.readFileSync(path.resolve(reviewPath), 'utf8'))}),
   });
   out(result);
   if (result.kind !== 'package_exported') process.exitCode = 1;
@@ -732,40 +733,42 @@ async function handleDevice() {
 }
 
 function handleIdentity() {
-  const { getIdentity, setIdentity, listIdentities, clearIdentity } = require('../dist/index');
+  const { getIdentity, setIdentityFields, listIdentities, clearIdentity } = require('../dist/index');
   const sub = args[1];
 
-  if (sub === 'show') {
+  if (sub === 'show' || sub === 'set' || sub === 'clear') {
     const platform = args[2];
-    if (!platform) {
-      console.error('Usage: klura identity show <platform>');
+    const { values, positionals } = require('node:util').parseArgs({
+      args: args.slice(3),
+      options: { identity: { type: 'string' } },
+      allowPositionals: true,
+    });
+    if (!platform || platform.startsWith('-') || values.identity === '' ||
+        (sub === 'set' ? positionals.length === 0 : positionals.length > 0)) {
+      console.error(`Usage: klura identity ${sub} <platform> [--identity <name>]${sub === 'set' ? ' key=value [key=value ...]' : ''}`);
       process.exit(1);
     }
-    const identity = getIdentity(platform);
-    if (Object.keys(identity).length === 0) {
-      console.log(`No identity set for '${platform}'`);
+    const label = values.identity ? `${platform}/${values.identity}` : platform;
+    if (sub === 'clear') {
+      clearIdentity(platform, values.identity);
+      console.log(`Identity for '${label}' cleared`);
+      return;
+    }
+    if (sub === 'set') {
+      const fields = Object.fromEntries(positionals.map((pair) => {
+        const eq = pair.indexOf('=');
+        if (eq <= 0) throw new Error('Invalid identity field (expected key=value)');
+        return [pair.slice(0, eq), pair.slice(eq + 1)];
+      }));
+      setIdentityFields(platform, fields, values.identity);
+      console.log(`Identity for '${label}' updated`);
+    }
+    const profile = getIdentity(platform, values.identity);
+    if (Object.keys(profile).length === 0) {
+      console.log(`No identity set for '${label}'`);
     } else {
-      console.log(JSON.stringify(identity, null, 2));
+      console.log(JSON.stringify(profile, null, 2));
     }
-  } else if (sub === 'set') {
-    const platform = args[2];
-    const pairs = args.slice(3);
-    if (!platform || pairs.length === 0) {
-      console.error('Usage: klura identity set <platform> key=value [key=value ...]');
-      process.exit(1);
-    }
-    for (const pair of pairs) {
-      const eq = pair.indexOf('=');
-      if (eq === -1) {
-        console.error(`Invalid format: ${pair} (expected key=value)`);
-        process.exit(1);
-      }
-      const key = pair.slice(0, eq);
-      const value = pair.slice(eq + 1);
-      setIdentity(platform, key, value);
-    }
-    console.log(`Identity for '${platform}' updated`);
-    console.log(JSON.stringify(getIdentity(platform), null, 2));
   } else if (sub === 'list') {
     const all = listIdentities();
     if (Object.keys(all).length === 0) {
@@ -778,14 +781,6 @@ function handleIdentity() {
         console.log(`  ${platform.padEnd(20)} ${summary}`);
       }
     }
-  } else if (sub === 'clear') {
-    const platform = args[2];
-    if (!platform) {
-      console.error('Usage: klura identity clear <platform>');
-      process.exit(1);
-    }
-    clearIdentity(platform);
-    console.log(`Identity for '${platform}' cleared`);
   } else {
     console.error('Usage: klura identity <show|set|list|clear>');
     process.exit(1);
@@ -1088,15 +1083,21 @@ function readAgentConfig() {
   // Transcript logging is on by default; opt out via agent.log_transcript:false
   // in config or the --no-transcript flag.
   const logTranscript = args.includes('--no-transcript') ? false : block.log_transcript !== false;
+  const recoveryProvider = args[0] === 'execute' && args.find(a => a.startsWith('--agent='));
+  const provider = (recoveryProvider && recoveryProvider.slice('--agent='.length)) || parseFlag('--provider') || block.provider;
+  // Selecting local inference from a cloud-configured CLI must not reuse its
+  // model, endpoint or credentials. Explicit flags still select the local server.
+  const switchingOllama = provider !== block.provider && [provider, block.provider].includes('ollama');
+  const settings = switchingOllama ? {} : block;
   return {
-    provider: parseFlag('--provider') || block.provider,
-    model: parseFlag('--model') || block.model,
-    baseUrl: parseFlag('--base-url') || block.base_url,
+    provider,
+    model: parseFlag('--model') || settings.model,
+    baseUrl: parseFlag('--base-url') || settings.base_url,
     maxRounds: maxRoundsRaw ? Number(maxRoundsRaw) : block.max_rounds,
     logTranscript,
     // OpenAI-compatible providers only; claude-code reuses Claude Code auth.
     // config.agent.api_key, else the KLURA_AGENT_API_KEY env var.
-    apiKey: block.api_key || process.env.KLURA_AGENT_API_KEY,
+    apiKey: settings.api_key || (provider === 'ollama' ? undefined : process.env.KLURA_AGENT_API_KEY),
   };
 }
 
@@ -1105,13 +1106,14 @@ async function handleChat() {
   if (!agentConfig.provider) {
     console.error('klura chat: no LLM provider configured.');
     console.error(
-      '  Pass --provider openai|claude-code, or set agent.provider in ~/.klura/config.json.',
+      '  Pass --provider ollama|openai|claude-code, or set agent.provider in ~/.klura/config.json.',
     );
     process.exit(1);
   }
   try {
     const agent = loadAgentModule();
-    await agent.runChatAgent({ agent: agentConfig });
+    const result = await agent.runChatAgent({ agent: agentConfig });
+    if (result?.terminationReason === 'crash') process.exit(1);
   } catch (err) {
     console.error(err && err.message ? err.message : String(err));
     process.exit(1);
@@ -1137,13 +1139,10 @@ async function handleExecuteWithAgent() {
     process.exit(1);
   }
   const agentConfig = readAgentConfig();
-  // `--agent=<provider>` pins the provider for this run.
-  const agentFlag = args.find((a) => a.startsWith('--agent='));
-  if (agentFlag) agentConfig.provider = agentFlag.slice('--agent='.length);
   if (!agentConfig.provider) {
     console.error('klura execute --agent: no LLM provider configured.');
     console.error(
-      '  Pass --agent=openai|claude-code, or set agent.provider in ~/.klura/config.json.',
+      '  Pass --agent=ollama|openai|claude-code, or set agent.provider in ~/.klura/config.json.',
     );
     process.exit(1);
   }
@@ -1156,6 +1155,7 @@ async function handleExecuteWithAgent() {
       args: execArgs,
       url: parseFlag('--url'),
     });
+    if (r.usedAgent && r.result?.terminationReason === 'crash') process.exit(1);
     out(
       r.usedAgent
         ? { recovered: true, terminationReason: r.result && r.result.terminationReason }

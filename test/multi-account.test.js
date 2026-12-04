@@ -9,6 +9,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 // Isolate KLURA_HOME so the user's local config (pool.driver references,
 // identities.json, etc.) doesn't leak into these tests.
@@ -24,7 +26,8 @@ test.after(() => {
 
 const { storageStatePath, loadStorageStatePath, writeStorageStateCookies, readStorageStateCookies } =
   await import('../dist/strategies/storage-state.js');
-const { getIdentity } = await import('../dist/identity/identities.js');
+const { getIdentity, setIdentity, setIdentityFields, clearIdentity } = await import('../dist/identity/identities.js');
+const { mergeWithIdentity } = await import('../dist/execution/vars.js');
 
 // ---------- Path resolution ----------
 
@@ -81,7 +84,7 @@ test('loadStorageStatePath: returns null when the named jar doesn\'t exist', () 
   assert.equal(loadStorageStatePath('does-not-exist-platform', 'work'), null);
 });
 
-// ---------- Identity profile lookup with fallback ----------
+// ---------- Identity profile isolation ----------
 
 test('getIdentity: default identity reads platform-only key', () => {
   // Seed the identities.json file directly. Schema: top-level slot keyed by
@@ -106,28 +109,68 @@ test('getIdentity: named identity reads scoped slot', () => {
   assert.equal(work.email, 'work@acme.test');
 });
 
-test('getIdentity: missing scoped profile falls back to platform-default with stderr warning', () => {
-  // Capture stderr.
-  const origWarn = console.warn;
-  const warnings = [];
-  console.warn = (...args) => warnings.push(args.join(' '));
-  try {
-    // First call: warns + falls back to default.
-    const fallback1 = getIdentity('acme', 'no_scoped_profile');
-    assert.equal(fallback1.name, 'Default User');
-    assert.equal(warnings.length, 1);
-    assert.match(warnings[0], /no scoped profile/);
-    // Second call for the same (platform, identity): does NOT re-warn (one-shot).
-    const fallback2 = getIdentity('acme', 'no_scoped_profile');
-    assert.equal(fallback2.name, 'Default User');
-    assert.equal(warnings.length, 1, 'expected the warning to fire once per (platform, identity)');
-    // Different identity name → fresh warning.
-    const fallback3 = getIdentity('acme', 'another_unscoped');
-    assert.equal(fallback3.name, 'Default User');
-    assert.equal(warnings.length, 2, 'expected a fresh warning for a different unscoped identity');
-  } finally {
-    console.warn = origWarn;
+test('named reads, writes and clear use only that profile', () => {
+  const personal = { email: 'owner@example.test', username: 'owner', phone: '5550100' };
+  setIdentityFields('scope-example', personal);
+  const testEmail = 'test@example.test';
+  assert.deepEqual(mergeWithIdentity({}, 'scope-example', 'test_user'), {});
+  setIdentity('scope-example', 'email', testEmail, 'test_user');
+  setIdentityFields('scope-example', { username: 'tester' }, 'test_user');
+  assert.deepEqual(mergeWithIdentity({}, 'scope-example', 'test_user'), {
+    email: testEmail, username: 'tester',
+  });
+  assert.deepEqual(getIdentity('scope-example', 'other_user'), {});
+  clearIdentity('scope-example', 'test_user');
+  assert.deepEqual(getIdentity('scope-example', 'test_user'), {});
+  assert.deepEqual(getIdentity('scope-example', 'default'), personal);
+});
+
+test('credential autofill sends legacy and missing profiles to the viewer without exposing identity fields', async () => {
+  await import('../dist/plugins/credential-autofill/index.js');
+  const { setViewerOpener } = await import('../dist/interruptions/index.js');
+  const { invokeAndGateHandover } = await import('../dist/tools/helpers.js');
+  const file = path.join(TMP, 'identities.json');
+  const profiles = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+  for (const slot of ['login-example', 'login-example--work']) {
+    profiles[slot] = { email: slot + '@example.test', password: 'synthetic-old-secret', extra: 'synthetic-private-field' };
   }
+  fs.writeFileSync(file, JSON.stringify(profiles));
+
+  const opened = [];
+  setViewerOpener(async (id, session) => {
+    opened.push([id, session.identity]);
+    return { viewerUrl: 'http://viewer.invalid/fixture' };
+  });
+  try {
+    for (const identity of ['default', 'work', 'missing']) {
+      const session = { id: 'fixture-' + identity, identity };
+      const result = await invokeAndGateHandover('credential-autofill', {
+        session_id: session.id, context: { platform: 'login-example' },
+      }, session);
+      assert.equal(result.resolution.status, 'handover');
+      assert.equal(result.resolution.target, 'viewer');
+      assert.equal(result.resolution.viewer_url, 'http://viewer.invalid/fixture');
+      assert.ok(result.interruption_token);
+      assert.doesNotMatch(JSON.stringify(result), /synthetic-|@example\.test|identity_fields|password/i);
+    }
+    assert.deepEqual(opened, [['fixture-default', 'default'], ['fixture-work', 'work'], ['fixture-missing', 'missing']]);
+  } finally {
+    setViewerOpener(null);
+  }
+});
+
+test('identity CLI show, set, and clear scope a named account', () => {
+  const cli = fileURLToPath(new URL('../bin/klura.js', import.meta.url));
+  const run = (...args) => spawnSync(process.execPath, [cli, 'identity', ...args], { encoding: 'utf8' });
+  setIdentity('cli-example', 'email', 'owner@example.test');
+  const scoped = ['cli-example', '--identity', 'test_user'];
+  assert.equal(run('set', ...scoped, 'email=test@example.test').status, 0);
+  assert.deepEqual(JSON.parse(run('show', ...scoped).stdout), { email: 'test@example.test' });
+  assert.equal(run('clear', ...scoped).status, 0);
+  assert.deepEqual(getIdentity('cli-example', 'test_user'), {});
+  assert.deepEqual(getIdentity('cli-example'), { email: 'owner@example.test' });
+  assert.notEqual(run('clear', 'cli-example', '--identity').status, 0);
+  assert.deepEqual(getIdentity('cli-example'), { email: 'owner@example.test' });
 });
 
 test('getIdentity: invalid identity slug rejects', () => {

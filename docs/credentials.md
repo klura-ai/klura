@@ -90,7 +90,7 @@ On first login for a platform (no cookies yet):
 4. `stop_remote_session(session_id)` + `end_drive(session_id, platform)` — saves the fresh cookies to `~/.klura/storage-state/<platform>.json`.
 5. **Capture the login steps as the `login` capability** (see above) so future reauths can run headlessly.
 
-On first identity capture, also call `set_identity(platform, {email: "..."})` with user confirmation so future `{{email}}` / `{{username}}` placeholders auto-fill. Non-secret only.
+On first identity capture, save the non-secret profile fields with `klura identity set <platform> --identity <name> email=user@example.com` after user confirmation so future `{{email}}` / `{{username}}` placeholders auto-fill. Non-secret only.
 
 On `needs_reauth: true` during execute (cookies stale, strategy still fine — do NOT re-discover):
 
@@ -133,14 +133,14 @@ Per-platform identity fields stored in `~/.klura/identities.json`. Non-secret PI
 **Resolution order** at execute time (first match wins):
 
 1. Explicit `args` passed to `execute()` — always takes priority.
-2. Identity fields from `identities.json[platform]`.
+2. Fields from the selected identity profile. A missing named profile supplies no fields.
 3. `{{secret:scheme:ref}}` placeholder — resolved via shell command.
 4. Unresolved — left as `{{placeholder}}` in output.
 
 **Setting identities**:
 
-- `set_identity(platform, {email: "user@example.com"})` — via tool.
-- `klura identity set <platform> email=user@example.com` — via CLI.
+- `setIdentityFields(platform, { email: "user@example.com" }, identity)` — via the runtime API.
+- `klura identity set <platform> [--identity <name>] email=user@example.com` — via CLI. Omitting the name selects the default profile.
 - Or edit `~/.klura/identities.json` directly.
 
 **When to save**: on first login for a platform, after the user provides their email/username in chat. Ask for confirmation before saving. Non-secret PII — fine in a plain file and in LLM context.
@@ -200,7 +200,7 @@ Save-time validation checks only the reference shape. It does not require that t
 
 **Security notes**:
 
-- The LLM never sees resolved secret values — they're substituted at runtime.
+- A saved strategy’s exact secret reference is substituted at execution time, keeping the value outside the model’s context. The separate factory tool `get_secret` returns the requested value to the caller. Use the saved login or the viewer when the model should never receive it.
 - Secret values can appear in network request bodies (inherent — the server needs them).
 - Error messages from failed resolution use `[REDACTED]` — no ref or output leaked.
 - No MCP tools for secret management — resolvers are configured out-of-band via CLI.

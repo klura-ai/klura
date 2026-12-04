@@ -33,15 +33,12 @@ function isDefaultIdentity(identity?: string): boolean {
  * klura://reference#identities.
  */
 function profileKey(platform: string, identity?: string): string {
-  if (isDefaultIdentity(identity)) return platform;
-  return `${platform}--${identity}`;
+  rethrow('identity', () => {
+    asPlatformSlug(platform, 'platform');
+    if (!isDefaultIdentity(identity)) asIdentifierSlug(identity, 'identity');
+  });
+  return isDefaultIdentity(identity) ? platform : `${platform}--${identity}`;
 }
-
-// One-shot stderr warning per (platform, identity) when a named identity
-// has no scoped profile entry and the runtime falls back to the platform-
-// default profile. Bounded set; never cleared (process-lifetime). The
-// warning surfaces ONCE so the user knows to populate the scoped profile.
-const profileFallbackWarned = new Set<string>();
 
 // Identity keys we explicitly REJECT — these would either expose secrets
 // (passwords, tokens) or be useless (very long blobs). Keep this list short and
@@ -115,59 +112,26 @@ function withIdentitiesLock<Value>(operation: () => Value): Value {
   return withOwnerFileLock(`${IDENTITIES_PATH}.lock`, operation);
 }
 
-/**
- * Get identity fields for a `(platform, identity)` tuple. Returns an empty
- * object when no profile is set. When `identity` is omitted (or `"default"`),
- * reads the platform-default slot — historical behavior. Named identities
- * read the `<platform>--<identity>` slot; if that slot is empty the runtime
- * FALLS BACK to the platform-default profile (callers like
- * credential-autofill prefer "wrong name in autofill" over "no autofill") and
- * surfaces a one-shot stderr warning so the user knows to populate the
- * scoped slot. See klura://reference#identities.
- */
+/** Read only the selected profile's fields. A missing profile has no autofill values. */
 export function getIdentity(platform: string, identity?: string): Record<string, string> {
-  rethrow('identity', () => {
-    asPlatformSlug(platform, 'platform');
-    if (!isDefaultIdentity(identity)) {
-      asIdentifierSlug(identity, 'identity');
-    }
-  });
+  const slot = profileKey(platform, identity);
   const data = load();
-  if (isDefaultIdentity(identity)) return data[platform] ?? {};
-  const scoped = data[profileKey(platform, identity)];
-  if (scoped) return scoped;
-  const warnKey = `${platform}::${identity}`;
-  if (!profileFallbackWarned.has(warnKey)) {
-    profileFallbackWarned.add(warnKey);
-    console.warn(
-      `[klura] identity ${JSON.stringify(identity)} for platform ${JSON.stringify(platform)} ` +
-        `has no scoped profile fields; falling back to the platform-default profile. ` +
-        `Set scoped fields by editing identities.json (key ` +
-        `"${profileKey(platform, identity)}") or call setIdentity with the identity arg.`,
-    );
-  }
-  return data[platform] ?? {};
+  return Object.hasOwn(data, slot) ? (data[slot] ?? {}) : {};
 }
 
-/** Set a single identity field for a platform. */
-export function setIdentity(platform: string, key: string, value: string): void {
-  rethrow('identity', () => {
-    asPlatformSlug(platform, 'platform');
-    validateIdentityKey(key, 'key');
-    asNonEmptyBoundedString(value, `value (${key})`, 1000);
-  });
-  withIdentitiesLock(() => {
-    const data = load();
-    if (!data[platform]) data[platform] = {};
-    data[platform][key] = value;
-    save(data);
-  });
+/** Set one non-secret field in the selected profile. */
+export function setIdentity(platform: string, key: string, value: string, identity?: string): void {
+  setIdentityFields(platform, { [key]: value }, identity);
 }
 
-/** Set multiple identity fields for a platform (merges with existing). */
-export function setIdentityFields(platform: string, fields: Record<string, string>): void {
+/** Merge non-secret fields into the selected profile. */
+export function setIdentityFields(
+  platform: string,
+  fields: Record<string, string>,
+  identity?: string,
+): void {
+  const slot = profileKey(platform, identity);
   rethrow('identity', () => {
-    asPlatformSlug(platform, 'platform');
     const obj = asObject(fields, 'fields');
     assertNoReservedKeys(obj, 'fields');
     for (const [k, v] of Object.entries(obj)) {
@@ -177,7 +141,7 @@ export function setIdentityFields(platform: string, fields: Record<string, strin
   });
   withIdentitiesLock(() => {
     const data = load();
-    data[platform] = { ...(data[platform] ?? {}), ...fields };
+    data[slot] = { ...data[slot], ...fields };
     save(data);
   });
 }
@@ -187,17 +151,11 @@ export function listIdentities(): IdentityStore {
   return load();
 }
 
-/** Clear all identity fields for a platform. */
-export function clearIdentity(platform: string): void {
-  rethrow('identity', () => {
-    asPlatformSlug(platform, 'platform');
-  });
+/** Clear the selected profile, preserving all sibling identities. */
+export function clearIdentity(platform: string, identity?: string): void {
+  const slot = profileKey(platform, identity);
   withIdentitiesLock(() => {
     const data = load();
-    const filtered: IdentityStore = {};
-    for (const [k, v] of Object.entries(data)) {
-      if (k !== platform) filtered[k] = v;
-    }
-    save(filtered);
+    save(Object.fromEntries(Object.entries(data).filter(([key]) => key !== slot)));
   });
 }

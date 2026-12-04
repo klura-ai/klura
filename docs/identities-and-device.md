@@ -27,7 +27,7 @@ When the user has multiple accounts on the same platform — work + personal on 
 | Layer | Default identity | Named identity |
 | --- | --- | --- |
 | Cookies | `~/.klura/storage-state/<platform>.json` | `~/.klura/storage-state/<platform>--<identity>.json` |
-| Profile | `identities[<platform>]` | `identities[<platform>--<identity>]` (falls back to platform-default with a one-shot stderr warning) |
+| Profile | `identities[<platform>]` | `identities[<platform>--<identity>]` (a missing named profile supplies no fields) |
 | Pool warm-slot | `<platform>::default` | `<platform>::<identity>` (no cookie bleed across accounts) |
 
 **Opt-in.** Sessions that don't pass `identity` use the historical platform-only paths — single-account use sees zero change. The literal string `"default"` is the resolved identity when omitted; passing it explicitly is equivalent to omitting.
@@ -40,7 +40,7 @@ execute("<platform>", "send_message", { to: "boss", text: "hi" }, { identity: "w
 execute("<platform>", "send_message", { to: "brother", text: "yo" }, { identity: "personal" })
 ```
 
-**Profile fields under named identities** are hand-edited in `identities.json`:
+Set non-secret profile fields with `klura identity set <platform> --identity <name> email=user@example.com`. Klura stores them in `identities.json` in this form:
 
 ```json
 {
@@ -50,9 +50,9 @@ execute("<platform>", "send_message", { to: "brother", text: "yo" }, { identity:
 }
 ```
 
-**Per-identity passwords** ride the existing secret resolver via convention — set the resolver's template up so refs of the form `<scheme>.<identity>` (e.g. `<platform>.work`, `<platform>.personal`) look up the right credential. No runtime change; the agent constructs the ref string when calling `get_secret`.
+For a saved login dedicated to one identity, give its password field the exact reference to that account’s vault entry, for example `{{secret:kc:example.work}}`. The resolver substitutes the value during execution. The reference is literal and selecting another identity does not rewrite it.
 
-**Out of scope (deferred):** CLI subcommands for managing identity jars, write API for scoped profile slots, listener identity scoping, save-time probe identity scoping. See klura://reference#identities §"Out of scope".
+The identity CLI manages profile fields. Cookie-jar management, listener identity scoping, and save-time probe identity scoping are separate concerns.
 
 ## Secret resolvers
 
@@ -61,14 +61,15 @@ execute("<platform>", "send_message", { to: "brother", text: "yo" }, { identity:
 ```json
 {
   "secrets": {
-    "op": "op read 'op://Personal/{ref}/password'",
-    "bw": "bw get password '{ref}'",
-    "env": "echo \"$KLURA_SECRET_{ref}\""
+    "op": "op read 'op://Personal/{{ref}}/password'",
+    "bw": "bw get password '{{ref}}'",
+    "env": "printenv '{{ref}}'",
+    "kc": "security find-generic-password -s '{{ref}}' -w"
   }
 }
 ```
 
-A strategy referencing `{{secret:op:facebook}}` runs the `op` template with `{ref}` replaced by `facebook` and uses the stdout as the value. The password never enters the LLM's context.
+A strategy referencing `{{secret:op:facebook}}` runs the `op` template with `{{ref}}` replaced by `facebook`. The runtime uses the command’s output as the field value without returning it to the model.
 
 ---
 
