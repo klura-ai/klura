@@ -1,8 +1,6 @@
 // Save-strategy schema catalog — single dynamic source-of-truth surface
 // agents read for save-time shape, derived from the canonical Zod schemas
-// in `runtime/src/strategies/schemas/`. Eliminates the SKILL.md / REFERENCE.md
-// duplicate-source bug where prose drifted from the validator and required
-// fields silently went unmentioned.
+// in `runtime/src/strategies/schemas/`.
 //
 // Surfaces consumed by:
 //   - `submit_triage_plan` ok-response — tier-scoped slice as lift-entry priming.

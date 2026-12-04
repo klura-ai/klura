@@ -1,25 +1,7 @@
-// Section-level addressing for REFERENCE.md. The klura MCP server exposes
-// REFERENCE.md via `klura://reference`, but the full document (~50–60 KB and
-// growing) exceeds the MCP output budget — the agent SDK persists oversize
-// responses to a file and the agent can't actually read the content inline.
-// Fetching specific sections via URL fragment keeps every response inside the
-// budget:
-//
-//   klura://reference                  → a compact table of contents
-//   klura://reference#fetch-schema     → only the "## fetch schema" section
-//   klura://reference#recorded-path-schema    → only the "## recorded-path schema" section
-//
-// The TOC gives the agent a list of addressable section slugs plus a one-line
-// hint per section, so it can pick which one to fetch without needing the full
-// document first.
-//
-// Tested in runtime/test/reference-size-budget.test.js, which also asserts that
-// every `klura://reference#...` pointer referenced from SKILL.md resolves to a
-// real section — that's the pre-commit guard against adding a pointer to a slug
-// that doesn't exist.
-
-import fs from 'fs';
-import path from 'path';
+// Keep the Markdown parser available to callers with their own documents.
+// Installed help topics resolve directly from runtime contracts.
+import { GENERATED_TOPICS } from './reference-topics';
+import { refUrl, type RefLink } from '../vocab';
 import { MAX_TOOL_OUTPUT_CHARS } from './response-size';
 
 export interface ReferenceSection {
@@ -29,10 +11,10 @@ export interface ReferenceSection {
   heading: string;
   /** Heading level (2 for ##, 3 for ### — only level 2 is addressable). */
   level: number;
-  /** Zero-based line number of the heading in the source markdown. */
+  /** Zero-based source line, or -1 for a generated topic. */
   startLine: number;
   /** Exclusive line number of the next same-or-higher-level heading (or
-   *  EOF). */
+   *  EOF), or -1 for a generated topic. */
   endLine: number;
   /** Full markdown of this section, including its heading. */
   markdown: string;
@@ -149,9 +131,7 @@ export function findReferenceSection(
  * first non-blank content is a code fence or a heading-less list, we fall back
  * to the heading text itself.
  *
- * The TOC is also the response for a fragment-less `klura://reference` fetch —
- * so it must itself fit inside MAX_TOOL_OUTPUT_CHARS. The budget test asserts
- * this.
+ * This helper is retained for callers rendering their own Markdown documents.
  */
 export function generateReferenceToc(markdown: string, sections: ReferenceSection[]): string {
   const lines = markdown.split('\n');
@@ -184,7 +164,7 @@ export function generateReferenceToc(markdown: string, sections: ReferenceSectio
   const tocLines: string[] = [
     '# Klura Reference — Table of Contents',
     '',
-    'The full reference exceeds the MCP output budget. Fetch individual sections via `klura://reference#<slug>`. Each section fits inside the budget and returns only that portion of the markdown.',
+    'Use `klura://reference#<slug>` to read one topic.',
     '',
     '## Sections',
     '',
@@ -196,90 +176,42 @@ export function generateReferenceToc(markdown: string, sections: ReferenceSectio
   return tocLines.join('\n');
 }
 
-/**
- * High-level façade used by the MCP server's ReadResource handler. Accepts a
- * raw URI like `klura://reference` or `klura://reference#fetch-schema` and returns
- * the markdown text to serve.
- *
- * Throws with a friendly error if the fragment doesn't resolve — the error
- * message includes the list of available slugs so the agent can fix its fetch
- * in the next round.
- */
+/** Installed help topics. Rendering is lazy so listing topics does not render
+ *  input schemas or traverse the state machine. */
+export function listReferenceSections(): ReferenceSection[] {
+  return (Object.keys(GENERATED_TOPICS) as RefLink[]).map((slug) => {
+    const heading = slug.replace(/-/g, ' ');
+    return {
+      slug,
+      heading,
+      level: 2,
+      startLine: -1,
+      endLine: -1,
+      get markdown(): string {
+        return GENERATED_TOPICS[slug](heading);
+      },
+    };
+  });
+}
+
 export function resolveReferenceResource(uri: string): { text: string; slug: string | null } {
-  const hashIdx = uri.indexOf('#');
-  const baseUri = hashIdx === -1 ? uri : uri.slice(0, hashIdx);
-  const fragment = hashIdx === -1 ? '' : uri.slice(hashIdx + 1);
-  if (baseUri !== 'klura://reference') {
+  const hash = uri.indexOf('#');
+  if ((hash === -1 ? uri : uri.slice(0, hash)) !== 'klura://reference') {
     throw new Error(`Unknown resource: ${uri}`);
   }
-
-  // Virtual section — `#save-strategy-schema` resolves to the dynamic
-  // catalog rendered from the live Zod validators, not a static section
-  // in REFERENCE.md. Single canonical schema source with on-demand reads.
-  if (fragment === SAVE_STRATEGY_SCHEMA_SLUG) {
-    // Lazy-require: catalog → schemas/prereqs → validate constants;
-    // top-of-file import would create a cycle with the audit chain.
-    /* eslint-disable @typescript-eslint/no-require-imports */
-    const cat =
-      require('../strategies/schema-catalog') as typeof import('../strategies/schema-catalog');
-    /* eslint-enable @typescript-eslint/no-require-imports */
-    return { text: cat.renderSaveStrategySchemaMarkdown(), slug: SAVE_STRATEGY_SCHEMA_SLUG };
-  }
-
-  const markdown = readReferenceMd();
-  const sections = parseReferenceSections(markdown);
-
+  const fragment = hash === -1 ? '' : uri.slice(hash + 1);
+  const sections = listReferenceSections();
   if (!fragment) {
-    return { text: generateReferenceToc(markdown, sections), slug: null };
+    const links = sections.map(({ slug }) => `- ${refUrl(slug as RefLink)}`);
+    return { text: ['# Klura Reference — Table of Contents', '', ...links].join('\n'), slug: null };
   }
-
   const section = findReferenceSection(sections, fragment);
   if (!section) {
-    const available = [...sections.map((s) => `#${s.slug}`), `#${SAVE_STRATEGY_SCHEMA_SLUG}`].join(
-      ', ',
-    );
     throw new Error(
-      `Unknown reference section: #${fragment}. Available: ${available}. ` +
-        `Fetch klura://reference (no fragment) for a full table of contents with one-line hints.`,
+      `Unknown reference section: #${fragment}. Available: ${sections.map((s) => '#' + s.slug).join(', ')}.`,
     );
   }
   return { text: section.markdown, slug: section.slug };
 }
 
-const SAVE_STRATEGY_SCHEMA_SLUG = 'save-strategy-schema';
-
-/** Path to the installed REFERENCE.md. Computed lazily so tests can mock.
- * This module is built to dist/response/reference-sections.js, so the package
- * root (where REFERENCE.md lives alongside SKILL.md) is two
- *  levels up from __dirname. */
-function referenceMdPath(): string {
-  return path.join(__dirname, '..', '..', 'REFERENCE.md');
-}
-
-function readReferenceMd(): string {
-  return fs.readFileSync(referenceMdPath(), 'utf-8');
-}
-
-/**
- * Test helper: enumerate the sections of the installed REFERENCE.md so the
- * budget test can iterate without re-implementing the parser. Includes the
- * virtual `#save-strategy-schema` slug so toc + budget tests see it.
- */
-export function listReferenceSections(): ReferenceSection[] {
-  const sections = parseReferenceSections(readReferenceMd());
-  return [
-    ...sections,
-    {
-      slug: SAVE_STRATEGY_SCHEMA_SLUG,
-      heading: 'save-strategy schema (dynamic)',
-      level: 2,
-      startLine: -1,
-      endLine: -1,
-      markdown:
-        '## save-strategy schema (dynamic)\n\nResolved at request time from the Zod validators in `runtime/src/strategies/schemas/`.',
-    },
-  ];
-}
-
-/** Exposed for budget tests so they don't hard-code the constant. */
 export { MAX_TOOL_OUTPUT_CHARS };

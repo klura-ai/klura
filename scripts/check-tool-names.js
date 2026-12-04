@@ -12,11 +12,6 @@
 // in TOOL_NAMES (runtime/src/vocab/index.ts). Nothing else about the sentence
 // matters.
 //
-// REFERENCE.md is deliberately NOT scanned. It is on-demand prose that
-// legitimately names runtime internals (`execute()`, `fetch()`, `require()`)
-// and illustrative capability slugs (`send_message(...)`, `search_contact(...)`)
-// which are user-defined, not tools.
-//
 // NON_TOOL_CALL_SHAPES is the escape hatch: a name listed there may appear as a
 // call shape in SKILL.md without being a tool. Adding an entry is a deliberate
 // act — prefer rewording the sentence so it names a real tool.

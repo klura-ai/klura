@@ -20,26 +20,8 @@ import {
 import { computeTriageBundle, type TriageBundle } from '../../working-dir/triage-bundle';
 import type { CheckpointEnvelope } from '../../checkpoints';
 import { loadConfig } from '../../config/handler';
-import { resolveReferenceResource } from '../../response/reference-sections';
 import { dispatch } from '../state-machine';
 import { currentPhase } from '../registry';
-
-// Pull the Reverse-engineer playbook prose at module load. The LIFT handoff
-// inlines this verbatim so agents see the playbook on the response they're
-// already reading — `klura://reference#reverse-engineer-playbook` slug
-// pointers don't get fetched in practice. Read once at module load to avoid
-// re-parsing REFERENCE.md on every end_drive call.
-let cachedPlaybookProse: string | null = null;
-function getReversePlaybookProse(): string {
-  if (cachedPlaybookProse !== null) return cachedPlaybookProse;
-  try {
-    const { text } = resolveReferenceResource('klura://reference#reverse-engineer-playbook');
-    cachedPlaybookProse = text;
-  } catch {
-    cachedPlaybookProse = '';
-  }
-  return cachedPlaybookProse;
-}
 
 /**
  * end_drive handoff shape when declared capabilities are unresolved. The
@@ -63,6 +45,7 @@ function getReversePlaybookProse(): string {
 type CloseHandoff = {
   ok: false;
   phase: 'lift';
+  next_phase?: 'triage' | 'lift';
   session_id: string;
   platform: string;
   unresolved_capabilities: Array<{
@@ -341,17 +324,7 @@ export function computeReverseEngineerHandoff(
 
   const capNames = unresolved.map((u) => u.capability).join(', ');
   const repeatedNoOpClose = detectRepeatedNoOpClose(session, unresolved);
-  // Empty-artifact guard: when the agent is about to hit the third
-  // end_drive (which auto-synths recorded-path unconditionally) without
-  // having persisted ANY findings — no verified_expressions, no discovery
-  // notes, no resume pointers — the recorded-path fallback is the ONLY thing
-  // that will land. For genuinely DOM-only multi-step capabilities that's the
-  // correct outcome. For everything else — XHR- backed APIs, SSR HTML reads,
-  // signed requests — recorded-path is the wrong tier and the agent needs to
-  // explicitly save fetch / page-script (or fetch+html-extract for SSR) before
-  // closing. Surface the state on attempt 2 so the agent knows they're one
-  // close away from a recorded-path-only outcome and can back out if they meant
-  // to lift.
+  // On a repeated close, show which findings have not yet been persisted.
   const acc = session.artifactAccumulator;
   const sumBuckets = (m: Record<string, readonly unknown[]> | undefined): number =>
     m ? Object.values(m).reduce((n, arr) => n + arr.length, 0) : 0;
@@ -361,7 +334,7 @@ export function computeReverseEngineerHandoff(
   const hasAnyPersistedFindings = verifiedCountTotal + notesCountTotal + resumePointersTotal > 0;
   const emptyArtifactWarning =
     endDriveAttempts >= 2 && !hasAnyPersistedFindings
-      ? `\n\n⚠ EMPTY-ARTIFACT: you've called end_drive twice and persisted ZERO findings (no save_verified_expression, add_discovery_note, or add_resume_pointer). Calling end_drive again will return this same handoff — there is no "third call wins" path. LIFT ends when save_strategy lands a runnable strategy for every declared capability; every save passes the user_confirmation classifier so the user has the final say on whether the proposed shape is acceptable. Until a save lands, keep working: save_strategy against the candidate XHR carrying the data (build the fetch / page-script shape from the captured request — baseUrl + endpoint + method + headers + body), OR for SSR HTML reads save \`fetch\` with \`response: {format: "html", extract: {...}}\`, OR run the RE toolkit (try_generator / js_eval / set_breakpoint + save_verified_expression to persist).`
+      ? `\n\n⚠ EMPTY-ARTIFACT: no verified expressions, discovery notes or resume pointers have been saved. Record any findings you want to keep.`
       : '';
 
   // Ungrounded-read guard: for a declared read-shaped capability (declared
@@ -510,96 +483,43 @@ export function computeReverseEngineerHandoff(
       }
     }
   }
-  const capabilityNoun = unresolved.length === 1 ? 'y' : 'ies';
-  const strategyTarget =
-    unresolved.length === 1 ? `capability ${capNames}` : `capabilities ${capNames}`;
-  const message = repeatedNoOpClose
-    ? `REPEAT-CLOSE DETECTED. You called end_drive again without taking any action between attempts. ` +
-      `Calling end_drive with the same session state will return the same refusal every time — it WILL NOT resolve anything. ` +
-      `\n\nYou HAVE NOT SAVED a strategy for the declared capabilit${capabilityNoun}: ${capNames}. ` +
-      `Delivering the answer to the user is only HALF of this task; klura's contract is that every declared capability ends with EITHER a saved strategy OR an explicit policy decline with evidence. Without one, warm runs have to rediscover from cold and the benchmark reports 'no strategy saved'. ` +
-      `\n\nYour next tool call MUST be one of:` +
-      `\n  - save_strategy({session_id, platform, capability, strategy: {strategy: "fetch" | "page-script" | "recorded-path", ...}}) — author the strategy from the captured request you picked from candidate_xhrs[] (baseUrl + endpoint + method + headers + body). Bake nothing that rotates per call.` +
-      `\n  - get_network_log / get_action_history / inspect_ws_frame — investigate before authoring` +
-      `\nend_drive WILL NOT terminate the session until save_strategy lands a runnable strategy for every declared capability. Every save passes the user_confirmation classifier — the user approves or rejects the proposed shape at save time. Until a save lands, every close call returns this same handoff.`
-    : `**DRIVE COMPLETE → LIFT REQUIRED.** end_drive will NOT terminate this session until save_strategy lands a runnable strategy for every declared capability. Repeat end_drive calls return this same handoff. Ending your turn here without a save IS A FAILURE — the session is still open, every future tool call will see the same LIFT prompt, and the bench records "no strategy saved." Keep working until save_strategy succeeds. Every save passes through the user_confirmation classifier in the save-strategy audit; the user approves or rejects the proposed shape at save time, with the strategy summary inlined in the prompt. Saving \`recorded-path\` is allowed in any phase — but the user_confirmation prompt surfaces tier + step count, so the user gets the final say on whether \`recorded-path\` is acceptable for this capability. ` +
-      `\n\nThe user has their answer. They've moved on. You are now in LIFT — infrastructure mode.` +
-      `\n\nLIFT is NOT about the current user's request. It's already satisfied. LIFT is about the NEXT caller — and the one after that, and the benchmark run, and every other agent that uses klura tomorrow. Your job right now is to save a reusable strategy for ${strategyTarget} so nobody has to redo the work you just did.` +
-      `\n\nThis changes the cost-benefit math. You are no longer a task-completer finishing a request; you are a reverse engineer writing library code. The question is NOT "is this worth it for this user" (they're done). The question is: "is a permanently-callable warm-fast version of this capability worth my time right now?" Almost always yes. Declining a liftable capability means every future invocation pays ~30s re-discovery + 10-20 LLM rounds + rate-limit exposure + storage-state churn. Saving page-script once amortizes after 2 future calls and keeps paying off.` +
-      `\n\n**Heavy / signed / multi-token endpoints are the EXPECTED case in LIFT — they are not a reason to fold.** "Lots of rotating tokens" / "complex signing" / "would take significant RE rounds" are observations about the work, not justifications to skip it. Every modern signed write looks like this. The page-script tier exists exactly so the page's own JS re-derives those tokens at execute time; you template them as js-eval prereqs, you don't replicate the signer in Node. Your move is to start lifting, not to estimate complexity and stop.` +
-      `\n\n**Three shapes of backing, in preference order:**\n` +
-      `  1. **XHR / WS backing** — signed or unsigned, captured JSON / binary requests carry the data. Lift to \`fetch\` (unsigned) or \`page-script\` (signed / anti-bot / rotating-token — page runs the signer). Most real-world capabilities land here, INCLUDING signed ones: "request can't replay from Node" = \`page-script\` with a js-eval prereq that calls the page's signer.\n` +
-      `  2. **Server-rendered HTML in the initial document** — the data is already in the HTML the browser loaded (view-source: would show it, or the a11y tree carried the content after navigating to an arg-templated URL). Save as \`fetch\` with \`response: {format: "html", extract: {name: {selector, attr?, multiple?, fields?}}}\`. One HTTP call, ~100ms warm, no browser. See klura://reference#fetch-schema.\n` +
-      `  3. **Genuinely DOM-only multi-step** — data only appears after search-type-submit flows, scroll-to-load pagination that fires unique per-scroll XHRs, JS-computed values with no HTML trace, or consent-gated content. recorded-path replay.\n\n` +
-      `Check the initial document response in \`get_network_log\` before saving recorded-path — if the content is there, save \`fetch\` + html-extract.` +
-      `\n\n--- REVERSE-ENGINEER PLAYBOOK (inlined; read this before any RE rounds) ---\n\n` +
-      getReversePlaybookProse() +
-      `\n\n--- END PLAYBOOK ---\n\n` +
-      `Side reading (slug pointer, fetch on demand): klura://reference#re-pattern-choice — iterate vs encoder-read; pick based on the envelope.\n\n` +
-      `Every unresolved capability's top-5 candidate XHRs + any RE signals are inlined in unresolved_capabilities. ` +
-      `Captured in this session: ${httpCount} HTTP request(s), ${wsCount} WebSocket frame(s), ${actionCount} perform_action(s). ` +
-      `\n\n**LIFT RHYTHM.** Plow through every RE trick: \`inspect_ws_frame\` → \`try_generator\` iterations (iteration 1 with the starter is free), \`js_eval\` probes, \`set_breakpoint\` + \`evaluate_on_frame\`, source-read via \`get_js_source\` / \`search_js_source\` / \`read_js_function\`. Rotating fields (epoch_id, otid, nonces, signatures, timestamps, etc.) are TEMPLATED via js-eval prereqs that re-derive from the live page. **The session ends LIFT when save_strategy lands a complete runnable strategy.** Every save runs through user_confirmation; if the user rejects the proposed shape (e.g. they want a higher tier than what you proposed), keep working — the rejection stays in the current phase. Tool calls are cheap; a saved strategy is permanent infrastructure.\n\n` +
-      `The \`triage[<capability>]\` block on this response carries only cross-session facts (current tier, prior lift attempts, discovery_artifact scratchpad). YOU classify the capture shape and pick the tier. Signal sources: \`get_network_log\` / \`inspect_ws_frame\` / \`get_action_history\` for raw captures; \`get_platform_logbook({platform, capability})\` for cross-session memory (field_stability, signer_history, bundle_history); candidate_xhrs inline under each unresolved_capabilities[*] entry. Next tool call: save_strategy (author the fetch / page-script / recorded-path shape from the captured request you pick from candidate_xhrs[]), or get_network_log / inspect_ws_frame / get_js_source / search_js_source / set_breakpoint to investigate first.\n\n` +
-      `**Side-effect-producing RE moves need consent.** trigger_reference_send refires a submit on a real service and is token-gated (Level-3): the first call returns a \`consent_token\` + checklist; the second commits with \`consent_answers\` including tier classification and (for Tier 2) the user's own acknowledgement quote. Classify per klura://reference#checkpoints (Tier 2 by default — any third-party recipient, human OR bot, counts) and get explicit user confirmation before supplying the quote. Prefer read-only RE moves (inspect_ws_frame / find_in_ws_frame on pinned frames, try_generator against a captured reference, set_breakpoint + evaluate_on_frame) — these don't fire a send and never need consent.`;
-  // No checkpoint fires from end_drive in the new flow. The ask-user
-  // moment moves to `submit_triage_plan`. The session is now in the
-  // TRIAGE phase (set by the state machine when end_drive transitions
-  // drive→triage); the agent must call `submit_triage_plan` with a
-  // defense-surface read before LIFT-active tools become admissible.
-  // The hard-blocking middleware enforces this — diagnostic tools are
-  // available throughout, but try_generator / set_breakpoint /
-  // save_strategy / etc. only unlock once the triage_plan checkpoint
-  // approves AND the surface the strategy targets is bound.
-  // Surface the actual configured triage budget at entry so the agent
-  // has the right prior. Naming the budget on the positive transition
-  // (rather than only via a rejection later) avoids the implicit
-  // "this system rations rounds globally" anchor described in
-  // ContextBudget (arxiv 2604.01664) and the Curriculum-Aware Budget
-  // Scheduling paper (arxiv 2604.19780).
-  const triageMax = loadConfig().triage.max_rounds;
-  const triageBudgetLine =
-    triageMax === 0
-      ? `**TRIAGE has no round limit** (per your config).`
-      : `**TRIAGE round budget: ${triageMax}** — deliberation is short by design; LIFT (the next phase) is where you spend rounds. Triage budget resets on every entry, including the \`surface_changed\` re-entry path.`;
-  const triageEntryPrelude =
-    `\n\n**TRIAGE — read the defense surface first.** You are now in the TRIAGE phase. ` +
-    `${triageBudgetLine} ` +
-    `Inspect what third-party origins, scripts, and cookies the page uses (use \`get_network_log\`, ` +
-    `\`list_loaded_scripts\`, \`get_js_source\`, \`search_js_source\`). Identify the bot-detection posture ` +
-    `using your own knowledge — klura runtime never names vendors; you do. ` +
-    `Then call \`submit_triage_plan\` with: \`surface_label\` (semantic name like "checkout" or "search"), ` +
-    `\`defense_surface\` (observed_origins, observed_scripts, cookies_set, request_patterns; add mechanism_hypothesis only when supported), ` +
-    `\`expected_tier\` (T0=fetch / T1=page-script / T2=recorded-path), ` +
-    `\`tier_justification\` citing at least one verbatim observed origin / script / cookie / URL, ` +
-    `and \`summary_for_user\`. ` +
-    `**Tier suggestion is informational, not gating** — you still aim T0 (fetch) → T1 (page-script) → T2 (recorded-path) in lift. The verdict ` +
-    `shapes user expectation + escalation hygiene (on aggressive sites, T0 (fetch) / T1 (page-script) attempts may burn the session — ` +
-    `use ephemeral context if you want to retry). Multi-surface flows (e.g. \`/cart\` → \`/checkout\` → \`/payment\`) ` +
-    `triage each surface separately; the runtime fires \`surface_changed\` when navigation crosses to an un-triaged surface. ` +
-    `RE-active tools (try_generator, set_breakpoint, evaluate_on_frame, install_page_init_script) ` +
-    `and \`save_strategy\` are HARD-BLOCKED until the triage_plan is approved.\n\n`;
-  const finalMessage = triageEntryPrelude + message + emptyArtifactWarning + ungroundedReadAdvisory;
-
-  // Drive the phase machine: discover/drive → triage on first close-with-
-  // unresolved-capabilities. Without this, session.phase stays at default
-  // 'drive' and the admissibility middleware hard-blocks save_strategy /
-  // submit_triage_plan, leaving the agent
-  // boxed in. Idempotent on subsequent close attempts: once phase is
-  // already 'triage', dispatch refuses the same event with a transition
-  // error — we swallow that case.
+  // The first unresolved close in discover moves drive → triage. Keep the
+  // historical response discriminator; select guidance from the live phase.
   try {
     if (currentPhase(session) === 'drive') {
       dispatch(session, { kind: 'end_drive_unresolved' });
     }
   } catch {
-    // Illegal-transition errors are non-fatal — the response prose still
-    // tells the agent how to proceed.
+    // Preserve the handoff evidence if the graph cannot enter triage.
   }
+
+  // get_platform_logbook is also available when the graph did not enter triage.
+  let nextStep = 'Next tool: `get_platform_logbook`. Review the saved evidence for this platform.';
+  if (session.phase === 'triage') {
+    const budget = session.triage?.budget ?? loadConfig().triage.max_rounds;
+    const budgetLine =
+      budget === 0 ? 'TRIAGE has no round limit.' : `TRIAGE round budget: ${budget}.`;
+    nextStep =
+      'Next tool: `submit_triage_plan`. Use triage_authoring_contract and captured evidence for one unresolved capability. ' +
+      `Follow the plan checkpoint before saving. ${budgetLine}`;
+  } else if (session.phase === 'lift') {
+    nextStep =
+      'Next tool: `save_strategy`. Use the capability’s save_authoring_contract and follow the save approval.';
+  }
+  const repeatNotice = repeatedNoOpClose ? 'REPEAT-CLOSE DETECTED. ' : '';
+  const message =
+    `${repeatNotice}${nextStep} Unresolved: ${capNames}.` +
+    emptyArtifactWarning +
+    ungroundedReadAdvisory;
 
   const triageContract = composeTriageAuthoringContract(session);
   return {
     ok: false,
     phase: 'lift',
+    ...(session.phase === 'triage' || session.phase === 'lift'
+      ? { next_phase: session.phase }
+      : {}),
+    message,
     session_id: session.id,
     platform,
     unresolved_capabilities: unresolved,
@@ -628,7 +548,6 @@ export function computeReverseEngineerHandoff(
       save: ['save_strategy'],
     },
     end_drive_attempts: endDriveAttempts,
-    message: finalMessage,
   };
 }
 

@@ -1,10 +1,10 @@
 // Klura vocabulary — single source of truth for every stable identifier
 // that appears in agent-facing surfaces (tool names, audit classifier names,
-// warning kinds, decision values, REFERENCE.md slugs).
+// warning kinds, decision values, help topic slugs).
 //
 // **Why this exists.** Identifiers like `start_session`, `re_persistence`, or
 // `klura://reference#checkpoints` are referenced in many places: tool
-// descriptions, audit code, error messages, REFERENCE.md prose, runtime
+// descriptions, audit code, error messages, generated help, runtime
 // template strings, tests. Every duplicated string literal is a drift
 // surface. When one is renamed, every stale literal becomes either a broken
 // link (for ref slugs), an unsearchable mention (for tool names), or a
@@ -39,6 +39,8 @@ export const TOOL_NAMES = {
   addResumePointer: 'add_resume_pointer',
   configure: 'configure',
   callPackageCapability: 'call_package_capability',
+  callPackageAction: 'call_package_action',
+  selectPackageAccount: 'select_package_account',
   clearPackageSession: 'clear_package_session',
   completePackageLogin: 'complete_package_login',
   cancelScrapeRun: 'cancel_scrape_run',
@@ -80,6 +82,7 @@ export const TOOL_NAMES = {
   listBreakpoints: 'list_breakpoints',
   listInterruptionResolvers: 'list_interruption_resolvers',
   listInstalledPackages: 'list_installed_packages',
+  describeInstalledPackage: 'describe_installed_package',
   listLoadedScripts: 'list_loaded_scripts',
   listPlatformSkills: 'list_platform_skills',
   listScrapeRunItems: 'list_scrape_run_items',
@@ -289,13 +292,10 @@ export const ABORT_PROVENANCE_VALUES = ['agent_asserted', 'runtime_observed'] as
 
 export type AbortProvenance = (typeof ABORT_PROVENANCE_VALUES)[number];
 
-// ---------- REFERENCE.md slug links ----------
+// ---------- Generated help topics ----------
 
-/** Slugs of `## ` and `#### ` headers in runtime/REFERENCE.md, addressed via
- *  `klura://reference#<slug>` URLs in agent-facing surfaces. The
- *  check-ref-links lint script asserts each entry resolves to a real header.
- *  When adding a new entry, add the matching `## <Header>` or `#### <Header>`
- *  in REFERENCE.md in the same change. */
+/** Stable fragment identifiers for klura://reference. Existing links are
+ *  served from the current runtime contracts. */
 export const REF_LINKS = {
   capabilityCache: 'capability-cache',
   capabilityParameters: 'capability-parameters',
@@ -312,6 +312,7 @@ export const REF_LINKS = {
   interruptions: 'interruptions',
   interrupts: 'interrupts',
   jsEval: 'js-eval',
+  listenerSchema: 'listener-schema-real-time-events',
   localPackage: 'local-package',
   networkLogDiscoveryWorkflow: 'network-log-discovery-workflow',
   pageScriptAnchors: 'page-script-anchors',
@@ -325,6 +326,8 @@ export const REF_LINKS = {
   rediscoverGate: 'rediscover-gate',
   reverseEngineerMode: 'reverse-engineer-mode',
   reverseEngineerPlaybook: 'reverse-engineer-playbook',
+  revisitPrompt: 'revisit-prompt',
+  saveStrategySchema: 'save-strategy-schema',
   selfVerifyingStrategies: 'self-verifying-strategies',
   stepHealingResponseFormat: 'step-healing-response-format',
   tagPrereq: 'tag-prereq',

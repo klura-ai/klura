@@ -705,7 +705,7 @@ async function executeSteps(
     // driver and pipe it through the shared cheerio helper. The result replaces
     // the default `{ok, url}` body with a structured map of extracted fields —
     // the missing primitive that made navigate-only recorded-paths useless for
-    // data-extraction flows (see REFERENCE.md#recorded-path-schema).
+    // data-extraction flows.
     //
     // JSON format is not yet supported for recorded-path extracts — the
     // expected use case is "navigate to a page, read fields from the DOM". JSON

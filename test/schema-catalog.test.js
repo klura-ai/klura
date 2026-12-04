@@ -9,12 +9,44 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const { z } = await import('zod');
 const { renderSaveStrategySchemaMarkdown, getSaveStrategySchema } = await import(
   '../dist/strategies/schema-catalog.js'
 );
 const { prereqSchemas, PREREQ_KINDS } = await import('../dist/strategies/schemas/prereqs.js');
+
+test('authoring instructions and the schema in a rejected save work without the static handbook', async t => {
+  const { buildSystemPrompt } = await import('../agent/lib/system-prompt.js');
+  const { resolveReferenceResource } = await import('../dist/response/reference-sections.js');
+  const { validateStrategyShape } = await import('../dist/strategies/validate/shape.js');
+  const { rejectionToErrorMessage } = await import('../dist/audit/rejection-format.js');
+  const readFile = fs.readFileSync;
+  let handbookReads = 0;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (typeof file === 'string' && path.basename(file) === 'REFERENCE.md') {
+      handbookReads++;
+      throw new Error('Handbook unavailable in this test');
+    }
+    return readFile(file, ...args);
+  });
+
+  assert.match(buildSystemPrompt('chat'), /save_strategy/);
+  const invalid = {
+    strategy: 'fetch', baseUrl: 'https://example.test', endpoint: '/library', method: 'GET',
+    prerequisites: [{ name: 'book', kind: 'fetch-extract', url: 'https://example.test/library', extract: 'title' }],
+  };
+  const schema = resolveReferenceResource('klura://reference#save-strategy-schema').text;
+  assert.throws(() => validateStrategyShape(invalid), error => {
+    const feedback = rejectionToErrorMessage('save_strategy', { reason: 'invalid_shape', shape_issues: [error.message] });
+    assert.match(error.message, /vars/);
+    assert.ok(feedback.includes(schema));
+    return true;
+  });
+  assert.equal(handbookReads, 0);
+});
 
 test('catalog covers every recognized prereq kind', () => {
   const cat = getSaveStrategySchema();

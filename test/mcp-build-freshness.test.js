@@ -33,7 +33,6 @@ function fixture() {
   writeFixtureFile(root, 'mcp-server.js', "'use strict';\n");
   writeFixtureFile(root, 'scripts/write-build-info.js', "'use strict';\n");
   writeFixtureFile(root, 'SKILL.md', '# Fixture skill\n');
-  writeFixtureFile(root, 'REFERENCE.md', '# Fixture reference\n');
   return root;
 }
 
@@ -60,7 +59,6 @@ function checkoutFixture() {
     'factory-compiler.js',
     'factory-compiler.d.ts',
     'SKILL.md',
-    'REFERENCE.md',
   ];
   for (const relative of copyEntries) {
     const source = path.join(runtimeRoot, relative);
@@ -121,6 +119,18 @@ test('compiled artifact bytes changed without a manifest rebuild are rejected', 
       () => assertRuntimeBuildFresh(root),
       (error) => assertBuildError(error, 'runtime_build_invalid'),
     );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('integrity verification covers the generated index read by file-based clients', () => {
+  const root = fixture();
+  try {
+    writeFixtureFile(root, 'dist/reference-index.md', 'Original generated index');
+    writeRuntimeBuildInfo(root);
+    writeFixtureFile(root, 'dist/reference-index.md', 'Changed index');
+    assert.throws(() => assertRuntimeBuildFresh(root), error => assertBuildError(error, 'runtime_build_invalid'));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

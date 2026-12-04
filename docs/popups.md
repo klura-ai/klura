@@ -38,8 +38,6 @@ Every `perform_action` response carries the current `subPages` snapshot when at 
 
 `navigate` always targets `main` — popups change URL by clicking links inside themselves, not by being driven through a top-level navigation tool.
 
-For full schema + examples see `klura://reference#popups`.
-
 ## Recorded-path
 
 A recorded-path step can pin to a sub-page via `step.page: "popup-N"`. At replay, the runtime reads the field, waits briefly for the popup to appear in `session.subPages` (handles the race where a prior step triggered `window.open` but `context.on('page')` hasn't fired yet — capped at `POPUP_OPEN_WAIT_MS`), and routes the action through the resolved handle. If the popup never opens or already closed, the runtime raises a `recorded_step_failed` checkpoint that names the offending handle and the open list.

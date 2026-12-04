@@ -76,6 +76,8 @@ The full tool surface is exported from `runtime/src/index.ts` and re-exposed via
 
 Tools group into eight clusters:
 
+When an indexed network-log read shows the first slice of a long, complete JSON GET response, `response_body_sampled_fields` can show field names from the root object or first array record and its immediate children. Use the names to inspect or correct a reader without repeating the request. The sample describes one record. Its bounded key lists can omit fields. The body and its continuation offset remain available.
+
 ### Session lifecycle
 
 | Tool | Purpose |
@@ -174,11 +176,12 @@ Eight tools wrapping CDP's `Debugger` domain. See [reverse-engineering.md#source
 | `list_listeners()` | Active listeners with status. |
 | `get_events({listener_id?, since?})` | Drain queued events (pull mode). |
 
-### Reference & secrets
+### Help and secrets
+
+The server supplies [Klura’s orientation](../SKILL.md) at startup. Each tool exposes its input schema and returns guidance when an operation needs further input. MCP clients with resource support can request the generated index at `klura://reference` or the strategy schema at `klura://reference#save-strategy-schema`.
 
 | Tool | Purpose |
 | --- | --- |
-| `get_skill_md()` / `get_reference_md()` | Read SKILL.md / REFERENCE.md from the installed `klura` package — the canonical source used by the MCP server and other integrations. |
 | `get_secret(scheme, ref)` | Resolve a `{{secret:scheme:ref}}` placeholder via the configured shell-command resolver. |
 
 **Discovery is LLM-orchestrated.** There is no single `discover()` call — the LLM drives exploration via `start_session` → `perform_action` → `get_network_log` → `save_strategy`. The LLM is the reasoning engine; klura provides the browser and persistence. This means:

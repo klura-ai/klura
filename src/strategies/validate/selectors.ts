@@ -197,7 +197,7 @@ export function validateNoSynthesizedAuthHeaders(data: Strategy): void {
           `Server tokens like CSRF nonces, session signatures, and bearer tokens CANNOT be synthesized client-side ` +
           `because the server validates them against state it issued. Use a page-extract prerequisite instead: ` +
           `\`{kind: "page-extract", url: "<page that contains the token>", vars: {tokenName: {selector: "...", attr: "..."}}}\` ` +
-          `and reference it via \`{{tokenName}}\` in the header. See REFERENCE.md "prerequisites" section.`,
+          `and reference it via \`{{tokenName}}\` in the header.`,
       );
     }
   }

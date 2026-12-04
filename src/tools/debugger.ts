@@ -7,7 +7,7 @@ import { asEnum, ValidationError } from '../validators';
 // paused frames. Backs the RE-path "paused send site" workflow — the agent
 // finds the WebSocket.send call via inspect_ws_frame.js_callstack, drops a
 // breakpoint on it, re-triggers the flow, and reads the encoder out of the
-// paused closure. See runtime/REFERENCE.md#debugger-surface for the full flow.
+// paused closure.
 // Every handler routes through the driver; Playwright backs the CDP Debugger
 // domain, other drivers throw not_implemented.
 
