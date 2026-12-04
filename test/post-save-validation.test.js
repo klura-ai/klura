@@ -31,6 +31,7 @@ const { assessPostSaveVerificationProof, POST_SAVE_PROOF_ASSESSMENT_KINDS, readR
   await import('../dist/strategies/post-save-verification-proof.js');
 
 let mutatingTimeoutRequests = 0;
+let refuseLater = false;
 let notifyDelayedFailureRequest = () => {};
 let finishDelayedFailureResponse = () => {};
 const server = http.createServer((req, res) => {
@@ -43,6 +44,9 @@ const server = http.createServer((req, res) => {
   } else if (req.url === '/transport-only') {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ outcome: 'failure', code: 'surface_missing' }));
+  } else if (req.url === '/refused-later') {
+    res.writeHead(refuseLater ? 403 : 200, { 'content-type': refuseLater ? 'text/html' : 'application/json' });
+    res.end(refuseLater ? '<html>checking your browser</html>' : JSON.stringify({ ok: true, id: 'abc123' }));
   } else if (req.url === '/mutating-timeout') {
     mutatingTimeoutRequests += 1;
     req.resume();
@@ -142,6 +146,26 @@ test('verifySavedStrategy: 2xx → passes, file stays, stamped passed', async ()
   assert.equal(result.proof.runtime_build_id, readRuntimeBuildId());
   assert.equal(result.proof.verifier_contract, 'post-save-verification-v1');
   assert.match(result.proof.strategy_digest, /^[a-f0-9]{64}$/);
+});
+
+test('a site refusing a later run of proven bytes keeps the strategy; unproven bytes are archived', async () => {
+  const capability = 'list_things';
+  writeFetchStrategy('psv-refused-proven', capability, '/refused-later');
+  writeFetchStrategy('psv-refused-unproven', capability, '/refused-later');
+  refuseLater = false;
+  assert.equal((await verifySavedStrategy('psv-refused-proven', capability, {}, pool)).ok, true);
+  refuseLater = true;
+  try {
+    const kept = await verifySavedStrategy('psv-refused-proven', capability, {}, pool);
+    assert.equal(kept.archived, false);
+    assert.equal(kept.classification, 'not_run');
+    assert.match(kept.message ?? '', /refused this run .* HTTP 403/);
+    assert.ok(fs.existsSync(activePath('psv-refused-proven', capability)));
+    const unproven = await verifySavedStrategy('psv-refused-unproven', capability, {}, pool);
+    assert.equal(unproven.archived, true);
+  } finally {
+    refuseLater = false;
+  }
 });
 
 test('verifySavedStrategy: HTTP 2xx with body.ok false → archived as an explicit failure', async () => {

@@ -429,6 +429,74 @@ test('the collection safety gate is not weakened for a local package', () => {
   assert.match(result.issues[0].message, /safe_read/);
 });
 
+function httpCapability() {
+  const contract = capabilityContract();
+  contract.request_origins = contract.navigation_origins;
+  contract.navigation_origins = [];
+  contract.browser_resources = null;
+  contract.outcomes[0].cases[0].strategy_ids = ['product_request'];
+  return {
+    contract,
+    http: {
+      tier: 'fetch',
+      strategy_id: 'product_request',
+      context: 'node',
+      replay: 'safe_read',
+      response_body_limit_bytes: 65_536,
+    },
+  };
+}
+
+test('the local install tool activates the reviewed HTTP strategy from disk', async () => {
+  const platform = 'shop-http';
+  const directory = path.join(TMP, 'skills', platform, 'fetch');
+  fs.mkdirSync(directory, { recursive: true });
+  const strategy = {
+    strategy: 'fetch',
+    baseUrl: 'https://shop.example.test',
+    method: 'GET',
+    endpoint: '/products/{{id}}',
+    params: {},
+    notes: { params: { id: { source: 'caller', description: 'Product ID.', example: 'desk' } } },
+  };
+  fs.writeFileSync(path.join(directory, 'get_product.json'), JSON.stringify(strategy));
+  const input = install({ platform, capabilities: { get_product: httpCapability() } });
+  const result = await TOOL_DEF.handler(input);
+  assert.equal(result.kind, 'local_package_installed', JSON.stringify(result));
+  assert.equal(result.published, false);
+  assert.match(result._hint, /get_product has not been executed/);
+  const source = JSON.parse(fs.readFileSync(result.source_path, 'utf8'));
+  assert.equal(source.package.capabilities.get_product.strategies[0].kind, 'http_request');
+  const installed = new PackageStoreV1(TMP).getInstalled(result.package_id);
+  assert.equal(installed.package_digest, result.package_digest);
+});
+
+test('the local install tool requires one complete strategy block', () => {
+  const both = httpCapability();
+  both.page_script = pageScriptReview();
+  for (const capability of [both, { contract: capabilityContract() }]) {
+    assert.throws(
+      () => installLocalPackage(install({ capabilities: { get_product: capability } })),
+      /exactly one reviewed strategy block/,
+    );
+  }
+  const incomplete = httpCapability();
+  delete incomplete.http.response_body_limit_bytes;
+  assert.throws(
+    () => installLocalPackage(install({ capabilities: { get_product: incomplete } })),
+    /get_product\.http.*response_body_limit_bytes/,
+  );
+});
+
+test('a reviewed HTTP capability requires its saved fetch tier', () => {
+  const result = installLocalPlatformPackage(
+    install({ capabilities: { get_product: httpCapability() } }),
+    savedPlatform(['get_product']),
+  );
+  assert.equal(result.issues[0].code, LOCAL_PACKAGE_AUDIT_CODES.strategyNotInstallable);
+  assert.match(result.issues[0].message, /fetch/);
+});
+
 test('a reviewed capability with no saved page-script is rejected', () => {
   const result = installLocalPlatformPackage(install(), {
     load_platform_capabilities: () => ['get_product'],

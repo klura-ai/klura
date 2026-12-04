@@ -159,7 +159,7 @@ export function installLocalPlatformPackage(
     );
     if (audit.issues.length > 0) return auditFailure(platform, packageId, audit.issues);
 
-    const source = buildPackageSource(input, dependencies.load_strategies ?? loadStrategies);
+    const source = buildPackageSource(input, audit.strategies);
     let compiled: CompiledPublicPackageV1;
     try {
       compiled = compilePublicPackageSource(source);
@@ -299,6 +299,11 @@ function parsePlatformSlug(value: unknown): string {
 }
 
 interface LocalInstallAuditV1 {
+  strategies: {
+    capability: string;
+    local: Strategy;
+    review: ParsedLocalInstallV1['capabilities'][string];
+  }[];
   issues: LocalPackageAuditIssueV1[];
   /** Advisory post-save verification observations, surfaced as one `_hint`. */
   verification_notices: string[];
@@ -306,7 +311,7 @@ interface LocalInstallAuditV1 {
 
 /**
  * Blocking structure only: every reviewed capability must be an active saved
- * capability with a page-script strategy. Post-save semantic verification is
+ * capability with a strategy at the reviewed tier. Post-save semantic verification is
  * observed but advisory — the run this package exists to perform is itself the
  * verification, bounded by the collection's run policy, the caller's bounds,
  * and the origin scheduler.
@@ -318,6 +323,7 @@ function auditLocalInstall(
 ): LocalInstallAuditV1 {
   const issues: LocalPackageAuditIssueV1[] = [];
   const verificationNotices: string[] = [];
+  const strategies: LocalInstallAuditV1['strategies'] = [];
   const saved = loadCapabilities(input.platform).sort(compareText);
   const reviewed = Object.keys(input.capabilities).sort(compareText);
   if (saved.length === 0) {
@@ -327,7 +333,7 @@ function auditLocalInstall(
       message: `No active saved capabilities exist for ${input.platform}.`,
       remedy: `Finish discovery and save a strategy before installing the platform; ${TOOL_NAMES.listPlatformSkills} lists what is active.`,
     });
-    return { issues, verification_notices: verificationNotices };
+    return { issues, strategies, verification_notices: verificationNotices };
   }
   const missingReviewed = reviewed.filter((capability) => !saved.includes(capability));
   if (missingReviewed.length > 0) {
@@ -340,23 +346,24 @@ function auditLocalInstall(
       remedy: 'Save every reviewed capability, or remove it from this local package.',
     });
   }
-  for (const capability of reviewed) {
-    const pageScript = loadLocalStrategies(input.platform, capability).find(
-      (strategy) => strategy.strategy === 'page-script',
+  for (const [capability, review] of Object.entries(input.capabilities)) {
+    const tier = review.http ? 'fetch' : 'page-script';
+    const selected = loadLocalStrategies(input.platform, capability).find(
+      (strategy) => strategy.strategy === tier,
     );
-    if (!pageScript) {
+    if (!selected) {
       issues.push({
         code: LOCAL_PACKAGE_AUDIT_CODES.strategyNotInstallable,
         path: `skills.${input.platform}.${capability}`,
-        message: 'A local package capability requires an active page-script strategy.',
-        remedy:
-          'Save a page-script strategy for this read capability; other tiers remain local-only.',
+        message: `No active ${tier} strategy is saved for this reviewed capability.`,
+        remedy: `Save a ${tier} strategy for this read capability, or review its active tier.`,
       });
       continue;
     }
-    verificationNotices.push(...verificationNotice(input.platform, capability, pageScript));
+    strategies.push({ capability, local: selected, review });
+    verificationNotices.push(...verificationNotice(input.platform, capability, selected));
   }
-  return { issues, verification_notices: verificationNotices };
+  return { issues, strategies, verification_notices: verificationNotices };
 }
 
 function verificationNotice(platform: string, capability: string, strategy: Strategy): string[] {
@@ -383,25 +390,18 @@ function verificationHint(notices: string[]): string | null {
 
 function buildPackageSource(
   input: ParsedLocalInstallV1,
-  loadLocalStrategies: (platform: string, capability: string) => Strategy[],
+  strategies: LocalInstallAuditV1['strategies'],
 ): PublicPackageSourceV1 {
   const capabilities: Record<string, PublicReadCapabilitySourceV1> = {};
-  for (const [capabilityId, capabilityReview] of Object.entries(input.capabilities)) {
-    const local = loadLocalStrategies(input.platform, capabilityId).find(
-      (strategy) => strategy.strategy === 'page-script',
-    );
-    if (!local) {
-      throw new PublicContractError(
-        `skills.${input.platform}.${capabilityId}`,
-        'page-script disappeared after the install audit',
-      );
-    }
-    capabilities[capabilityId] = buildCapabilitySource(local, capabilityReview);
+  for (const { capability, local, review } of strategies) {
+    capabilities[capability] = buildCapabilitySource(local, review);
   }
   return {
     package_source_schema_version: 1,
     package: {
-      package_schema_version: 1,
+      package_schema_version: Object.values(capabilities).some((cap) => cap.effect === 'write')
+        ? 2
+        : 1,
       package_id: input.package_id,
       version: input.version,
       authentication_contracts:

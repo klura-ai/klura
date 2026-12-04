@@ -11,9 +11,6 @@ import { JSON_SCHEMA_LIMITS_V1 } from '../../public/contracts/json-schema';
 /** The most one outcome may carry, as encoded JSON. */
 export const MAX_OUTCOME_BYTES_V1 = 16_384;
 
-/** Rows read from a list to describe it; rows past this add no new shape. */
-const MAX_SAMPLED_ITEMS = 25;
-
 export type InferredSchemaV1 =
   | { type: 'null' }
   | { type: 'boolean' | 'number' | 'string'; nullable?: true }
@@ -88,6 +85,11 @@ export function mergeOutcomeSchemas(
       const merged = mergeOutcomeSchemas(properties[key], schema);
       if (merged) properties[key] = merged;
     }
+    if (Object.keys(properties).length > JSON_SCHEMA_LIMITS_V1.maximumProperties) {
+      throw new OutcomeShapeError(
+        `the rows together exceed ${JSON_SCHEMA_LIMITS_V1.maximumProperties} distinct properties — return the keys a caller reads`,
+      );
+    }
     return {
       type: 'object',
       properties,
@@ -117,7 +119,7 @@ function inferNode(value: unknown, depth: number, path: string): InferredSchemaV
     // schema, and stays that way only if no other row fills the same list.
     if (value.length === 0) return { type: 'array', undescribed_at: path };
     let items: InferredSchemaV1 | undefined;
-    for (const item of value.slice(0, MAX_SAMPLED_ITEMS)) {
+    for (const item of value) {
       items = mergeOutcomeSchemas(items, inferNode(item, depth + 1, `${path}[]`));
     }
     return items ? { type: 'array', items } : { type: 'array', undescribed_at: path };
@@ -172,7 +174,13 @@ function countNodes(schema: InferredSchemaV1): number {
  * type differs between rows, or a list no row filled.
  */
 export function inferOutcomeSchema(value: unknown): InferredSchemaV1 {
-  const schema = inferNode(value, 0, '');
+  return inferOutcomeSchemaFromExamples([value]);
+}
+
+export function inferOutcomeSchemaFromExamples(values: readonly unknown[]): InferredSchemaV1 {
+  let schema: InferredSchemaV1 | undefined;
+  for (const value of values) schema = mergeOutcomeSchemas(schema, inferNode(value, 0, ''));
+  if (!schema) throw new OutcomeShapeError('a result schema needs an observed example');
   const undescribed = firstUndescribedList(schema);
   if (undescribed !== null) {
     throw new OutcomeShapeError(

@@ -20,7 +20,11 @@ import { executeBrowserNavigationStrategy } from '../../consumer/execution/publi
 import { executeBrowserHttpStrategy } from '../../consumer/execution/public-browser/http-executor';
 import { executeBrowserPageScriptStrategy } from '../../consumer/execution/public-browser/page-script-executor';
 import { RunStoreV1, type RunArtifactRefV1 } from '../../consumer/scrape/run-store';
-import { ScrapeRunServiceV1, type LocalScrapeRunResultV1 } from '../../consumer/scrape/run-service';
+import {
+  ScrapeRunServiceV1,
+  type LocalScrapeRunResultV1,
+  type RunSessionBindingV1,
+} from '../../consumer/scrape/run-service';
 import { readCommittedRunItems } from '../../consumer/scrape/result-reader';
 
 /** The default smoke executors: one consumer call and one collection run
@@ -47,13 +51,35 @@ export interface SmokeRunFixtureV1 {
 export interface SmokeRunContextV1 {
   capabilities: PublicToolPackageV1['capabilities'];
   artifact: Omit<RunArtifactRefV1, 'collection_contract_digest'>;
+  session?: RunSessionBindingV1;
 }
 
 export async function smokeCall(
   capability: PublicReadCapabilityV1,
   input: JsonValueV1,
   session?: JsonValueV1,
+  browserMode: { headless?: boolean } = {},
 ): Promise<SmokeExecutionV1> {
+  const { caller, responses, diagnostics } = recordingPublicCaller(browserMode);
+  return {
+    result: await caller.call(
+      capability,
+      input,
+      session === undefined ? {} : { browser_storage_state: session },
+    ),
+    responses,
+    diagnostics,
+  };
+}
+
+export function recordingPublicCaller(browserMode: {
+  headless?: boolean;
+  stopOnRefusedDocument?: boolean;
+}): {
+  caller: PublicCallerV1;
+  responses: SmokeExecutionV1['responses'];
+  diagnostics: PublicExecutionDiagnosticV1[];
+} {
   const responses: SmokeExecutionV1['responses'] = [];
   const diagnostics: PublicExecutionDiagnosticV1[] = [];
   const pageScriptExecutor = async (
@@ -62,7 +88,12 @@ export async function smokeCall(
     options: Parameters<typeof executeBrowserPageScriptStrategy>[2],
   ): Promise<PublicHttpResponseV1> => {
     try {
-      const response = await executeBrowserPageScriptStrategy(target, strategy, options);
+      const response = await executeBrowserPageScriptStrategy(
+        target,
+        strategy,
+        options,
+        browserMode,
+      );
       responses.push({ strategy_id: strategy.strategy_id, response });
       return response;
     } catch (error) {
@@ -75,19 +106,17 @@ export async function smokeCall(
   const caller = new PublicCallerV1(
     recordingHttpExecutor(executeNodeHttpStrategy, responses, diagnostics),
     Math.random,
-    executeBrowserNavigationStrategy,
-    recordingHttpExecutor(executeBrowserHttpStrategy, responses, diagnostics),
+    (target, strategy, options) =>
+      executeBrowserNavigationStrategy(target, strategy, options, browserMode),
+    recordingHttpExecutor(
+      (target, strategy, options) =>
+        executeBrowserHttpStrategy(target, strategy, options, browserMode),
+      responses,
+      diagnostics,
+    ),
     pageScriptExecutor,
   );
-  return {
-    result: await caller.call(
-      capability,
-      input,
-      session === undefined ? {} : { browser_storage_state: session },
-    ),
-    responses,
-    diagnostics,
-  };
+  return { caller, responses, diagnostics };
 }
 
 /** Wraps an http executor so every response it produces — projected exactly as
@@ -123,6 +152,7 @@ export async function smokeRun(
   capability: PublicReadCapabilityV1,
   fixture: SmokeRunFixtureV1,
   context: SmokeRunContextV1,
+  browserMode: { headless?: boolean } = {},
 ): Promise<SmokeRunExecutionV1> {
   const responses: SmokeRunExecutionV1['responses'] = [];
   const diagnostics: PublicExecutionDiagnosticV1[] = [];
@@ -144,7 +174,12 @@ export async function smokeRun(
   ): Promise<PublicHttpResponseV1> =>
     serialize(async () => {
       try {
-        const response = await executeBrowserPageScriptStrategy(target, strategy, options);
+        const response = await executeBrowserPageScriptStrategy(
+          target,
+          strategy,
+          options,
+          browserMode,
+        );
         responses.push({ strategy_id: strategy.strategy_id, response });
         return response;
       } catch (error) {
@@ -168,8 +203,11 @@ export async function smokeRun(
   const caller = new PublicCallerV1(
     serializedHttp(executeNodeHttpStrategy),
     Math.random,
-    executeBrowserNavigationStrategy,
-    serializedHttp(executeBrowserHttpStrategy),
+    (target, strategy, options) =>
+      executeBrowserNavigationStrategy(target, strategy, options, browserMode),
+    serializedHttp((target, strategy, options) =>
+      executeBrowserHttpStrategy(target, strategy, options, browserMode),
+    ),
     pageScriptExecutor,
   );
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'klura-export-run-smoke-'));
@@ -180,6 +218,7 @@ export async function smokeRun(
       artifact: context.artifact,
       owner: capability,
       capabilities: context.capabilities,
+      ...(context.session === undefined ? {} : { session: context.session }),
       input: fixture.input,
       caller_bounds: fixture.caller_bounds,
       ...(fixture.input_mode_id === null ? {} : { input_mode_id: fixture.input_mode_id }),

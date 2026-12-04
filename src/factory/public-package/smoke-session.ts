@@ -6,9 +6,61 @@ import type { PublicCallResultV1 } from '../../consumer/call';
 import { OriginSchedulerV1 } from '../../consumer/execution/origin-scheduler';
 import { openPublicLoginBrowser } from '../../consumer/execution/public-browser/login-browser';
 
+/** Retain browser state only for the reviewed origins selected by discovery. */
+export function memberStateForOrigins<C extends { domain: string }, O extends { origin: string }>(
+  state: { cookies?: C[]; origins?: O[] },
+  origins: readonly string[],
+): { cookies: C[]; origins: O[] } {
+  const hosts = origins.map((origin) => new URL(origin).hostname);
+  return {
+    cookies: (state.cookies ?? []).filter(({ domain }) =>
+      hosts.some(
+        (host) =>
+          host === domain ||
+          (domain.startsWith('.') && (host === domain.slice(1) || host.endsWith(domain))),
+      ),
+    ),
+    origins: (state.origins ?? []).filter((entry) => origins.includes(entry.origin)),
+  };
+}
+
 export type SmokeSessionV1 =
-  | { kind: 'session'; state: JsonValueV1 }
-  | { kind: 'unavailable'; reason: string };
+  | { kind: 'session'; state: JsonValueV1; identity?: string }
+  | { kind: 'unavailable'; reason: string; login_check?: LoginCheckObservationV1 };
+
+/** Sanitized evidence from the reviewed login check; excludes page content,
+ *  URLs, and session values. */
+export type LoginCheckObservationV1 = {
+  result_kind: PublicCallResultV1['kind'];
+  outcome_id?: string;
+  outcome_class?: string;
+  failure_code?: string;
+  execution_diagnostic_kind?: string;
+  execution_phase?: string;
+};
+
+export function observeLoginCheck(result: PublicCallResultV1): LoginCheckObservationV1 {
+  if (result.kind === 'outcome') {
+    return {
+      result_kind: result.kind,
+      outcome_id: result.outcome_id,
+      outcome_class: result.outcome_class,
+    };
+  }
+  if (result.kind !== 'failure') return { result_kind: result.kind };
+
+  const observation: LoginCheckObservationV1 = {
+    result_kind: result.kind,
+    failure_code: result.code,
+  };
+  const diagnostic = 'diagnostic' in result ? result.diagnostic : undefined;
+  if (diagnostic) {
+    observation.execution_diagnostic_kind = diagnostic.kind;
+    if ('phase' in diagnostic) observation.execution_phase = diagnostic.phase;
+    else if ('stage' in diagnostic) observation.execution_phase = diagnostic.stage;
+  }
+  return observation;
+}
 
 export interface SmokeRealmV1 {
   contract: PublicAuthenticationContractV1;
@@ -17,20 +69,26 @@ export interface SmokeRealmV1 {
 
 export type SmokeSessionProviderV1 = (realm: SmokeRealmV1) => Promise<SmokeSessionV1>;
 
-/** The realm whose session the exporter can establish by itself for a
- *  capability — one whose contract carries a grant — with the capability that
- *  checks it; null when the capability declares no realm or a user must act. */
-export function consentRealm(
+/** The capability's reviewed realm and the capability that checks it. */
+export function smokeRealm(
   toolPackage: PublicToolPackageV1,
   capability: PublicReadCapabilityV1,
 ): SmokeRealmV1 | null {
   if (capability.authentication.mode === 'none') return null;
   const contract =
     toolPackage.authentication_contracts[capability.authentication.authentication_contract_id];
-  if (contract === undefined || contract.grant === null) return null;
+  if (contract === undefined) return null;
   const checkCapability = toolPackage.capabilities[contract.check.capability];
   if (checkCapability === undefined) return null;
   return { contract, check_capability: checkCapability };
+}
+
+export function consentRealm(
+  toolPackage: PublicToolPackageV1,
+  capability: PublicReadCapabilityV1,
+): SmokeRealmV1 | null {
+  const realm = smokeRealm(toolPackage, capability);
+  return realm?.contract.kind === 'consent' ? realm : null;
 }
 
 /** Establishes a consent realm's session the way a consumer's first call does:

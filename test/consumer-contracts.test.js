@@ -50,6 +50,7 @@ import {
   parseStrictJson,
   parseValueExpression,
   ConsumerCallServiceV1,
+  ConsumerLocalListingServiceV1,
   ConsumerRunSessionError,
   ConsumerScrapeRunServiceV1,
   ConsumerLoginServiceV1,
@@ -61,6 +62,7 @@ import {
   RunListError,
   InstalledPackageError,
   InstalledPackageResolverV1,
+  LocalPackageInstallerV1,
   inspectStoredRun,
   PackageStoreV1,
   preflightInlineRunOutput,
@@ -70,6 +72,7 @@ import {
   resolveSemanticStops,
   readCommittedRunItems,
   readCommittedRunItemsPage,
+  readConsumerRuntimeVersion,
   readCommittedNodeItems,
   readDataBlob,
   recoverRunState,
@@ -492,6 +495,203 @@ function authenticatedPackageValue() {
   value.manifest_digest = calculatePublicToolPackageManifestDigest(value);
   return value;
 }
+
+function authenticatedActionPackage(method = 'PUT') {
+  const value = authenticatedPackageValue();
+  value.package_schema_version = 2;
+  const action = structuredClone(value.capabilities.get_product);
+  value.capabilities.change_favorite = action;
+  action.effect = 'write';
+  action.authentication.mode = 'required';
+  action.origin_traffic_policies[0].max_redirect_hops = 0;
+  const [strategy] = action.strategies;
+  strategy.replay = 'indeterminate';
+  strategy.request.method = method;
+  strategy.projection = {kind: 'status'};
+  const rule = action.browser_resources.egress_rules.find((entry) => entry.phase === 'runtime_request');
+  rule.methods = [method];
+  const [success] = action.outcomes;
+  success.output_schema = {
+    type: 'object', properties: {status: {type: 'integer'}}, required: ['status'],
+    additionalProperties: false
+  };
+  Object.assign(success.cases[0], {
+    matcher: {op: 'status_in', values: [method === 'DELETE' ? 204 : 201]},
+    projection: {kind: 'body'}, assertions: []
+  });
+  value.manifest_digest = calculatePublicToolPackageManifestDigest(value);
+  return value;
+}
+
+function installDescriptionFixture(home) {
+  const { manifest_digest, ...value } = authenticatedCollectionPackageValue();
+  value.package_id = 'local-demo-shop';
+  value.package_schema_version = 2;
+  value.capabilities.session_check.visibility = 'internal';
+  value.capabilities.change_favorite = authenticatedActionPackage().capabilities.change_favorite;
+  value.capabilities.change_favorite.description = 'Save a product as a favorite.';
+  const source = { package_source_schema_version: 1, package: value };
+  const compiled = compilePublicPackageSource(source);
+  const store = new PackageStoreV1(home);
+  const installer = new LocalPackageInstallerV1(store, readConsumerRuntimeVersion());
+  const { artifact } = installer.install({
+    package_id: value.package_id,
+    bytes: compiled.bytes,
+    source_digest: canonicalJsonDigest(source),
+  });
+  return { artifact, compiled };
+}
+
+test('installed package description exposes public call metadata and the selected input schema', (t) => {
+  const home = mkdtempSync(path.join(os.tmpdir(), 'klura-describe-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const { artifact, compiled } = installDescriptionFixture(home);
+  const service = new ConsumerLocalListingServiceV1(new PackageStoreV1(home));
+  const selector = { package_id: artifact.package_id };
+  const authentication = { mode: 'required', authentication_contract_id: 'account' };
+  const write = {
+    capability: 'change_favorite',
+    description: 'Save a product as a favorite.',
+    effect: 'write',
+    mcp_tool: 'call_package_action',
+    authentication,
+    authentication_kind: 'login',
+    run_supported: false,
+  };
+  const read = {
+    capability: 'get_product',
+    description: 'Get one product.',
+    effect: 'read',
+    mcp_tool: 'call_package_capability',
+    authentication,
+    authentication_kind: 'login',
+    run_supported: true,
+  };
+  const metadata = {
+    result_schema_version: 1,
+    kind: 'installed_package_description',
+    package_id: artifact.package_id,
+    version: artifact.version,
+    package_digest: sha256Digest(compiled.bytes),
+    provenance: 'local',
+  };
+  assert.deepEqual(service.describe(selector), { ...metadata, capabilities: [write, read] });
+  assert.deepEqual(service.describe({ ...selector, capability: 'change_favorite' }), {
+    ...metadata,
+    capabilities: [{ ...write, input_schema: compiled.package.capabilities.change_favorite.input_schema }],
+  });
+  const failure = {
+    result_schema_version: 1,
+    kind: 'consumer_failure',
+    operation: 'describe_installed',
+    package_id: artifact.package_id,
+    retryable: false,
+  };
+  for (const capability of ['session_check', 'nonexistent']) {
+    assert.deepEqual(service.describe({ ...selector, capability }), { ...failure, code: 'capability_not_found' });
+  }
+  assert.deepEqual(service.describe({ package_id: 'local-missing' }), {
+    ...failure, package_id: 'local-missing', code: 'package_not_installed',
+  });
+  assert.deepEqual(service.describe({ ...selector, capability: 1 }), {
+    ...failure, package_id: null, code: 'invalid_options',
+  });
+  writeFileSync(path.join(home, 'packages', artifact.package_digest, 'package.json'), '{}');
+  assert.deepEqual(service.describe(selector), { ...failure, code: 'local_state_invalid' });
+});
+
+test('a fresh MCP client reuses an explicit local account choice and never guesses a different account', async (t) => {
+  const home = mkdtempSync(path.join(os.tmpdir(), 'klura-account-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const { artifact, compiled } = installDescriptionFixture(home);
+  const { createConsumerMcpTools } = require('../dist/consumer/mcp-tools.js');
+  const { ConsumerDaemonRoutesV1 } = require('../dist/consumer/daemon-routes.js');
+  const selectedRealm = { package_id: artifact.package_id, authentication_contract_id: 'account' };
+  const account = { ...selectedRealm, account: 'test' };
+  const named = { ...account, session_name: 'isolated-qa' };
+  const store = new SessionStoreV1(home);
+  const digest = calculateAuthenticationContractDigest(compiled.package.authentication_contracts.account);
+  const commit = (session_name, authentication_contract_digest = digest) => store.commit({
+    ...selectedRealm, session_name, authentication_contract_digest, state: { cookies: [] },
+  });
+  function coldSelect() {
+    const service = new ConsumerSessionServiceV1(new PackageStoreV1(home), readConsumerRuntimeVersion());
+    const routes = new ConsumerDaemonRoutesV1({ selectAccount: (input) => service.selectAccount(input) }, { home });
+    const client = new KluraConsumerClientV1({ invoke_daemon: (route, body) => routes.invoke('POST', route, body) });
+    return createConsumerMcpTools(client).find(tool => tool.name === 'select_package_account').handler;
+  }
+  const selected = { result_schema_version: 1, kind: 'account_selected', ...named };
+  const login = { result_schema_version: 1, kind: 'account_login_required', ...named };
+  assert.deepEqual(await coldSelect()(account), { ...login, session_name: 'test' });
+  commit('personal');
+  assert.deepEqual(await coldSelect()(account), { ...login, kind: 'account_selection_required', session_name: 'test', available_session_names: ['personal'] });
+  commit('isolated-qa');
+  assert.deepEqual(await coldSelect()(named), selected);
+  assert.deepEqual(await coldSelect()({ package_id: artifact.package_id, account: 'test' }), selected);
+  store.clear(named);
+  commit('test');
+  // The remembered session remains the target even if another one has the same name as the label.
+  assert.deepEqual(await coldSelect()(account), login);
+  commit('isolated-qa', '0'.repeat(64));
+  assert.deepEqual(await coldSelect()(account), login);
+  commit('isolated-qa');
+  assert.deepEqual(await coldSelect()(account), selected);
+  assert.equal((await coldSelect()({ ...account, account: '../escape' })).code, 'invalid_options');
+  assert.equal((await coldSelect()({ ...account, package_id: 'local-absent' })).code, 'package_not_installed');
+  assert.equal((await coldSelect()({ ...account, authentication_contract_id: 'other' })).kind, 'authentication_contract_not_found');
+  // No implicit selection is needed if the verified session already has the requested label.
+  assert.deepEqual(await coldSelect()({ ...account, account: 'personal' }), { ...selected, account: 'personal', session_name: 'personal' });
+});
+
+test('version 2 admits a session-bound single favorite action and signs its effect', () => {
+  const {parseVerifiedRegistryPackage} = require('../dist/consumer/registry/package-verification');
+  for (const method of ['PUT', 'DELETE']) {
+    const value = authenticatedActionPackage(method);
+    const parsed = parsePublicToolPackage(value);
+    assert.equal(parsed.capabilities.change_favorite.effect, 'write');
+    assert.equal(parsed.capabilities.get_product.effect, 'read');
+    const {manifest_digest, ...source} = value;
+    const release = compileRegistryReleaseEntry({
+      registry_origin: 'https://registry.example.test',
+      package_source: {package_source_schema_version: 1, package: source},
+      catalog: {display_name: 'Demo', description: 'Manage favorite items.', domains: ['api.example.test'],
+        tags: [], state: 'installable', runtime_range: {minimum_inclusive: '1.0.0', maximum_exclusive: '2.0.0'}}
+    });
+    const index = release.registry_version;
+    assert.equal(index.manifest_digest, manifest_digest);
+    assert.equal(index.capabilities.change_favorite.effect, 'write');
+    assert.equal(Object.hasOwn(index.capabilities.get_product, 'effect'), false);
+    assert.equal(parseVerifiedRegistryPackage(release.package.bytes, parsed.package_id, index).package_schema_version, 2);
+    delete index.capabilities.change_favorite.effect;
+    assert.throws(() => parseVerifiedRegistryPackage(release.package.bytes, parsed.package_id, index), /signed registry projection/);
+  }
+});
+
+test('action contract rejects read paths, broad mutation grants and automatic replays', () => {
+  const changes = [
+    [(v) => { v.package_schema_version = 1; }, /must be read/],
+    [(_, a) => { a.effect = 'read'; }, /action|GET or POST/],
+    [(_, a) => { a.strategies[0].replay = 'safe_read'; }, /indeterminate/],
+    [(_, a) => { a.call_retry_policy.max_retries = 1; }, /retry|retries/],
+    [(_, a) => { a.authentication.mode = 'optional'; }, /named login/],
+    [(_, a) => { a.origin_traffic_policies[0].max_redirect_hops = 1; }, /redirects/],
+    [(_, a) => { a.browser_resources.egress_rules[1].max_requests = 2; }, /mutation route/],
+    [(_, a) => { a.browser_resources.egress_rules[1].route.path = {kind: 'prefix', value: '/'}; }, /mutation route/],
+    [(_, a) => { a.outcomes[0].cases[0].matcher = {op: 'status_in', values: [201, 401]}; }, /reviewed 2xx/],
+    [(v) => { v.authentication_contracts.account.check.capability = 'change_favorite'; }, /check.capability/],
+    [(v) => {
+      const check = v.capabilities.get_product;
+      check.strategies[0].request.method = 'POST';
+      check.browser_resources.egress_rules[1].methods = ['POST'];
+    }, /passive read/]
+  ];
+  for (const [change, reason] of changes) {
+    const value = authenticatedActionPackage();
+    change(value, value.capabilities.change_favorite);
+    value.manifest_digest = calculatePublicToolPackageManifestDigest(value);
+    assert.throws(() => parsePublicToolPackage(value), reason);
+  }
+});
 
 function authenticatedCollectionPackageValue() {
   const value = authenticatedPackageValue();
@@ -2943,6 +3143,27 @@ test('public package source compiler emits deterministic validated package bytes
   );
 });
 
+test('a package update cannot silently reset browser rules for an unchanged program', () => {
+  const { mergeReviewedPackageUpdate } = require('../factory-compiler.js');
+  const pkg = browserPageScriptPackageValue();
+  delete pkg.manifest_digest;
+  pkg.capabilities.get_product.strategies[0].program.source_digest = null;
+  const previous = { package_source_schema_version: 1, package: pkg };
+  const draft = structuredClone(previous);
+  const capability = draft.package.capabilities.get_product;
+  capability.browser_resources.egress_rules =
+    capability.browser_resources.egress_rules.filter(rule => rule.phase !== 'page_script');
+  const program = capability.strategies[0].program;
+  program.expect = { wait: null, egress_rule_ids: [], minimum_matching_requests: 0, maximum_matching_requests: 0 };
+  program.request_body_limits.max_encoded_request_body_bytes_by_rule = {};
+  const replace = new Set(['get_product']);
+  const options = { version: '1.0.1', replace };
+  assert.throws(() => mergeReviewedPackageUpdate(previous, draft, options), /reviewed browser rules/);
+  assert.doesNotThrow(() => mergeReviewedPackageUpdate(previous, draft, {
+    ...options, reviewedBrowserPolicyChanges: replace,
+  }));
+});
+
 test('public package compiler owns reviewed page-script source digests', () => {
   const packageValue = browserPageScriptPackageValue();
   const { manifest_digest: ignoredManifest, ...sourcePackage } = JSON.parse(
@@ -2969,6 +3190,121 @@ test('public package compiler owns reviewed page-script source digests', () => {
       }),
     /source_digest.*must be null in source/,
   );
+});
+
+test('a required search term stays one query value after export without an encoding annotation', () => {
+  const {resolveNavigationUrl} = require('../dist/consumer/execution/public-browser/navigation-helpers');
+  const {resolveUrlTemplate} = require('../dist/execution/vars');
+  const value = browserPageScriptPackageValue();
+  const cap = value.capabilities.get_product;
+  const signed = cap.strategies[0];
+  const template = 'https://shop.example.test/search?section=books&q={{term}}';
+  const local = {strategy:'page-script', prerequisites:[{kind:'js-eval',name:'product_result',binds:'product_result',
+    url:template, expression:'({ok:true})', return_shape:{kind:'object',required_keys:['ok']}}], response:{from:'product_result'}};
+  const input_schema = {type:'object',required:['term'],properties:{term:{type:'string'}},additionalProperties:false};
+  const strategy = exportReviewedLocalPageScriptStrategySource({local_strategy:local,input_schema,strategy_id:'read',
+    wait:signed.wait,interaction:null,expect:signed.program.expect,request_body_limits:signed.program.request_body_limits,replay:'safe_read'});
+  for (const term of ['matrix','Law & Order','C++','Amélie #2','100% / New']) {
+    const args = {term};
+    const url = resolveNavigationUrl(strategy,args,{},['https://shop.example.test']);
+    assert.equal(url,resolveUrlTemplate(template,args,new Set(),'URL'));
+    assert.deepEqual([...new URL(url).searchParams], [['section','books'],['q',term]]);
+  }
+});
+
+test('installed browser navigation preserves optional query inputs, order and encoding', () => {
+  const {inputSchemaFromParams} = require('../dist/factory/public-package/package-readiness');
+  const {resolveNavigationUrl} = require('../dist/consumer/execution/public-browser/navigation-helpers');
+  const {resolveUrlTemplate} = require('../dist/execution/vars');
+  const value = browserPageScriptPackageValue();
+  const cap = value.capabilities.get_product;
+  const signed = cap.strategies[0];
+  const template = 'https://shop.example.test/product?sort=fixed&offset={{index}}&q={{q}}&flag={{flag}}';
+  const local = {strategy:'page-script',notes:{params:{q:{example:'a'},index:{optional:true,example:0},flag:{optional:true,example:false}}},
+    prerequisites:[{kind:'js-eval',name:'product_result',binds:'product_result',url:template,
+      expression:'({ok:true})',return_shape:{kind:'object',required_keys:['ok']}}],
+    response:{from:'product_result',format:'json'}};
+  const schema = inputSchemaFromParams(local);
+  assert.deepEqual(schema.required,['q']);
+  const exported = exportReviewedLocalPageScriptStrategySource({local_strategy:local,input_schema:schema,
+    strategy_id:signed.strategy_id,wait:signed.wait,interaction:null,expect:signed.program.expect,
+    request_body_limits:signed.program.request_body_limits,replay:signed.replay});
+  const {manifest_digest, ...sourcePackage} = value;
+  const built = compilePublicPackageSource({package_source_schema_version:1,package:{...sourcePackage,capabilities:{
+    get_product:{...cap,input_schema:schema,strategies:[exported]}}}});
+  const compiled = built.package.capabilities.get_product.strategies[0];
+  for (const args of [{q:'a & b'},{q:'a/b',index:0},{q:'x=y',index:24,flag:false}]) {
+    assert.equal(resolveNavigationUrl(compiled,args,{},['https://shop.example.test']),
+      resolveUrlTemplate(template,args,new Set(['index','flag']),'local URL'));
+  }
+  const partial = {...local,prerequisites:[{...local.prerequisites[0],url:'https://shop.example.test/{{index}}?offset={{index}}'}]};
+  assert.ok(inputSchemaFromParams(partial).required.includes('index'));
+});
+
+test('a page receives only the templated argument fields and may omit a declared scalar', () => {
+  const {inputSchemaFromParams} = require('../dist/factory/public-package/package-readiness');
+  const {resolveBody} = require('../dist/execution/vars');
+  const {browserFeatureExportRange, assertPackageRuntimeRange} = require('../dist/factory/public-package/compiler');
+  const {manifest_digest, ...source} = browserPageScriptPackageValue();
+  const cap = source.capabilities.get_product;
+  const signed = cap.strategies[0];
+  const template = {count: '{{limit}}', featured: '{{flag}}', note: '{{text}}', mode: 'search', tries: '{{attempts}}'};
+  const step = {kind: 'js-eval', binds: 'result', url: 'https://shop.example.test/search?q={{q}}',
+    expression: '({ok:true})', return_shape: {kind:'object'}, args_template: template};
+  const local = {strategy: 'page-script', notes: {params: {q: {example:'abc'}, attempts: {example: 1},
+    limit: {optional:true, example:10}, flag: {optional:true, example:true}, text: {optional:true, example:''}}},
+    prerequisites: [step], response: {from:'result'}};
+  const schema = inputSchemaFromParams(local);
+  assert.deepEqual(schema.required, ['q', 'attempts']);
+  schema.properties.text.nullable = true;
+  const exported = exportReviewedLocalPageScriptStrategySource({local_strategy:local, input_schema:schema,
+    strategy_id:signed.strategy_id, wait:signed.wait, interaction:null, expect:signed.program.expect,
+    request_body_limits:signed.program.request_body_limits, replay:signed.replay});
+  const build = (strategy, input_schema = schema) => compilePublicPackageSource({package_source_schema_version:1,
+    package:{...source,capabilities:{get_product:{...cap,input_schema,strategies:[strategy]}}}}).package;
+  const pkg = build(exported);
+  const args = pkg.capabilities.get_product.strategies[0].program.arguments;
+  assert.deepEqual(args.omit_missing, ['count', 'featured', 'note']);
+  for (const extra of [{}, {limit:0, flag:false, text:''}, {limit:3, text:null}, {limit:8, text:'yes'}]) {
+    const input = {q:'only for the address', attempts:0, ...extra};
+    const actual = evaluateValueExpression(args, {input, bindings:{}});
+    assert.deepEqual(actual, resolveBody(template, input, new Set(['limit', 'flag', 'text'])));
+    assert.equal(Object.hasOwn(actual, 'q'), false);
+  }
+  const changeArgs = value => ({...exported, program:{...exported.program, arguments:value}});
+  for (const pointer of ['/q','/absent','/limit/deeper','']) {
+    assert.throws(() => build(changeArgs({...args, fields:{...args.fields, count:{op:'input',pointer}}})), /declared optional inputs/);
+  }
+  assert.throws(() => build(changeArgs({op:'object',fields:{nested:args}})), /omit_missing/);
+  assert.throws(() => build({...exported, url:args}), /omit_missing/);
+  assert.throws(() => build(changeArgs({...args, omit_missing:['count','count']})), /distinct fields/);
+  assert.throws(() => build(exported, {...schema,properties:{...schema.properties,limit:{type:'array',items:{type:'integer'}}}}), /declared optional inputs/);
+  for (const args_template of [{count:'prefix-{{limit}}'}, {nested:{count:'{{limit}}'}}, {rows:['{{limit}}']}]) {
+    assert.ok(inputSchemaFromParams({...local,prerequisites:[{...step,args_template}]}).required.includes('limit'));
+  }
+  assert.ok(inputSchemaFromParams({...local,prerequisites:[{...step,url:step.url.replace('search','{{limit}}')}]}).required.includes('limit'));
+  const older = {minimum_inclusive:'0.7.8',maximum_exclusive:'0.8.0'};
+  const supported = browserFeatureExportRange(pkg, older);
+  assert.deepEqual(supported,{...older,minimum_inclusive:'0.7.9'});
+  assert.doesNotThrow(() => assertPackageRuntimeRange(pkg,supported));
+  assert.throws(() => assertPackageRuntimeRange(pkg,older), /optional page argument fields require Klura 0.7.9/);
+  assert.throws(() => browserFeatureExportRange(pkg,{...older,maximum_exclusive:'0.7.9'}), /excludes all runtimes/);
+});
+
+test('static document mode is signed, explicit and requires a capable runtime', () => {
+  const {browserFeatureExportRange, assertPackageRuntimeRange} = require('../dist/factory/public-package/compiler');
+  const {parseBrowserPageScriptStrategy} = require('../dist/public/contracts/browser-page-script');
+  const pkg = browserPageScriptPackageValue();
+  const cap = pkg.capabilities.get_product, strategy = cap.strategies[0];
+  const parse = s => parseBrowserPageScriptStrategy(s, 'strategy', cap.input_schema);
+  assert.equal(Object.hasOwn(parse(strategy),'site_javascript'),false);
+  strategy.site_javascript = 'disabled';
+  assert.equal(parse(strategy).site_javascript,'disabled');
+  assert.throws(() => parse({...strategy,site_javascript:true}), /site_javascript/);
+  assert.throws(() => parse({...strategy,interaction:{}}), /without interaction/);
+  const old = {minimum_inclusive:'0.7.8',maximum_exclusive:'0.8.0'};
+  assert.throws(() => assertPackageRuntimeRange(pkg,old), /static document readers require Klura 0.7.9/);
+  assert.equal(browserFeatureExportRange(pkg,old).minimum_inclusive,'0.7.9');
 });
 
 test('strict local js-eval export compiles into an installable reviewed page script', () => {
@@ -3020,7 +3356,7 @@ test('strict local js-eval export compiles into an installable reviewed page scr
     op: 'concat',
     values: [
       { op: 'literal', value: 'https://shop.example.test/product?id=' },
-      { op: 'to_string', value: { op: 'input', pointer: '/id' } },
+      { op: 'url_encode', value: { op: 'to_string', value: { op: 'input', pointer: '/id' } } },
     ],
   });
 
@@ -3042,6 +3378,25 @@ test('strict local js-eval export compiles into an installable reviewed page scr
       .strategies[0].kind,
     'browser_page_script',
   );
+
+  localStrategy.prerequisites[0].url_query_encoding = 'component';
+  const encoded = exportReviewedLocalPageScriptStrategySource({
+    local_strategy: localStrategy,
+    input_schema: packageValue.capabilities.get_product.input_schema,
+    strategy_id: publicStrategy.strategy_id,
+    wait: publicStrategy.wait,
+    interaction: publicStrategy.interaction,
+    expect: publicStrategy.program.expect,
+    request_body_limits: publicStrategy.program.request_body_limits,
+    replay: publicStrategy.replay,
+  });
+  assert.deepEqual(encoded.url.values[1], {
+    op: 'url_encode',
+    value: { op: 'to_string', value: { op: 'input', pointer: '/id' } },
+  });
+  assert.deepEqual(encoded.program.arguments, exported.program.arguments);
+  assert.equal(evaluateValueExpression(encoded.url, {input:{id:'x&size=9'},bindings:{}}),
+    'https://shop.example.test/product?id=x%26size%3D9');
 
   const mismatched = JSON.parse(canonicalJson(localStrategy));
   mismatched.response.from = 'other_result';
@@ -5190,10 +5545,57 @@ test('local session storage encrypts immutable generations and protects a run le
   }
 });
 
+test('offline member run fixtures exercise both cursor inputs and reject duplicate row identities', async () => {
+  const { syntheticMemberRunFixture } = require('../dist/factory/public-package/member-fixture');
+  const { manifest_digest, ...value } = authenticatedCollectionPackageValue();
+  value.capabilities.session_check.visibility = 'internal';
+  const cap = value.capabilities.get_product;
+  const collection = semanticCutoffPackageValue().capabilities.get_product.collection;
+  collection.semantic_stops = [];
+  collection.run_policy.max_requests = 2 * cap.max_target_requests_per_call;
+  collection.inline_output_bound = null;
+  collection.item_schema = {
+    type: 'object', properties: { id: { type: 'string', minLength: 1, maxLength: 32 } },
+    required: ['id'], additionalProperties: false,
+  };
+  cap.collection = collection;
+  cap.input_schema.properties.cursor = { type: 'string', minLength: 1, maxLength: 16 };
+  const success = cap.outcomes[0];
+  success.output_schema = {
+    type: 'object',
+    properties: {
+      items: { type: 'array', items: collection.item_schema, minItems: 1, maxItems: 8 },
+      next: { type: 'string', minLength: 1, maxLength: 16 },
+    },
+    required: ['items'], additionalProperties: false,
+  };
+  Object.assign(success.cases[0], {
+    matcher: { op: 'status_in', values: [200] }, projection: { kind: 'body' }, assertions: [],
+  });
+  const source = { package_source_schema_version: 1, package: value };
+  const create = () => syntheticMemberRunFixture(source, 'get_product', 'by_id', 'success', success.cases[0].case_id);
+  const fixture = await create();
+  assert.equal(fixture.responses.length, 2);
+  assert.equal(fixture.expected.result.stop.kind, 'source_exhausted');
+  assert.equal(fixture.expected.result.summary.items_duplicate, 0);
+  assert.equal(new Set(fixture.expected.items.map(row => row.id)).size, 2);
+  assert.ok(fixture.responses[0].response.body.next);
+  assert.equal(Object.hasOwn(fixture.responses[1].response.body, 'next'), false);
+  collection.item_schema.properties.id.enum = ['same'];
+  await assert.rejects(create(), /synthetic example/);
+});
+
 test('consumer scrape runs pin one encrypted session generation until their terminal result', async () => {
   const home = mkdtempSync(path.join(os.tmpdir(), 'klura-session-run-'));
   try {
     const value = authenticatedCollectionPackageValue();
+    // A member collection may use an optional-login page in the same realm.
+    // Its caller still needs the named session required by the collection.
+    value.capabilities.product_page = structuredClone(value.capabilities.get_product);
+    value.capabilities.product_page.collection = null;
+    value.capabilities.product_page.authentication.mode = 'optional';
+    value.capabilities.get_product.collection.task_kinds[0].capability = 'product_page';
+    value.manifest_digest = calculatePublicToolPackageManifestDigest(value);
     const bytes = Buffer.from(canonicalJson(value), 'utf8');
     const packageDigest = sha256Digest(bytes);
     const store = new PackageStoreV1(home);
@@ -6436,6 +6838,15 @@ test('consumer call service checks a selected local browser session before an au
     assert.deepEqual(stale.result, { kind: 'failure', code: 'session_invalid', attempts: 0 });
     assert.equal(calls.length, 2);
 
+    const requestedCheck = await service.call({
+      package_id: 'ikea',
+      capability: 'get_product',
+      input: { id: 'session' },
+      options: { session_name: 'default' },
+    });
+    assert.equal(requestedCheck.result.kind, 'outcome');
+    assert.deepEqual(calls.slice(2).map(call => call.input), [{ id: 'session' }]);
+
     const sessions = new ConsumerSessionServiceV1(store, '0.6.2');
     assert.deepEqual(sessions.clear({ package_id: 'ikea' }), {
       kind: 'session_cleared',
@@ -6808,6 +7219,7 @@ test('a page script under a login session is GET-only; under a consent session i
     check: { capability: 'read', input: {}, authenticated_outcome_ids: ['ok'] },
   });
   const capability = (methods) => ({
+    effect: 'read',
     authentication: { mode: 'optional', authentication_contract_id: 'realm' },
     strategies: [{ kind: 'browser_page_script' }],
     browser_resources: { egress_rules: [{ methods }] },
@@ -7116,4 +7528,127 @@ test('a local js-eval returning an array or a JSON string exports as the same pr
     () => exportWith(local({ kind: 'number' }, '1')),
     /must be object, array, or a string holding JSON/,
   );
+});
+
+test('guarded actions require a safe read of the same account and input within the action budget', () => {
+  const fixture = () => {
+    const value = authenticatedActionPackage();
+    const read = value.capabilities.membership = structuredClone(value.capabilities.get_product);
+    read.authentication.mode = 'required';
+    const action = value.capabilities.change_favorite;
+    action.max_target_requests_per_call = 2 + 2 * read.max_target_requests_per_call;
+    action.control = { kind: 'ensure_state', capability: 'membership', state_pointer: '/saved',
+      desired: true, bindings: { item: '/id' } };
+    return { value, read, action };
+  };
+  function compile({ value }) {
+    value.manifest_digest = calculatePublicToolPackageManifestDigest(value);
+    return parsePublicToolPackage(value);
+  }
+  assert.equal(compile(fixture()).capabilities.change_favorite.control.desired, true);
+  for (const [edit, pattern] of [
+    [c => { c.action.control.capability = 'change_favorite'; }, /same required login/],
+    [c => { c.read.authentication.mode = 'optional'; }, /same required login/],
+    [c => { c.read.strategies[0].replay = 'indeterminate'; }, /safe GET and HEAD/],
+    [c => { c.read.browser_resources.egress_rules[1].methods.push('POST'); }, /safe GET and HEAD/],
+    [c => { c.action.input_schema.properties.id.maxLength = 10; }, /same input/],
+    [c => { c.action.max_target_requests_per_call--; }, /two inspections/],
+    [c => { c.action.control.desired = 'true'; }, /boolean desired/],
+  ]) {
+    const testCase = fixture();
+    edit(testCase);
+    assert.throws(() => compile(testCase), pattern);
+  }
+});
+
+test('guarded actions enter the account queue before checking the named session', async t => {
+  const home = mkdtempSync(path.join(os.tmpdir(), 'klura-account-queue-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+
+  const { manifest_digest, ...value } = authenticatedActionPackage();
+  value.package_id = 'local-queue-test';
+  const read = value.capabilities.membership = structuredClone(value.capabilities.get_product);
+  read.authentication.mode = 'required';
+  const action = value.capabilities.change_favorite;
+  action.control = { kind: 'ensure_state', capability: 'membership', state_pointer: '/saved',
+    desired: true, bindings: { item: '/id' } };
+  action.max_target_requests_per_call = 2 + 2 * read.max_target_requests_per_call;
+  const source = { package_source_schema_version: 1, package: value };
+  const compiled = compilePublicPackageSource(source);
+  const store = new PackageStoreV1(home);
+  const runtime = readConsumerRuntimeVersion();
+  const { artifact } = new LocalPackageInstallerV1(store, runtime).install({
+    package_id: value.package_id, bytes: compiled.bytes, source_digest: canonicalJsonDigest(source),
+  });
+
+  const sessions = new SessionStoreV1(home);
+  const digest = calculateAuthenticationContractDigest(compiled.package.authentication_contracts.account);
+  const scenarios = {
+    replace: 'the next ordinary call uses a replacement session',
+    clear: 'the next ordinary call stops on a cleared session',
+    approved: 'a matching approval permits the original session and package',
+    'approved-session-changed': 'a scoped call rejects a replacement session after waiting in the queue',
+    'approved-package-changed': 'a scoped call rejects a different installed package',
+  };
+  for (const [edit, description] of Object.entries(scenarios)) {
+    await t.test(description, async () => {
+      const realm = { package_id: value.package_id, authentication_contract_id: 'account', session_name: edit };
+      const commit = marker => sessions.commit({ ...realm, authentication_contract_digest: digest, state: { marker } });
+      const original = commit('original');
+      let signalFirstCheck, releaseFirstCheck;
+      const firstChecking = new Promise(resolve => { signalFirstCheck = resolve; });
+      const holdFirst = new Promise(resolve => { releaseFirstCheck = resolve; });
+      const events = [];
+      const caller = {
+        call: async (_capability, _input, options) => {
+          events.push('check ' + options.browser_storage_state.marker);
+          if (events.length === 1) {
+            signalFirstCheck();
+            await holdFirst;
+          }
+          return { kind: 'outcome', outcome_class: 'success', outcome_id: 'success', attempts: 1 };
+        },
+        callAction: async (_capability, input, options) => {
+          events.push(input.id + ' ' + options.browser_storage_state.marker);
+          return { kind: 'action_state_confirmed', state: true, dispatch: 'attempted', attempts: 1 };
+        },
+      };
+      const service = new ConsumerCallServiceV1(store, runtime, caller);
+      const invoke = (id, approval_scope) => service.callAction({
+        package_id: realm.package_id, capability: 'change_favorite', input: { id },
+        options: { session_name: realm.session_name, ...(approval_scope ? { approval_scope } : {}) },
+      });
+      const first = invoke('first');
+      await firstChecking;
+      const scope = { package_digest: artifact.package_digest, state_digest: original.state_digest };
+      if (edit === 'approved-package-changed') scope.package_digest = '0'.repeat(64);
+      const second = invoke('second', edit.startsWith('approved') ? scope : undefined);
+      // Drain any unqueued work before changing the saved session, without relying on clock timing.
+      await new Promise(resolve => setImmediate(resolve));
+      if (edit === 'replace' || edit === 'approved-session-changed') commit('renewed');
+      if (edit === 'clear') sessions.clear(realm);
+      releaseFirstCheck();
+      const [firstCall, secondCall] = await Promise.all([first, second]);
+      assert.equal(firstCall.result.kind, 'action_state_confirmed');
+      if (edit === 'replace') {
+        assert.deepEqual(events, ['check original', 'first original', 'check renewed', 'second renewed']);
+        assert.equal(secondCall.result.kind, 'action_state_confirmed');
+      } else if (edit === 'approved') {
+        assert.deepEqual(events, ['check original', 'first original', 'check original', 'second original']);
+        assert.equal(secondCall.result.kind, 'action_state_confirmed');
+      } else {
+        assert.deepEqual(events, ['check original', 'first original']);
+        const code = edit === 'clear' ? 'session_required' : 'approval_scope_changed';
+        assert.deepEqual(secondCall.result, { kind: 'failure', code, attempts: 0 });
+        if (edit.startsWith('approved')) {
+          const read = await service.call({
+            package_id: realm.package_id, capability: 'membership', input: { id: 'test' },
+            options: { session_name: realm.session_name, approval_scope: scope },
+          });
+          assert.deepEqual(read.result, { kind: 'failure', code: 'approval_scope_changed', attempts: 0 });
+          assert.deepEqual(events, ['check original', 'first original']);
+        }
+      }
+    });
+  }
 });

@@ -161,6 +161,22 @@ test('a list empty in one row is described by a row that fills it', () => {
   assert.throws(() => inferOutcomeSchema([]), OutcomeShapeError);
 });
 
+test('late rows describe missing and nullable fields and reveal incompatible types', () => {
+  const rows = Array.from({ length: 35 }, () => ({ year: 2025, address: 'A', tags: [] }));
+  rows.push({ address: null, tags: ['late'] });
+  const shape = inferOutcomeSchema({ rows }).properties.rows.items;
+  assert.deepEqual(shape.required, ['tags']);
+  assert.equal(shape.properties.address.nullable, true);
+  assert.equal(shape.properties.tags.items.type, 'string');
+  assert.throws(() => inferOutcomeSchema({ rows: [...rows, { address: 42 }] }), /string in one row and number/);
+});
+
+test('the union of differently shaped rows stays within the signed property limit', () => {
+  const rows = Array.from({ length: 65 }, (_, i) => ({ ['field' + i]: i }));
+  assert.equal(Object.keys(inferOutcomeSchema(rows.slice(0, 64)).items.properties).length, 64);
+  assert.throws(() => inferOutcomeSchema(rows), /64 distinct properties/);
+});
+
 test('an oversized listing passes on a static request, where the package cuts rows', () => {
   const rows = Array.from({ length: 400 }, (_, i) => ({
     id: i,

@@ -1,0 +1,10 @@
+{
+  "execution": "e6a41eb1f0dfebe5c38ccd634a651994af0a1a73d00b456cdba697d71dd3113f",
+  "compatible_with": "dc286b5d0a6102cc0d18fcc7c0b2a54dbeea2d4b4501e81f6d2bf40dca3e2ec8",
+  "previous_builds": [
+    {
+      "build": "cf84c824c4a52780771b76829389d427453dfbabdbb87f463e425f464c32d159",
+      "digest": "b64fb7d1f42071d6123e3e7cf6613066a02bf33d59b782f5e26af28ae4a5e3da"
+    }
+  ]
+}

@@ -16,6 +16,7 @@ import {
   runtimeSupportsVersion,
   type PackageIdV1,
   type PackageVersionV1,
+  type RuntimeRangeV1,
 } from '../../public/contracts/common';
 import { readConsumerRuntimeVersion } from '../../consumer/runtime-version';
 import {
@@ -24,6 +25,7 @@ import {
   REGISTRY_CATALOG_SCHEMA_VERSION,
   REGISTRY_RELEASE_CATALOG_KEYS,
   type RegistryCatalogManifestV1,
+  type RegistryReleaseStateV1,
 } from '../../public/contracts/registry-catalog';
 import { TOOLS_PACKAGE_LAYOUT_V1 } from './tools-layout';
 import { asPlatformSlug, ValidationError } from '../../validators';
@@ -80,6 +82,22 @@ export function parseToolsRepositoryPath(value: unknown): string {
   return resolved;
 }
 
+export function assertExportingRuntimeInRange(
+  state: RegistryReleaseStateV1,
+  runtimeRange: RuntimeRangeV1,
+): void {
+  // Fixtures are smoke-verified under the exporting runtime, so an installable
+  // release may only promise a compatibility window that covers it.
+  const exportingRuntime = parsePackageVersion(readConsumerRuntimeVersion(), 'runtime.version');
+  if (state === 'installable' && !runtimeSupportsVersion(runtimeRange, exportingRuntime)) {
+    throw new PublicContractError(
+      'platform_export.review.catalog.runtime_range',
+      `must include the exporting runtime ${exportingRuntime}: this export verifies fixtures ` +
+        `under that runtime, and [${runtimeRange.minimum_inclusive}, ${runtimeRange.maximum_exclusive}) excludes it`,
+    );
+  }
+}
+
 export function parseExportReview(value: unknown): ParsedExportReviewV1 {
   const review = parseExactRecord(value, 'platform_export.review', [
     'package_id',
@@ -99,16 +117,7 @@ export function parseExportReview(value: unknown): ParsedExportReviewV1 {
     catalog.runtime_range,
     'platform_export.review.catalog.runtime_range',
   );
-  // Fixtures are smoke-verified under the exporting runtime, so an installable
-  // release may only promise a compatibility window that covers it.
-  const exportingRuntime = parsePackageVersion(readConsumerRuntimeVersion(), 'runtime.version');
-  if (state === 'installable' && !runtimeSupportsVersion(runtimeRange, exportingRuntime)) {
-    throw new PublicContractError(
-      'platform_export.review.catalog.runtime_range',
-      `must include the exporting runtime ${exportingRuntime}: this export verifies fixtures ` +
-        `under that runtime, and [${runtimeRange.minimum_inclusive}, ${runtimeRange.maximum_exclusive}) excludes it`,
-    );
-  }
+  assertExportingRuntimeInRange(state, runtimeRange);
   // The written registry.json is validated here, before any smoke traffic,
   // through the same manifest contract every registry-side reader parses.
   const registryManifest = parseRegistryCatalogManifest(
