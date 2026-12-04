@@ -9,6 +9,7 @@ import {
   type PackageVersionV1,
   type StableContractIdV1,
 } from './common';
+import { isSignedDownloadUrl } from '../../utils/signed-download-url';
 import { assertJsonValue, parseStrictJson, type JsonValueV1 } from './json';
 
 /**
@@ -111,6 +112,32 @@ const FIXTURE_KEYS = [
 
 /** Parses one fixture value into its exact discriminated call or run shape. */
 export function parsePublicPackageFixture(value: unknown, field: string): PublicPackageFixtureV1 {
+  const fixture = parseFixtureShape(value, field);
+  if (hasSignedDownloadUrl(fixture)) {
+    throw new PublicContractError(
+      field,
+      'contains a time-limited signed URL. Save the stable result fields and generate the fixture again.',
+    );
+  }
+  return fixture;
+}
+
+// Check the typed fixture after its depth and shape have been validated. An
+// expired URL is just as unsuitable for a distributed replay as a fresh one.
+function hasSignedDownloadUrl(value: unknown): boolean {
+  if (value && typeof value === 'object') {
+    return Object.values(value).some(hasSignedDownloadUrl);
+  }
+  if (typeof value !== 'string' || !/^https?:\/\//i.test(value) || !value.includes('?'))
+    return false;
+  try {
+    return isSignedDownloadUrl(new URL(value));
+  } catch {
+    return false;
+  }
+}
+
+function parseFixtureShape(value: unknown, field: string): PublicPackageFixtureV1 {
   const record = parseExactRecord(value, field, FIXTURE_KEYS);
   if (record.fixture_schema_version !== PACKAGE_FIXTURE_SCHEMA_VERSION) {
     throw new PublicContractError(

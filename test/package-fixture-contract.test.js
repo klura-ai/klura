@@ -269,3 +269,26 @@ test('coverage assessment batches every issue in one pass', () => {
     [],
   );
 });
+
+test('fixture admission rejects time-limited signed links in observations, inputs and results', () => {
+  for (const [fixture, location, url] of [
+    [callFixture(), 'response', 'https://media.example/cc?sig=private-value&expire=1234567890'],
+    [callFixture(), 'input', 'https://media.example/cc?Expires=3999999999&Signature=private-value'],
+    [runFixture(), 'items', 'https://media.example/cc?X-Amz-Expires=60&X-Amz-Signature=private-value'],
+  ]) {
+    if (location === 'response') fixture.responses[0].response.body.link = url;
+    if (location === 'input') fixture.input.link = url;
+    if (location === 'items') fixture.expected.items.push({ link: url });
+    assert.throws(() => parsePublicPackageFixtureBytes(JSON.stringify(fixture), 'fixture'), error =>
+      error.message.includes('time-limited signed URL') && !error.message.includes('private-value'));
+  }
+});
+
+test('fixture admission retains ordinary links and dates without an access signature', () => {
+  const fixture = callFixture();
+  fixture.input.links = [
+    'https://media.example/watch?id=123', 'https://media.example/search?expire=1234567890',
+    'https://media.example/dictionary?signature=music', 'https://media.example/cc?expire=1234567890&sig=',
+  ];
+  assert.deepEqual(parsePublicPackageFixture(fixture, 'fixture'), fixture);
+});
