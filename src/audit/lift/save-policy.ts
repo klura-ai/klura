@@ -19,6 +19,7 @@
 import { SAVE_ORIGINS, type SaveOrigin } from '../../vocab';
 import type { AuditInput, AuditRejection, AuditResult, Issue } from '../index';
 import type { Strategy } from '../../strategies/skills';
+import { collectScannedFields } from '../../strategies/validate/helpers';
 import type { Session } from '../../drivers/types/session';
 import type { ObservedSiblingItem } from '../../gate/save-audit';
 import type { ParamObservation } from '../../response/session-observations';
@@ -35,6 +36,7 @@ import { trackRejectionAndMaybeBounce } from './save-rejection-bounce';
  *  no-op (e.g. `unobserved_url` skips when `observedUrls` is undefined,
  *  but treats an explicit empty list as "the session captured nothing"). */
 export interface SaveEvidence {
+  observedNavigationUrl?: string;
   sessionId?: string;
   session?: Session | null;
   observedSiblings?: ObservedSiblingItem[];
@@ -119,6 +121,8 @@ function ctxFromEvidence(
   // to the unobserved_url detector (absent evidence vs "captured nothing")
   // — forward exactly what the producer supplied.
   if (evidence?.observedUrls !== undefined) ctx.observedUrls = evidence.observedUrls;
+  if (evidence?.observedNavigationUrl !== undefined)
+    ctx.observedNavigationUrl = evidence.observedNavigationUrl;
   if (evidence?.previousStrategy !== undefined) ctx.previousStrategy = evidence.previousStrategy;
   return ctx;
 }
@@ -140,7 +144,11 @@ export function evaluateSavePolicy(input: SavePolicyInput): AuditResult {
   const ctx = ctxFromEvidence(platform, capability, evidence);
 
   if (origin === SAVE_ORIGINS.agentExplicit) {
-    return saveStrategyAudit.process(strategy, ctx, input.auditInput ?? {});
+    return saveStrategyAudit.process(
+      strategy,
+      ctx,
+      nestLiteralAnswers(input.auditInput ?? {}, strategy),
+    );
   }
 
   saveStrategyAudit.runShapeChecks(strategy, ctx);
@@ -154,6 +162,36 @@ export function evaluateSavePolicy(input: SavePolicyInput): AuditResult {
     persistWarningsOnRuntimeMeta(strategy, allWarnings);
   }
   return { status: 'committed', warnings: allWarnings };
+}
+
+// Some workers flatten the classifier and checklist path into one JSON key.
+// Regroup their explicit answers on retry. The normal checklist still rejects
+// unknown paths, missing answers and values inconsistent with the strategy.
+function nestLiteralAnswers(input: AuditInput, strategy: Strategy): AuditInput {
+  const { answers } = input;
+  if (!input.token || !answers) return input;
+  const prefix = 'literal_provenance_';
+  const flat = Object.keys(answers).filter((key) => key.startsWith(prefix));
+  if (!flat.length) return input;
+  if (Object.hasOwn(answers, 'literal_provenance')) {
+    throw Error(
+      'invalid_strategy: put all literal classifications inside audit_answers.literal_provenance when using that object.',
+    );
+  }
+  const paths = new Set(collectScannedFields(strategy).map((field) => field.path));
+  if (flat.some((key) => !paths.has(key.slice(prefix.length)))) {
+    throw Error(
+      'invalid_strategy: use the exact checklist field paths as keys inside audit_answers.literal_provenance.',
+    );
+  }
+  const flatKeys = new Set(flat);
+  const grouped: typeof answers = Object.fromEntries(
+    Object.entries(answers).filter(([key]) => !flatKeys.has(key)),
+  );
+  grouped.literal_provenance = Object.fromEntries(
+    flat.map((key) => [key.slice(prefix.length), answers[key]]),
+  );
+  return { ...input, answers: grouped };
 }
 
 /** Input to the rejection-bounce policy. `renderedMessage` is the normal

@@ -41,7 +41,7 @@ test('a single enormous URL is truncated in the checklist', () => {
 
 test('the truncation says how much was cut rather than hiding it', () => {
   const [first] = collectObservedSiblingsForAudit(sessionWith(1, 500_000), 'x', strategy);
-  if (first && first.url.length > 0) assert.match(first.url, /…\[\d+ chars\]/);
+  if (first && first.url.length > 0) assert.match(first.url, /…\[\d+ chars; sha256:[a-f0-9]{12}\]/);
 });
 
 test('the endpoint count stays bounded by the collector', () => {
@@ -65,4 +65,25 @@ test('an ordinary small capture is unchanged', () => {
   const siblings = collectObservedSiblingsForAudit(sessionWith(3, 20), 'x', strategy);
   assert.ok(siblings.length <= 3);
   assert.ok(siblings.every((s) => !s.url.includes('…')));
+});
+
+test('distinct long paths sharing the display prefix keep separate audit keys', () => {
+  const common = `/api/${'x'.repeat(220)}`;
+  const session = {
+    intercepted: [
+      { url: `https://x.example${common}a`, method: 'GET', status: 200 },
+      { url: `https://x.example${common}b`, method: 'GET', status: 200 },
+    ],
+    savedCapabilities: [],
+  };
+
+  const siblings = collectObservedSiblingsForAudit(session, 'x', strategy);
+  assert.equal(siblings.length, 2);
+  assert.notEqual(siblings[0].key, siblings[1].key);
+  assert.notEqual(siblings[0].url, siblings[1].url);
+  for (const sibling of siblings) {
+    assert.ok(sibling.key.length < 300, `key still ${sibling.key.length} chars`);
+    assert.ok(sibling.url.length < 300, `url still ${sibling.url.length} chars`);
+    assert.match(sibling.key, /sha256:[a-f0-9]{12}/);
+  }
 });

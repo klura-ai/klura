@@ -178,9 +178,8 @@ export function computeSessionObligation(session: Session): SessionObligation | 
         `Do not tell the user the task is complete — klura has persisted nothing, the next run starts from zero. ` +
         `Before ending your turn, call \`save_strategy\`. ` +
         `If it returns \`save_strategy_rejected\`, re-call save_strategy WITH the returned \`audit_token\` plus ` +
-        `\`audit_answers\` for any open items — the rejection IS the iteration loop, not a stop signal. ` +
-        `In unattended runs, retry with just \`audit_token\` and the embedder's decider auto-resolves user_confirmation. ` +
-        `Expect 1-3 retries before the save lands — that's normal. ` +
+        `\`audit_answers\` for the outstanding items in one reply. ` +
+        `A registered confirmation decider can supply user_confirmation. Answer every other open item. ` +
         `${ABORT_SESSION_HINT} ` +
         `Do not end your turn yet.`,
     };

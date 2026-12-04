@@ -15,39 +15,32 @@ import {
   validateObservedSiblings,
   validateCallerInputKindsAndEnums,
   listDeclaredPrereqBinds,
-  type AuditAnswers,
   type LiteralClassification,
   type LiteralItem,
   type NameSegmentItem,
 } from '../../gate/save-audit';
 import { isLookupSurfaceOwnerCapability } from '../../gate/save-audit-lookup';
-import { collectScannedFields } from '../../strategies/validate/helpers';
+import { collectScannedFields, isPlainObject } from '../../strategies/validate/helpers';
 import { parseSecretReference } from '../../identity/secret-reference';
 
-// Resolve the placeholders in a field's value. A field with a single distinct
-// placeholder name `{{X}}` (any number of repetitions) is unambiguous: X
-// either matches a declared prereq.binds (→ prereq_output) or it doesn't
-// (→ caller_input). Multiple distinct placeholder names, or no placeholder
-// at all, leave the field for the agent to classify.
-function autoClassifyTemplatedItem(
+// Keep each distinct binding in source order so that every name is validated.
+function templatedBindings(
   value: string,
   prereqBinds: ReadonlySet<string>,
-): LiteralClassification | null {
-  const names: string[] = [];
+): LiteralClassification[] {
+  const names = new Set<string>();
   let cursor = 0;
   while (cursor < value.length) {
     const open = value.indexOf('{{', cursor);
     if (open < 0) break;
     const close = value.indexOf('}}', open + 2);
     if (close < 0) break;
-    names.push(value.slice(open + 2, close));
+    names.add(value.slice(open + 2, close));
     cursor = close + 2;
   }
-  const name = names[0];
-  if (name === undefined) return null;
-  const distinct = new Set(names);
-  if (distinct.size !== 1) return null;
-  return prereqBinds.has(name) ? { prereq_output: name } : { caller_input: name };
+  return Array.from(names, (name) =>
+    prereqBinds.has(name) ? { prereq_output: name } : { caller_input: name },
+  );
 }
 
 // Build the literal items the agent classifies. Each item carries an
@@ -55,15 +48,63 @@ function autoClassifyTemplatedItem(
 // directly from the strategy's placeholders + prereq.binds — the agent is
 // free to omit `audit_answers.literal_provenance[<path>]` for those entries
 // and the audit fills in.
-function literalItems(data: Strategy): LiteralItem[] {
+function literalItems(data: Strategy, ctx: SaveStrategyCtx): LiteralItem[] {
   const fields = collectScannedFields(data).filter((field) => !parseSecretReference(field.value));
   const prereqBinds = new Set(listDeclaredPrereqBinds(data));
   return fields.map((f) => {
-    const auto = autoClassifyTemplatedItem(f.value, prereqBinds);
-    return auto
-      ? { path: f.path, value: f.value, auto_classified: auto }
-      : { path: f.path, value: f.value };
+    const bindings = templatedBindings(f.value, prereqBinds);
+    // discoverObservedPage has verified this exact template against every
+    // ordered example. Each whole input slot is still checked individually.
+    if (f.path === 'prerequisites[0].url' && f.value === ctx.observedNavigationUrl) {
+      if (!bindings.length) return { ...f, auto_classified: 'static' as const };
+      if (bindings.length > 1) return { ...f, auto_classified_bindings: bindings };
+    }
+    if (bindings.length === 1) return { ...f, auto_classified: bindings[0] };
+    // For a fixed endpoint path and a query consisting entirely of bound
+    // values, each source can be checked independently. Keep mixed literals,
+    // conditions and arbitrary program text on the existing review path.
+    if (
+      bindings.length > 1 &&
+      f.path === 'endpoint' &&
+      /^\/[^?#{}]*\?[\w.-]+=\{\{[\w.]+\}\}(?:&[\w.-]+=\{\{[\w.]+\}\})+$/.test(f.value)
+    ) {
+      return { ...f, auto_classified_bindings: bindings };
+    }
+    return f;
   });
+}
+
+// Older authors often express a multi-argument field as one comma- or
+// "and"-separated name. Accept the grouping only when it describes exactly
+// the observed substitutions and every one is a caller input.
+function groupedCallerBindings(
+  item: LiteralItem,
+  answer: unknown,
+  prereqBinds: ReadonlySet<string>,
+): LiteralClassification[] | undefined {
+  if (
+    !answer ||
+    typeof answer !== 'object' ||
+    Object.keys(answer).length !== 1 ||
+    !('caller_input' in answer) ||
+    typeof answer.caller_input !== 'string'
+  )
+    return undefined;
+  const names = answer.caller_input.split(/,|\band\b/).map((name) => name.trim());
+  const distinct = new Set(names);
+  if (names.length < 2 || distinct.size !== names.length) return undefined;
+  const bindings = templatedBindings(item.value, prereqBinds);
+  if (
+    bindings.length !== names.length ||
+    !bindings.every(
+      (binding) =>
+        typeof binding === 'object' &&
+        'caller_input' in binding &&
+        distinct.has(binding.caller_input),
+    )
+  )
+    return undefined;
+  return bindings;
 }
 
 // literal_provenance — for each scanned literal in URL / header / body /
@@ -79,19 +120,29 @@ export const literalProvenanceClassifier: Classifier<Strategy, SaveStrategyCtx, 
   kind: 'literal_provenance',
   expectedAnswerShape:
     'literal_provenance: {<path>: "static" | {caller_input: "<param>"} | {prereq_output: "<binds>"} | "single_entity"} ' +
-    '— items shown with `auto_classified` are ALREADY resolved: omit them and the audit applies that classification for you, ' +
-    'so a plain `{audit_token}` retry commits (only supply an entry to override one). ' +
+    '— items shown with `auto_classified` or `auto_classified_bindings` have derived sources: omit them and the audit applies that classification for you, ' +
+    'Answer every other unresolved checklist item. ' +
     'DEFAULT SUSPICIOUS: only "static" for tokens that will be the same on every future call regardless of caller ' +
     '(API paths, query-param KEYS like `?foo=`, hostnames, HTTP methods, scheme tokens). Anything you saw in observed ' +
     'traffic, anything the user typed, any value that could rotate across callers → caller_input (a `{{placeholder}}` ' +
     'fed by an arg) or prereq_output (resolved by a fetch-extract / page-extract / capability prereq). When in doubt, ' +
     'parameterize. "single_entity" is rare — only when the strategy is intentionally fixed to one entity AND that entity ' +
     'appears as `notes.params.<x>.example`.',
-  buildItems: (data) => literalItems(data),
-  hashFields: (data) => literalItems(data),
+  buildItems: literalItems,
+  fullyDerived: (data, ctx) =>
+    literalItems(data, ctx).every(
+      (item) => item.auto_classified !== undefined || !!item.auto_classified_bindings?.length,
+    ),
+  hashFields: literalItems,
   validate: (data, ctx, answer) => {
-    const items = literalItems(data);
-    const rawProvenance = (answer ?? {}) as Record<string, unknown>;
+    const items = literalItems(data, ctx);
+    const rawProvenance = isPlainObject(answer) ? answer : {};
+    const issues: string[] = [];
+    if (answer !== undefined && !isPlainObject(answer)) {
+      issues.push(
+        'literal_provenance must be an object keyed by checklist field path, for example {"endpoint":"static"}.',
+      );
+    }
     // Value-key tolerance: agents commonly key answers by the literal value
     // (e.g. "/api/x?q={{n}}") instead of the field path (e.g. "endpoint").
     // Both fields are visible in the items checklist; the value is the more
@@ -122,17 +173,39 @@ export const literalProvenanceClassifier: Classifier<Strategy, SaveStrategyCtx, 
         effective[item.path] = item.auto_classified;
       }
     }
-    const issues: string[] = [];
+    const prereqBinds = new Set(listDeclaredPrereqBinds(data));
     for (const item of items) {
-      issues.push(
-        ...validateLiteralAnswer(
+      const answer = effective[item.path];
+      const grouped = groupedCallerBindings(item, answer, prereqBinds);
+      const derived = item.auto_classified_bindings ?? [];
+      const checks: unknown[] = grouped ?? [...derived];
+      if (!grouped && (Object.hasOwn(provenance, item.path) || derived.length === 0))
+        checks.push(answer);
+      for (const classification of checks) {
+        const findings = validateLiteralAnswer(
           data,
           item,
-          effective[item.path] as Parameters<typeof validateLiteralAnswer>[2],
+          classification,
           ctx.observedParamValues,
           ctx.capability,
-        ),
-      );
+        );
+        issues.push(...findings);
+        if (
+          findings.length &&
+          Object.hasOwn(provenance, item.path) &&
+          classification === answer &&
+          (item.auto_classified || derived.length) &&
+          (item.auto_classified ? [item.auto_classified] : derived).every(
+            (binding) =>
+              validateLiteralAnswer(data, item, binding, ctx.observedParamValues, ctx.capability)
+                .length === 0,
+          )
+        ) {
+          issues.push(
+            `literal_provenance[${JSON.stringify(item.path)}]: omit this answer to use the bindings shown in the checklist; Klura verifies each against the strategy.`,
+          );
+        }
+      }
     }
     const validPaths = new Set(items.map((i) => i.path));
     for (const path of Object.keys(provenance)) {
@@ -155,7 +228,7 @@ export const literalProvenanceClassifier: Classifier<Strategy, SaveStrategyCtx, 
     issues.push(
       ...validateCallerInputKindsAndEnums(
         data,
-        effective as Record<string, AuditAnswers['literal_provenance'][string]>,
+        effective,
         ctx.observedParamValues,
         mutatingActionCount,
       ),
@@ -237,7 +310,7 @@ export const capabilityNameJustificationClassifier: Classifier<Strategy, SaveStr
 export const observedSiblingsClassifier: Classifier<Strategy, SaveStrategyCtx, unknown> = {
   kind: 'observed_siblings',
   expectedAnswerShape:
-    'observed_siblings: {"<METHOD url>": "recorded" | "not_worth_recording:<reason>"}',
+    'observed_siblings: {"<exact key from the checklist>": "recorded" | "not_worth_recording:<reason>"}',
   buildItems: (_data, ctx) => ctx.observedSiblings,
   hashFields: (_data, ctx) => ctx.observedSiblings,
   validate: (_data, ctx, answer) => {

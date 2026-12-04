@@ -30,7 +30,7 @@
 // gates for taxonomy rationale.
 
 import { hashGatePayload } from '../gate/hash';
-import { issueToken, lookupToken, consumeToken } from '../gate/store';
+import { issueToken, lookupToken, lookupSpentToken, consumeToken } from '../gate/store';
 import { loadConfig } from '../config/handler';
 import { extractBundledIssues } from '../strategies/validate/bundled-issues';
 import { diffSlices, itemsAreNonEmpty } from './slices';
@@ -172,6 +172,11 @@ export interface Classifier<TPayload, TCtx, TAnswer> {
   /** What the agent sees on the first rejection — the checklist of items
    *  to classify. Free-shape; runtime echoes it verbatim. */
   buildItems: (payload: TPayload, ctx: TCtx) => unknown;
+  /** When every classification is derived from the submitted draft, validate it locally. */
+  fullyDerived?: (payload: TPayload, ctx: TCtx) => boolean;
+  /** True when the runtime generated the thing this classifier asks about, so
+   *  the author has nothing to add and the classifier does not run. */
+  runtimeDerived?: (payload: TPayload, ctx: TCtx) => boolean;
   /** Cross-check structural consistency of the agent's answer against
    *  the payload + ctx. Returns 0+ issue bullets. */
   validate: (payload: TPayload, ctx: TCtx, answer: TAnswer) => string[];
@@ -277,6 +282,7 @@ export interface AuditSpec<TPayload, TCtx> {
 }
 
 export interface AuditInput<TAnswers extends Record<string, unknown> = Record<string, unknown>> {
+  resolveDerivedAnswers?: boolean;
   token?: string;
   answers?: Partial<TAnswers>;
   /** Acks for Detector-emitted warnings. Keyed by Detector.kind; value
@@ -601,6 +607,7 @@ export class Audit<TPayload, TCtx> {
 
     // ---------- 4. Classifiers — token mint or validate ----------
     const activeClassifiers = this.classifiers.filter((c) => {
+      if (input.resolveDerivedAnswers && c.runtimeDerived?.(payload, ctx)) return false;
       const items = c.buildItems(payload, ctx);
       return itemsAreNonEmpty(items);
     });
@@ -637,16 +644,22 @@ export class Audit<TPayload, TCtx> {
       // from the common case: an agent that hasn't answered yet still gets a
       // free round.
       const firstCallAnswers = input.answers as Record<string, unknown> | undefined;
-      if (!firstCallAnswers || Object.keys(firstCallAnswers).length === 0) {
+      const derived = input.resolveDerivedAnswers
+        ? activeClassifiers.filter(
+            (c) => !Object.hasOwn(firstCallAnswers ?? {}, c.kind) && c.fullyDerived?.(payload, ctx),
+          )
+        : [];
+      if (!derived.length && (!firstCallAnswers || !Object.keys(firstCallAnswers).length))
         return mintPending();
-      }
 
-      const answerable = activeClassifiers.filter((c) => firstCallAnswerableFor(c));
+      const answerable = activeClassifiers.filter(
+        (c) => derived.includes(c) || firstCallAnswerableFor(c),
+      );
       if (answerable.length === 0) return mintPending();
 
       const firstCallIssues: string[] = [];
       for (const c of answerable) {
-        firstCallIssues.push(...c.validate(payload, ctx, firstCallAnswers[c.kind]));
+        firstCallIssues.push(...c.validate(payload, ctx, firstCallAnswers?.[c.kind]));
       }
 
       // Every active classifier answered, every answer consistent → commit
@@ -673,7 +686,7 @@ export class Audit<TPayload, TCtx> {
       };
     }
 
-    const stored = lookupToken(input.token);
+    const stored = lookupToken(input.token) ?? lookupSpentToken(input.token);
     if (!stored || stored.kind !== this.kind) {
       const token = issueToken({ kind: this.kind, payloadHash, hashInput: slices });
       return {

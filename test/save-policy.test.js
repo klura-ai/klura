@@ -308,6 +308,23 @@ test('policy: agent_explicit delegates to saveStrategyAudit.process (token flow 
 
 // ---------- skills.saveStrategy routing ----------
 
+test('a retry with a flattened literal answer receives the same substantive checks as a nested answer', () => {
+  const input = {origin:SAVE_ORIGINS.agentExplicit, platform:'save-policy-test', capability:'open_calendar',
+    strategy:paramlessRecordedPath(), evidence:{sessionId:'sess_flattened_calendar'}};
+  const token = evaluateSavePolicy(input).rejection.token;
+  assert.ok(token);
+  const retry = answers => evaluateSavePolicy({...input,auditInput:{token,answers,dryRun:true}});
+  for (const value of ['static',{caller_input:'undeclared'}]) {
+    const flat = retry({'literal_provenance_steps[0].url':value});
+    const canonical = retry({literal_provenance:{'steps[0].url':value}});
+    assert.equal(flat.status,canonical.status);
+    assert.deepEqual(flat.rejection?.classifier_issues,canonical.rejection?.classifier_issues);
+    if (value !== 'static') assert.match(flat.rejection.classifier_issues.join(' '),/undeclared|caller_input/);
+  }
+  assert.throws(()=>retry({'literal_provenance_steps[1].url':'static'}),/exact checklist field/);
+  assert.throws(()=>retry({'literal_provenance_steps[0].url':'static',literal_provenance:{}}),/inside audit_answers/);
+});
+
 test('skills.saveStrategy: auto-synth origin refuses sensitive saves; nothing lands on disk', () => {
   const platform = 'save-policy-skills-blocked';
   const strategy = {

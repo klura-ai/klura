@@ -517,3 +517,57 @@ test('rejectionToErrorMessage: envelope explicitly warns against pausing for use
   assert.match(endDriveMsg, /Do NOT pause to ask the user for approval/);
   assert.match(endDriveMsg, /end_drive is internal bookkeeping/);
 });
+
+// A later save stage can reject a call whose audit already committed. The
+// agent resends the same token; it must not restart the checklist.
+test('a committed token stays valid for a retry of the same payload', () => {
+  const audit = new Audit({
+    kind: 'test',
+    detectors: [],
+    classifiers: [
+      {
+        kind: 'classifier',
+        buildItems: () => ['present'],
+        validate: (_p, _c, ans) => (ans === 'ok' ? [] : ['answer is wrong']),
+        hashFields: (p) => ({ critical: p.critical }),
+        remedy: NO_REMEDY,
+        expectedAnswerShape: TEST_SHAPE,
+      },
+    ],
+  });
+  const first = audit.process({ critical: 'A' }, {}, {});
+  const token = first.rejection.token;
+  assert.equal(audit.process({ critical: 'A' }, {}, { token, answers: { classifier: 'ok' } }).status, 'committed');
+  assert.equal(audit.process({ critical: 'A' }, {}, { token, answers: { classifier: 'ok' } }).status, 'committed');
+  // Answers are still checked on the retry.
+  assert.equal(audit.process({ critical: 'A' }, {}, { token, answers: { classifier: 'no' } }).rejection.reason, 'answers_inconsistent');
+  // A changed payload names the change instead of calling the token unknown.
+  const changed = audit.process({ critical: 'B' }, {}, { token, answers: { classifier: 'ok' } });
+  assert.equal(changed.rejection.reason, 'payload_changed');
+  assert.equal(audit.process({}, {}, { token: 'never-issued', answers: {} }).rejection.reason, 'token_unknown_or_expired');
+});
+
+// The runtime generated the reader, so its provenance questions have no
+// author to answer them; classifiers that still need a person keep running.
+test('a classifier does not run for a subject the runtime derived', () => {
+  const classifier = (kind, extra = {}) => ({
+    kind, buildItems: () => ['present'], validate: (_p, _c, ans) => (ans === 'ok' ? [] : ['answer is wrong']),
+    hashFields: () => ({}), remedy: NO_REMEDY, expectedAnswerShape: TEST_SHAPE, ...extra,
+  });
+  const audit = new Audit({
+    kind: 'test',
+    detectors: [],
+    classifiers: [classifier('provenance', { runtimeDerived: (_p, ctx) => ctx.generated === true })],
+  });
+  assert.equal(audit.process({}, { generated: true }, { resolveDerivedAnswers: true }).status, 'committed');
+  assert.equal(audit.process({}, { generated: false }, { resolveDerivedAnswers: true }).rejection.reason, 'pending');
+  assert.equal(audit.process({}, { generated: true }, {}).rejection.reason, 'pending');
+  const mixed = new Audit({
+    kind: 'test',
+    detectors: [],
+    classifiers: [classifier('provenance', { runtimeDerived: () => true }), classifier('confirmation')],
+  });
+  const pending = mixed.process({}, {}, { resolveDerivedAnswers: true });
+  assert.equal(pending.rejection.reason, 'pending');
+  assert.deepEqual(Object.keys(pending.rejection.items), ['confirmation']);
+});

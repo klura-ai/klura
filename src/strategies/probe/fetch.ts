@@ -1,5 +1,6 @@
 import type { BrowserDriver } from '../../drivers/interface';
 import type { Session } from '../../drivers/types/session';
+import { extractRawByPath, observedScalarPathsEndingIn } from '../../response/json-path';
 
 export interface FetchExtractPrereq {
   name: string;
@@ -121,46 +122,46 @@ export async function probeOneFetchPrereq(
     );
   }
 
-  for (const [varName, rawPath] of Object.entries(prereq.vars)) {
-    if (typeof rawPath !== 'string' || rawPath.length === 0) continue;
-    const value = extractByPathAt(result.body, rawPath);
-    if (value === undefined || value === '') {
-      throw new Error(
-        `invalid_strategy: prerequisite "${prereq.name}" (fetch-extract) failed save-time probe — ` +
-          `var "${varName}" dot-path "${rawPath}" did not resolve in the response body from ${prereq.url}. ` +
-          `The response was 2xx but the path you chose points at an empty/missing field. ` +
-          `Re-inspect the JSON structure and use a dot-path that actually exists in the response.`,
-      );
+  const failures: Array<{ name: string; path: string; missing: boolean }> = [];
+  for (const [name, path] of Object.entries(prereq.vars)) {
+    if (typeof path !== 'string' || path.length === 0) continue;
+    const value = extractRawByPath(result.body, path);
+    if (value === '' || !['string', 'number', 'boolean'].includes(typeof value)) {
+      failures.push({ name, path, missing: value === undefined });
     }
   }
-}
+  if (!failures.length) return;
 
-// Local copy of the same dot-path extractor the executor uses. Kept here so the
-// probe doesn't import from execution.ts (keeps layering clean — strategy-probe
-// is a leaf).
-function extractByPathAt(obj: unknown, path: string): string | undefined {
-  const parts = path.split('.');
-  let cur: unknown = obj;
-  for (const rawPart of parts) {
-    if (cur === null || cur === undefined) return undefined;
-    const arrMatch = /^([^[]*)(\[(\d+)\])+$/.exec(rawPart);
-    if (arrMatch) {
-      const key = arrMatch[1] ?? '';
-      if (key.length > 0) {
-        if (typeof cur !== 'object') return undefined;
-        cur = (cur as Record<string, unknown>)[key];
-      }
-      const idxMatches = rawPart.matchAll(/\[(\d+)\]/g);
-      for (const m of idxMatches) {
-        if (!Array.isArray(cur)) return undefined;
-        cur = cur[Number(m[1])];
-      }
-      continue;
-    }
-    if (typeof cur !== 'object') return undefined;
-    cur = (cur as Record<string, unknown>)[rawPart];
+  const prefix = `invalid_strategy: prerequisite ${JSON.stringify(prereq.name.slice(0, 240))} (fetch-extract) failed save-time probe — `;
+  // Test every supplied binding. Bound the optional search and the size of its
+  // explanation separately, so one huge sample or declaration cannot flood the agent.
+  const details = failures.slice(0, 8).map(({ name, path, missing }) => {
+    const examples = missing ? observedScalarPathsEndingIn(result.body, path) : [];
+    const hint = examples.length
+      ? 'Observed full paths ending in those same segments (sample only): ' +
+        examples.map((p) => JSON.stringify(p)).join(', ') +
+        '. Confirm the intended field and array element before resubmitting.'
+      : 'Re-inspect the JSON structure and use a path to a non-empty scalar.';
+    return `var ${JSON.stringify(name.slice(0, 240))} dot-path ${JSON.stringify(path.slice(0, 240))} did not resolve in the response body from ${prereq.url.slice(0, 512)}. The response was 2xx but the path did not yield a non-empty scalar. ${hint}`;
+  });
+  if (failures.length === 1) throw new Error(`${prefix}${details[0] ?? ''}`);
+
+  // Include all failed names whenever they fit; exact total remains available even for
+  // oversized input.
+  const names: string[] = [];
+  let nameChars = 0;
+  for (const { name } of failures) {
+    const label = JSON.stringify(name.slice(0, 240));
+    if (nameChars + label.length > 2400) break;
+    names.push(label);
+    nameChars += label.length + 2;
   }
-  if (typeof cur === 'string') return cur;
-  if (typeof cur === 'number' || typeof cur === 'boolean') return String(cur);
-  return undefined;
+  const omitted = failures.length - names.length;
+  const omittedNote = omitted ? ` (+${omitted} more)` : '';
+  let message = `${prefix}${failures.length} invalid bindings: ${names.join(', ')}${omittedNote}. Fix all before retrying.`;
+  for (const detail of details) {
+    if (message.length + 1 + detail.length > 16_000) break;
+    message += '\n' + detail;
+  }
+  throw new Error(message);
 }

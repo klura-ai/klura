@@ -179,14 +179,14 @@ function liftClassifierRemedy(kind: string, remedy: Remedy): string | null {
     case 'observed_alternatives':
       if (remedy.observed_values.length === 0) return null;
       return (
-        `RE-GROUND FROM THE "${kind}" REMEDY BLOCK below — it lists the ${remedy.observed_values.length} ` +
+        `RE-GROUND FROM THE "${kind}" REMEDY BLOCK — it lists the ${remedy.observed_values.length} ` +
         `value(s) the runtime actually observed this session; paste from it verbatim instead of editing prose.`
       );
     case 'cross_session_evidence':
       return `FOLLOW THE "${kind}" ADVISORY — ${remedy.advisory}`;
     case 'classification_options':
       return (
-        `PICK A VALID "${kind}" OPTION — the remedy block below enumerates the ` +
+        `PICK A VALID "${kind}" OPTION — the remedy block enumerates the ` +
         `${remedy.options.length} valid choice(s) with rationale.`
       );
     case 'closest_matches':
@@ -214,14 +214,11 @@ function composeDeadEnd(
   const menu = exits.map((exit, i) => `  (${String.fromCharCode(97 + i)}) ${exit}`).join('\n');
   return (
     `invalid_strategy: ${AUDIT_KINDS.saveStrategyStructuralDeadEnd}: capability "${capability}" has now been ` +
-    `rejected ${count}× with the same rejection family (${family}). This is a structural dead end, not ` +
-    `an iteration step — cosmetic edits against the same rejection won't clear it (it's typically a ` +
-    `detector false-positive, a schema contradiction, or a shape the runtime genuinely can't save). ` +
-    `STOP retrying ${TOOL_NAMES.saveStrategy} with this shape. Pick one:\n` +
+    `rejected ${count}× with the same rejection family (${family}).\n` +
+    `${normalMessage}\n\n` +
+    `Use the specific fix above before retrying ${TOOL_NAMES.saveStrategy}. If you cannot apply it, pick one:\n` +
     `${menu}\n\n` +
-    `A retry that makes a REAL structural change is still evaluated in full — this bounce fires on the ` +
-    `rejection, not preemptively on the attempt, so a genuine fix commits normally.\n\n` +
-    `The rejection you keep hitting, for reference:\n${normalMessage}`
+    'A retry with a structural change is still evaluated in full.'
   );
 }
 

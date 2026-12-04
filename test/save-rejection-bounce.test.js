@@ -121,6 +121,7 @@ test('3rd same-family rejection bounces; first two do not', () => {
   assert.match(third, /add_discovery_note/);
   assert.match(third, /abort_session/);
   assert.match(third, /the real rejection text/, 'embeds the underlying rejection for context');
+  assert.ok(third.indexOf(normal) < third.indexOf('DEFER'));
   assert.match(
     third,
     /evaluated in full/,

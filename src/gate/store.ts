@@ -9,7 +9,8 @@
 
 import { randomBytes } from 'node:crypto';
 
-const DEFAULT_TTL_MS = 10 * 60 * 1000; // 10 minutes
+// A local model can spend minutes per round; a gate spans several rounds.
+const DEFAULT_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const SWEEP_INTERVAL_MS = 60 * 1000; // 1 minute
 
 interface StoredToken {
@@ -24,14 +25,20 @@ interface StoredToken {
 }
 
 const tokens = new Map<string, StoredToken>();
+// Tokens whose audit committed. A later save stage (probe, package checks) can
+// still reject the call, and the agent then resends the same token. The audit
+// re-validates the answers against it rather than starting a new checklist.
+const spent = new Map<string, StoredToken>();
 
 let sweepTimer: NodeJS.Timeout | null = null;
 function ensureSweeper(): void {
   if (sweepTimer) return;
   sweepTimer = setInterval(() => {
     const now = Date.now();
-    for (const [token, entry] of tokens) {
-      if (entry.expiresAt <= now) tokens.delete(token);
+    for (const store of [tokens, spent]) {
+      for (const [token, entry] of store) {
+        if (entry.expiresAt <= now) store.delete(token);
+      }
     }
   }, SWEEP_INTERVAL_MS);
   // Don't hold the process open on this timer.
@@ -78,12 +85,26 @@ export function lookupToken(token: string): StoredToken | null {
 }
 
 export function consumeToken(token: string): void {
+  const entry = tokens.get(token);
   tokens.delete(token);
+  if (entry) spent.set(token, entry);
+}
+
+/** A committed, unexpired token, for a retry after a later save stage rejected the call. */
+export function lookupSpentToken(token: string): StoredToken | null {
+  const entry = spent.get(token);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    spent.delete(token);
+    return null;
+  }
+  return entry;
 }
 
 // Test helper — not exported from index. Tests import directly.
 export function __resetStore(): void {
   tokens.clear();
+  spent.clear();
   if (sweepTimer) {
     clearInterval(sweepTimer);
     sweepTimer = null;

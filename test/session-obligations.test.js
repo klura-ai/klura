@@ -123,7 +123,7 @@ test('TRIAGE phase names submit_triage_plan as path forward, not save_strategy',
   assert.match(obl.message, /save_strategy.*hard-blocked|save_strategy.*unlocks/);
 });
 
-test('LIFT phase names save_strategy + iteration loop with don\'t-claim-done', () => {
+test('LIFT phase names save_strategy and the checklist reply with don\'t-claim-done', () => {
   const session = mkSession({
     phase: 'lift',
     performActionHistory: [{ at: 1, action: 'click' }],
@@ -131,10 +131,9 @@ test('LIFT phase names save_strategy + iteration loop with don\'t-claim-done', (
   const obl = computeSessionObligation(session);
   assert.match(obl.message, /LIFT/);
   assert.match(obl.message, /save_strategy/);
-  // Iteration loop guidance is the load-bearing piece: agent must know
-  // that save_strategy_rejected is the iteration signal, not a stop.
   assert.match(obl.message, /audit_token/);
-  assert.match(obl.message, /iteration loop/);
+  assert.match(obl.message, /audit_answers.*outstanding items/);
+  assert.doesNotMatch(obl.message, /expect .* retries/i);
   assert.match(obl.message, /Do not tell the user the task is complete/);
 });
 

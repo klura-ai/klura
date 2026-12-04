@@ -186,10 +186,25 @@ export const unsavedXhrEndpointsDetector: Detector<EndDrivePayload, EndDriveCtx>
       `minimal flow to capture the literal-bearing request, then save_strategy at fetch ` +
       `or page-script tier`;
     const ackClause =
-      `ack with append to acks ` +
-      `{"unsaved_xhr_endpoints": "<deferring|noise>: <urlPath1>, <urlPath2>, … — <structural reason>"}. ` +
-      `The ack MUST name each path verbatim from the list above (anti-canned: a generic ` +
-      `answer fails so the runtime forces you to read which paths you're deferring)`;
+      'include acks.unsaved_xhr_endpoints with "deferring: <one observed path> — <reason>" ' +
+      'to keep the captures for triage. Name at least one listed path verbatim and explain how ' +
+      'the requested capability gets its data. Use "noise:" only for specific paths you verified as telemetry';
+    let hint: string;
+    if (mapGraph) {
+      hint =
+        `Default: defer them — ${ackClause}. ` +
+        `Only if the user's task was to save these read-only capabilities, instead ${saveClause}.`;
+    } else if (p.graph === 'discover') {
+      hint =
+        `While in DRIVE, declare the capability if missing, then retry end_drive with ` +
+        `a deferring acknowledgment to take its captured paths into triage. ${ackClause}. ` +
+        `After the triage plan is approved, save_strategy in LIFT. Use noise only for ` +
+        `genuine tracking or telemetry.`;
+    } else {
+      hint =
+        `Two ways forward: (a) ${saveClause}; ` +
+        `(b) for paths that are genuine noise, ${ackClause}.`;
+    }
     return [
       {
         kind: 'unsaved_xhr_endpoints',
@@ -205,12 +220,7 @@ export const unsavedXhrEndpointsDetector: Detector<EndDrivePayload, EndDriveCtx>
             `(see runtime/docs/principles.md §Allowed runtime heuristics):\n  ${list}\n` +
             `Each is a candidate read-only capability the runtime can see in your network log. ` +
             `add_discovery_note doesn't clear this gate; save_strategy does.`,
-        hint: mapGraph
-          ? `Default: defer them — ${ackClause}. ` +
-            `Only if the user's task was to save these read-only capabilities, instead ${saveClause}.`
-          : `Two ways forward: (a) ${saveClause}; ` +
-            `(b) for paths that are genuine noise (tracking, telemetry, marketing pixel that ` +
-            `slipped the heuristic), ${ackClause}.`,
+        hint,
         context: {
           session_id: p.sessionId,
           platform: p.platform,

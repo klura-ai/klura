@@ -61,30 +61,17 @@ export function detectRecordedPathInlinesLookup(
   const sample = lookupHits[0];
   if (sample === undefined) return [];
   const capSlug = capability ?? 'this_capability';
-  const entityGuess = (() => {
-    try {
-      const segs = new URL(sample).pathname.split('/').filter((s) => s.length > 0);
-      const idx = segs.findIndex((s) => s === 'search' || s === 'lookup');
-      if (idx > 0) return (segs[idx - 1] ?? 'entity').replace(/s$/, '') || 'entity';
-    } catch {
-      /* template-only path */
-    }
-    return 'entity';
-  })();
   return [
     {
       kind: 'recorded_path_inlines_lookup',
       message:
-        `recorded-path strategy fired ${lookupHits.length} XHR(s) hitting ${sample} — that's a name→id lookup ` +
-        `conflated into ${capSlug}. The clicks that select a search result are the lookup; future capabilities ` +
-        `that need the same resolution have to redo your typing+clicking. Save GET ${sample} as its own ` +
-        `lookup_${entityGuess}_by_<key> capability (tier=fetch with response.extract pulling the ` +
-        `target id), then this capability becomes a fetch / page-script with a ` +
-        `{kind: "capability", capability: "lookup_${entityGuess}_by_<key>", vars: {"${entityGuess}_id": "<dot.path>"}} ` +
-        `prereq instead of the inline UI walk. See klura://reference#capability-prereq.`,
+        `After a recorded action in ${capSlug}, Klura observed ${lookupHits.length} search or lookup ` +
+        `route(s), including ${sample}. Inspect the captured request and the selected result. ` +
+        `If the response resolves a name to an ID, save that lookup as a separate capability.`,
       hint:
-        `Two-step lift: (1) save_strategy("lookup_${entityGuess}_by_<key>", fetch) for the GET ${sample}; ` +
-        `(2) re-save this capability as fetch / page-script with a capability prereq pointing at it.`,
+        `Check the observed method, input and result path in get_network_log. In the calling strategy, ` +
+        `use a named capability prerequisite: capability identifies the saved lookup, args passes its ` +
+        `inputs, and vars binds the selected result's observed ID path. See klura://reference#capability-prereq.`,
     },
   ];
 }

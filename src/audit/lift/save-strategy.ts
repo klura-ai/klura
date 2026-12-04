@@ -79,6 +79,8 @@ import {
 import type { ParamObservation } from '../../response/session-observations';
 
 export interface SaveStrategyCtx {
+  /** Exact navigation URL or template checked against every input during reader generation. */
+  observedNavigationUrl?: string;
   /** Session id of the discovery flow that produced this save. Several
    *  detectors use it to look up declared args / captured requests. */
   sessionId?: string;
@@ -144,6 +146,10 @@ const surfaceTriageMissingDetector: Detector<Strategy, SaveStrategyCtx> = {
     // always carry phase=lift|triage by the time they reach the audit.
     const phase = ctx.session.phase;
     if (phase !== 'lift' && phase !== 'triage') return [];
+    // A triage plan chooses the tier and names the defenses a hand-written
+    // strategy must survive. A reader the runtime generated for an ordered
+    // public read has a fixed tier and is verified anonymously on install.
+    if (ctx.observedNavigationUrl !== undefined) return [];
     const targetUrl = firstObservableUrl(data as unknown as Record<string, unknown>);
     if (!targetUrl) return [];
     const surface = lookupSurface(ctx.session, targetUrl);
@@ -880,6 +886,16 @@ function firstCallAnswerable(
   return { ...classifier, firstCallAnswerable: answerable };
 }
 
+/** Provenance classifiers have nothing to ask about a reader the runtime
+ *  generated from the session's own evidence: the runtime chose every literal
+ *  in it and already checked the address against every example. The user's
+ *  confirmation and side-effect verification still apply. */
+function generatedReader(
+  classifier: Classifier<Strategy, SaveStrategyCtx, unknown>,
+): Classifier<Strategy, SaveStrategyCtx, unknown> {
+  return { ...classifier, runtimeDerived: (_data, ctx) => ctx.observedNavigationUrl !== undefined };
+}
+
 export const saveStrategyAudit = new Audit<Strategy, SaveStrategyCtx>({
   kind: 'save_strategy',
   shapeChecks: [
@@ -923,13 +939,13 @@ export const saveStrategyAudit = new Audit<Strategy, SaveStrategyCtx>({
     callerArgBakedDetector,
   ],
   classifiers: [
-    firstCallAnswerable(parameterizationDisclosureClassifier, true),
+    firstCallAnswerable(generatedReader(parameterizationDisclosureClassifier), true),
     firstCallAnswerable(mutatingVerificationClassifier, false),
-    firstCallAnswerable(observedPropertyKeysClassifier, true),
-    firstCallAnswerable(observedLiteralValuesClassifier, true),
-    firstCallAnswerable(literalProvenanceClassifier, true),
-    firstCallAnswerable(capabilityNameJustificationClassifier, true),
-    observedSiblingsClassifier,
+    firstCallAnswerable(generatedReader(observedPropertyKeysClassifier), true),
+    firstCallAnswerable(generatedReader(observedLiteralValuesClassifier), true),
+    firstCallAnswerable(generatedReader(literalProvenanceClassifier), true),
+    firstCallAnswerable(generatedReader(capabilityNameJustificationClassifier), true),
+    generatedReader(observedSiblingsClassifier),
     firstCallAnswerable(userConfirmationClassifier, false),
   ],
 });

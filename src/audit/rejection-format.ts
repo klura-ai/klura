@@ -80,27 +80,13 @@ export function rejectionToErrorMessage(
     );
     for (const p of payloadDiff) lines.push(`  • ${p}`);
   } else if (rejection.reason === 'token_unknown_or_expired') {
-    // The opaque "token_unknown_or_expired" reason name leaves the agent
-    // guessing why their echoed token didn't validate. Three real causes:
-    //   - cross-session token reuse (tokens are session-local)
-    //   - payload mutated since the rejection that issued the prior token
-    //     (token binds to (kind, payloadHash); any structural change forces
-    //     re-audit and the prior token is a stranger)
-    //   - the token is older than the gate-store TTL (rare in practice)
-    // Surface the cause + the fresh token below so the retry uses the
-    // most-recent rejection's token, not a stale one.
     lines.push(
-      `invalid_strategy: ${kind}_rejected (token_unknown_or_expired) — the audit_token you echoed doesn't match the prior rejection from this session.`,
-    );
-    lines.push(
-      `  Common causes: (a) cross-session reuse — tokens are session-local; (b) the strategy mutated since the rejection, so the prior token's payload-hash no longer matches; (c) the token's TTL elapsed (rare). Use the audit_token from the MOST RECENT rejection of THIS session.`,
-    );
-    lines.push(
-      `  A fresh audit_token has been issued for this call (see below); echo that one on the next retry.`,
+      `invalid_strategy: ${kind}_rejected (token_unknown_or_expired) — the previous token is unavailable, expired, already used, or belongs to a different audit. Use the fresh audit_token below for this checklist.`,
     );
   } else {
     lines.push(`invalid_strategy: ${kind}_rejected (${rejection.reason})`);
   }
+  if (rejection.token) lines.splice(1, 0, `  audit_token: ${rejection.token}`);
   // Hard-line "not committed" right under the headline so the agent reads
   // this as a rejection requiring action rather than an in-flight notice.
   // The `pending` reason in particular reads as bureaucratic ("being
@@ -156,41 +142,6 @@ export function rejectionToErrorMessage(
         : `  → To commit: call ${toolName} again with {audit_token, audit_answers, acks} (fix the issues above).`,
     );
   }
-  lines.push(
-    `  → DO NOT end your turn after this rejection — the rejection IS the iteration loop, not a stop signal. Expect 1-3 retries before the save lands.`,
-  );
-  const retryClause =
-    rejection.reason === 'unacked_warnings'
-      ? `retry with the warning acks embedded immediately`
-      : `The audit_answers IS the commit; retry with {audit_token, audit_answers} immediately`;
-  lines.push(
-    `  → Do NOT pause to ask the user for approval before retrying. Any real-world mutation (the message you sent, the form you submitted) already happened during drive — ${toolName} is internal bookkeeping for klura to persist the recipe. ${retryClause}, don't send the user a "ready to save?" message in between.`,
-  );
-  lines.push(
-    `  → Do NOT call ToolSearch for the schema. The expected_answer_shape lines below + the per-classifier remedy block ARE the canonical schema; they were composed from the live Zod definitions. Retry with corrections directly. ToolSearch returns the same prose you're already reading — the lookup is pure latency.`,
-  );
-  // The unattended-retry guidance is about audit_token auto-resolving
-  // user_confirmation — irrelevant to unacked_warnings, which mints no token and
-  // has no user_confirmation classifier. Emitting it there contradicts the
-  // "no audit_token was issued" line above.
-  if (rejection.reason !== 'unacked_warnings') {
-    lines.push(
-      `  → In unattended runs (no human present), retry with just {audit_token} and the embedder's registered decider auto-resolves user_confirmation. You still owe answers for any literal_provenance / capability_name_justification / observed_siblings items in the rejection.`,
-    );
-  }
-  if (toolName !== 'end_drive') {
-    lines.push(
-      `  → To abandon this draft: call end_drive — that flushes whatever else is pending.`,
-    );
-  }
-  if (rejection.token) lines.push(`  audit_token: ${rejection.token}`);
-
-  if (rejection.items && Object.keys(rejection.items).length > 0) {
-    lines.push('  items:');
-    for (const [k, v] of Object.entries(rejection.items)) {
-      lines.push(`    ${k}: ${JSON.stringify(v)}`);
-    }
-  }
 
   // Compose a `how_to_respond:` block spelling out the audit_answers shape
   // the agent should pass on retry. EMPIRICALLY THE STRONGEST HELPER in
@@ -232,6 +183,13 @@ export function rejectionToErrorMessage(
     }
   }
 
+  if (rejection.items && Object.keys(rejection.items).length > 0) {
+    lines.push('  items:');
+    for (const [k, v] of Object.entries(rejection.items)) {
+      lines.push(`    ${k}: ${JSON.stringify(v)}`);
+    }
+  }
+
   if (rejection.classifier_remedies && Object.keys(rejection.classifier_remedies).length > 0) {
     lines.push('  remedies:');
     for (const [kind, remedy] of Object.entries(rejection.classifier_remedies)) {
@@ -241,6 +199,30 @@ export function rejectionToErrorMessage(
     }
   }
 
+  const retryClause =
+    rejection.reason === 'unacked_warnings'
+      ? `retry with the warning acks embedded immediately`
+      : `The audit_answers IS the commit; retry with {audit_token, audit_answers} immediately`;
+  lines.push(
+    `  → Do NOT pause to ask the user for approval before retrying. Any real-world mutation (the message you sent, the form you submitted) already happened during drive — ${toolName} is internal bookkeeping for klura to persist the recipe. ${retryClause}, don't send the user a "ready to save?" message in between.`,
+  );
+  lines.push(
+    `  → Do NOT call ToolSearch for the schema. The expected_answer_shape lines below + the per-classifier remedy block ARE the canonical schema; they were composed from the live Zod definitions. Retry with corrections directly. ToolSearch returns the same prose you're already reading — the lookup is pure latency.`,
+  );
+  // The unattended-retry guidance is about audit_token auto-resolving
+  // user_confirmation — irrelevant to unacked_warnings, which mints no token and
+  // has no user_confirmation classifier. Emitting it there contradicts the
+  // "no audit_token was issued" line above.
+  if (rejection.reason !== 'unacked_warnings') {
+    lines.push(
+      `  → A registered confirmation decider can supply user_confirmation. Send the token and answer every other outstanding checklist item in the same reply.`,
+    );
+  }
+  if (toolName !== 'end_drive') {
+    lines.push(
+      `  → To abandon this draft: call end_drive — that flushes whatever else is pending.`,
+    );
+  }
   return lines.join('\n');
 }
 

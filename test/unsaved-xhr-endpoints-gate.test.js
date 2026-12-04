@@ -148,7 +148,7 @@ test('unsavedHotXhrEndpoints: validateAck accepts reason that names at least one
     {
       acks: {
         unsaved_xhr_endpoints:
-          'deferring /api/products/search — needs search-form discovery for {{query}} arg; /api/store-locator is real but lift-after-login follow-up',
+          'deferring /api/products/search — the requested prices were observed in the loaded product document',
       },
     },
   );

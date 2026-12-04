@@ -93,3 +93,64 @@ export function extractRawByPath(value: unknown, path: string): unknown {
   }
   return cur;
 }
+
+/** Concrete examples observed in a bounded part of one JSON body. Indices
+ * identify elements in that sample. No response values are returned. */
+export function observedScalarPathsEndingIn(root: unknown, suffix: string): string[] {
+  if (suffix.length > 240) return [];
+  const ending = parsePath(suffix) ?? [];
+  if (!ending.length) return [];
+  const found: string[] = [];
+  const segments: PathSegment[] = [];
+  let remaining = 384;
+
+  function visit(value: unknown, path: string): void {
+    if (--remaining < 0 || path.length > 240) return;
+    if (value === null || typeof value !== 'object') {
+      const offset = segments.length - ending.length;
+      if (offset <= 0 || value === '' || !['string', 'number', 'boolean'].includes(typeof value))
+        return;
+      if (
+        ending.every(
+          (s, i) => s.key === segments[offset + i]?.key && s.index === segments[offset + i]?.index,
+        )
+      ) {
+        found.push(path);
+      }
+      return;
+    }
+    if (segments.length >= 16) return;
+    const indexed = Array.isArray(value);
+    const descend = (key: string, child: unknown): void => {
+      let step = `[${key}]`;
+      if (!indexed) step = path ? `.${key}` : key;
+      segments.push({ key, index: indexed });
+      visit(child, path + step);
+      segments.pop();
+    };
+    if (indexed) {
+      // Do not materialise the keys of a large array.
+      for (let i = 0; i < value.length && remaining > 0 && found.length < 3; i++)
+        descend(String(i), value[i]);
+    } else {
+      for (const key in value) {
+        if (remaining <= 0 || found.length >= 3) break;
+        if (!Object.hasOwn(value, key)) continue;
+        // Object keys may themselves contain personal data. Only traverse short
+        // schema-style identifiers for unsolicited hints; explicit paths still use
+        // the full JSON-path grammar. Skip opaque, numeric and email-keyed maps.
+        if (
+          key.length > 32 ||
+          !/^[a-z]{1,16}(?:_[a-z]{1,16}|[A-Z][a-z]{1,15})*$/.test(key) ||
+          /^[a-f]{12,}$/.test(key)
+        ) {
+          remaining--;
+          continue;
+        }
+        descend(key, (value as Record<string, unknown>)[key]);
+      }
+    }
+  }
+  visit(root, '');
+  return found;
+}

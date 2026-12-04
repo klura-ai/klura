@@ -79,6 +79,8 @@ export interface LiteralItem {
    *  audit fills it in from this value. Set explicitly to the same shape
    *  to override (rare). */
   auto_classified?: LiteralClassification;
+  /** Every bound value in a query consisting entirely of parameter substitutions. */
+  auto_classified_bindings?: LiteralClassification[];
 }
 
 export interface NameSegmentItem {
@@ -236,7 +238,7 @@ function isEntryOrOriginUrl(data: Strategy, path: string): boolean {
 export function validateLiteralAnswer(
   data: Strategy,
   item: LiteralItem,
-  answer: LiteralClassification | undefined,
+  answer: unknown,
   observedParamValues?: Record<string, ParamObservation[]>,
   capability?: string,
 ): string[] {
@@ -252,7 +254,10 @@ export function validateLiteralAnswer(
   // classification on a credential-secret field whose value is a literal (not a
   // {{placeholder}}) would persist the secret to disk and replay it on every
   // warm execute. Force parameterization.
-  const secretIssue = secretLiteralProvenanceIssue(item, answer);
+  const secretIssue =
+    answer === 'static' || answer === 'single_entity'
+      ? secretLiteralProvenanceIssue(item, answer)
+      : null;
   if (secretIssue) return [secretIssue];
   if (answer === 'static') {
     // Reject static-on-templated: if the field contains any {{placeholder}},
@@ -336,7 +341,13 @@ export function validateLiteralAnswer(
         `in notes.params.<slug>.example; otherwise reclassify.`,
     ];
   }
-  if ('caller_input' in answer) {
+  if (
+    answer &&
+    typeof answer === 'object' &&
+    Object.keys(answer).length === 1 &&
+    'caller_input' in answer &&
+    typeof answer.caller_input === 'string'
+  ) {
     const name = answer.caller_input;
     const problems: string[] = [];
     // Generator code reads caller args as `args.X`, not `{{X}}`. Accept the
@@ -364,7 +375,13 @@ export function validateLiteralAnswer(
     }
     return problems;
   }
-  if ('prereq_output' in answer) {
+  if (
+    answer &&
+    typeof answer === 'object' &&
+    Object.keys(answer).length === 1 &&
+    'prereq_output' in answer &&
+    typeof answer.prereq_output === 'string'
+  ) {
     const name = answer.prereq_output;
     const problems: string[] = [];
     if (!fieldContainsPlaceholder(item.value, name)) {
@@ -503,10 +520,8 @@ export function validateObservedSiblings(
     }
     const trimmed = a.trim();
     if (trimmed === 'recorded') continue;
-    if (
-      /^not_worth_recording:\S/.test(trimmed) &&
-      trimmed.length > 'not_worth_recording:'.length + 1
-    ) {
+    const prefix = 'not_worth_recording:';
+    if (trimmed.startsWith(prefix) && trimmed.slice(prefix.length).trim().length > 0) {
       continue;
     }
     issues.push(
@@ -878,7 +893,7 @@ const TEXT_KIND_MIN_CHARS = 60;
 
 export function validateCallerInputKindsAndEnums(
   data: Strategy,
-  provenance: Record<string, LiteralClassification>,
+  provenance: Record<string, unknown>,
   observedParamValues: Record<string, ParamObservation[]>,
   /** Per-session mutating-action count. Optional; when supplied, the
    *  discovered-URL-bypass detector below ALSO checks that the session has
@@ -902,7 +917,12 @@ export function validateCallerInputKindsAndEnums(
   // because the agent's classification admitted it.
   const callerInputParams = new Set<string>(listDeclaredParamNames(data));
   for (const classification of Object.values(provenance)) {
-    if (typeof classification === 'object' && 'caller_input' in classification) {
+    if (
+      classification &&
+      typeof classification === 'object' &&
+      'caller_input' in classification &&
+      typeof classification.caller_input === 'string'
+    ) {
       callerInputParams.add(classification.caller_input);
     }
   }
