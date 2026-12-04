@@ -90,10 +90,10 @@ const CHALLENGE_INPUT = {
   iframes: [{ src: 'https://challenge.elsewhere.test/widget.html' }],
 };
 
-test('connect nudge fires on a challenge shape when connect mode is off', () => {
+test('challenge guidance does not suggest changing browser mode', () => {
   const adv = detectOriginBlocked({ ...CHALLENGE_INPUT, connectEnabled: false });
   assert.ok(adv);
-  assert.match(adv.recommended_action, /pool\.connect\.enabled/);
+  assert.doesNotMatch(adv.recommended_action, /pool\.connect\.enabled/);
 });
 
 test('connect nudge is suppressed when connect mode is already on', () => {
@@ -185,36 +185,29 @@ test('advisory has NO vendor field (vendor concept removed)', () => {
 
 // ---- Recommended action prose ------------------------------------
 
-test('recommended_action: INFORMATIONAL lead, never abort-first', () => {
+test('recommended_action: HTTP 403 is a direct stop condition', () => {
   const adv = detectOriginBlocked({
     requestedUrl: 'https://www.example.test/blocked',
     finalUrl: 'https://www.example.test/blocked',
     navStatus: 403,
   });
   assert.ok(adv);
-  assert.match(adv.recommended_action, /^INFORMATIONAL/);
-  assert.match(adv.recommended_action, /klura's job is to figure out HOW/);
-  assert.match(adv.recommended_action, /Try these first/);
-  assert.match(adv.recommended_action, /Last resort/);
-  const lastResortIdx = adv.recommended_action.indexOf('Last resort');
-  const abortIdx = adv.recommended_action.indexOf('abort_session({kind:');
-  assert.ok(
-    lastResortIdx > 0 && abortIdx > lastResortIdx,
-    'abort_session must appear in the Last resort section, not the lead',
-  );
+  assert.match(adv.recommended_action, /ACCESS REFUSED/);
+  assert.match(adv.recommended_action, /At most, try one ordinary navigation/);
+  assert.match(adv.recommended_action, /abort_session\(\{kind: "origin_blocked"/);
+  assert.doesNotMatch(adv.recommended_action, /use .*fingerprint|stealth driver|RE the challenge/i);
 });
 
-test('recommended_action: lists wait+resnap, alternate paths, RE the gate, remote session', () => {
+test('recommended_action: HTTP 429 respects the rate limit', () => {
   const adv = detectOriginBlocked({
     requestedUrl: 'https://www.example.test/',
     finalUrl: 'https://www.example.test/',
-    navStatus: 403,
+    navStatus: 429,
   });
   assert.ok(adv);
-  assert.match(adv.recommended_action, /Wait \+ re-snap/);
-  assert.match(adv.recommended_action, /alternate entry paths/);
-  assert.match(adv.recommended_action, /RE the challenge surface/);
-  assert.match(adv.recommended_action, /start_remote_session/);
+  assert.match(adv.recommended_action, /RATE LIMITED/);
+  assert.match(adv.recommended_action, /Retry-After/);
+  assert.match(adv.recommended_action, /Do not switch identities or network routes/);
 });
 
 test('recommended_action: challenge_iframe_shape head mentions iframe + a11y limitation', () => {
@@ -230,7 +223,7 @@ test('recommended_action: challenge_iframe_shape head mentions iframe + a11y lim
   assert.match(adv.recommended_action, /a11y/);
 });
 
-test('recommended_action: block_page_shape head mentions styled error page', () => {
+test('HTTP 403 stops even when the response renders a styled page', () => {
   const adv = detectOriginBlocked({
     requestedUrl: 'https://www.example.test/',
     finalUrl: 'https://www.example.test/',
@@ -238,8 +231,8 @@ test('recommended_action: block_page_shape head mentions styled error page', () 
     a11yTree: RICH_LANDING_TREE,
   });
   assert.ok(adv);
-  assert.match(adv.recommended_action, /styled page/);
-  assert.match(adv.recommended_action, /server-side block/);
+  assert.match(adv.recommended_action, /ACCESS REFUSED/);
+  assert.match(adv.recommended_action, /Do not change cookies, headers/);
 });
 
 // ---- Resolvable-challenge shape ----------------------------------

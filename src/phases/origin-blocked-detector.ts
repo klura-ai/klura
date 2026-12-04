@@ -145,7 +145,7 @@ export function detectOriginBlocked(input: {
     final_host: finalHost,
     nav_status: input.navStatus,
     signals,
-    recommended_action: composeRecommendedAction(signals, input.connectEnabled),
+    recommended_action: composeRecommendedAction(signals, input.navStatus),
   };
 }
 
@@ -179,13 +179,11 @@ function countSemanticLandmarks(a11yTree: string): number {
   return (a11yTree.match(/\b(?:navigation|main|article|button|link|heading)\b/gi) ?? []).length;
 }
 
-/** Compose the informational try-first prose. klura's job is to
- *  reverse-engineer sites; bailing on first friction is the opposite of
- *  the mission. abort_session is the documented last resort, never the
- *  primary recommendation. */
+/** Compose access guidance without recommending challenge inspection or
+ *  changes to browser identity, credentials, or network routes. */
 function composeRecommendedAction(
   signals: ReadonlyArray<OriginBlockedSignal>,
-  connectEnabled?: boolean,
+  navStatus: number | null,
 ): string {
   // 451 legal/geo block short-circuits the bot-evasion playbook. The refusal is
   // keyed to the request's egress region/jurisdiction, not its session shape, so
@@ -196,12 +194,29 @@ function composeRecommendedAction(
     return (
       `LEGAL / GEO BLOCK — HTTP 451 (RFC 7725 "Unavailable For Legal Reasons"). This is NOT a ` +
       `bot-detection gate: the refusal is keyed to the request's egress region/jurisdiction, not ` +
-      `your session shape. The bot-evasion moves (alternate paths, same-origin fetch, wait+resnap, ` +
-      `JS-challenge RE) do NOT apply — they cannot change a region decision. The only things that ` +
-      `change the outcome: an egress IP from a non-blocked region (different network / proxy), or ` +
-      `start_remote_session handed to a person in an allowed region. If neither is available, ` +
-      `abort_session({kind: "origin_blocked", reason}) is the correct exit — note in the reason that ` +
-      `the block is region-conditional so the next session knows it's not a transient challenge.`
+      `your session shape. Do not change networks, use a proxy, or ask someone in another region ` +
+      `to get around the restriction. Stop this session with ` +
+      `abort_session({kind: "origin_blocked", reason}) and record HTTP 451 so it can be retried ` +
+      `only if the site's access conditions change.`
+    );
+  }
+  if (navStatus === 403) {
+    return (
+      `ACCESS REFUSED — the initial navigation returned HTTP 403. Do not change cookies, headers, ` +
+      `browser fingerprints, drivers, or network routes to get through the refusal, and do not ` +
+      `inspect or reproduce challenge checks. At most, try one ordinary navigation to a documented ` +
+      `public route that is already in scope. If it also returns 403, stop and call ` +
+      `abort_session({kind: "origin_blocked", reason}) with the status and route. Use ` +
+      `start_remote_session only when the site asks its legitimate user to complete sign-in, ` +
+      `consent, or a CAPTCHA.`
+    );
+  }
+  if (navStatus === 429) {
+    return (
+      `RATE LIMITED — the initial navigation returned HTTP 429. Do not send more requests until ` +
+      `the site's Retry-After interval has passed; if there is no interval, stop this attempt. Do not ` +
+      `switch identities or network routes to continue. Call ` +
+      `abort_session({kind: "rate_limit", reason}) when the work cannot wait.`
     );
   }
   const heads: string[] = [];
@@ -209,86 +224,25 @@ function composeRecommendedAction(
     heads.push(
       `The visible UI is rendered inside a cross-origin iframe — top-level a11y / selectors ` +
         `cannot reach into it. perform_action against top-level elements will fail silently. ` +
-        `Either start_remote_session for a human to click through, or try an alternate URL ` +
-        `path on the same host that doesn't trigger the iframe gate.`,
+        `Do not inspect or reproduce the challenge. Use start_remote_session only when the site's ` +
+        `legitimate user needs to complete an interactive sign-in or consent step; otherwise stop ` +
+        `with abort_session({kind: "anti_bot", reason}).`,
     );
   }
   if (signals.includes('block_page_shape')) {
     heads.push(
       `The server returned a ≥400 status but the landing rendered a styled page with ` +
         `multiple links / nav / footer. Those links almost certainly return the same status — ` +
-        `it's a server-side block, not a navigation issue. Don't click around; try API ` +
-        `sub-paths or RE the gate.`,
+        `it's a server-side refusal, not a browser-navigation problem. Do not click around or inspect ` +
+        `the refusal. Stop with abort_session({kind: "origin_blocked", reason}) unless the site ` +
+        `documents another ordinary route for the requested public data.`,
     );
   }
-  // Connect-mode nudge — only for challenge-shaped landings (interstitial /
-  // iframe-only), and only when connect mode is off. A managed challenge that
-  // fingerprints the automation launch profile loops forever for a
-  // Playwright-launched browser but clears for a normally-launched Chrome
-  // driven over CDP. Enabling it needs a local Chrome install and a browser
-  // relaunch, so it's a user-consented change, not a silent self-heal.
-  const challengeShaped =
-    signals.includes('challenge_iframe_shape') || signals.includes('shape_anomaly');
-  if (challengeShaped && connectEnabled === false) {
-    heads.push(
-      `This is a managed-browser challenge shape. Connect mode (drive a normally-launched real ` +
-        `Chrome over CDP instead of a Playwright-launched browser) usually clears it — the tell ` +
-        `is the automation launch profile, not the CDP connection. It's off by default because ` +
-        `it needs a local Chrome install and a browser relaunch. To enable, ask the user, then ` +
-        `\`configure({path: "pool.connect.enabled", value: true})\` and restart the runtime ` +
-        `(see \`pool.connect\` in \`describe_config\`). Do NOT flip it silently — it changes ` +
-        `which browser drives every session.`,
-    );
-  }
-  const tryFirst = [
-    `In-page navigation from a warmed session — the cheapest first move when the homepage ` +
-      `or a category index already 200:ed. A cold direct-nav (\`perform_action({action: ` +
-      `"navigate"})\`) to a protected path LOSES the bot-session cookies the homepage set. ` +
-      `Instead drive the page in-place: click an in-page link, type into the search box, ` +
-      `click a category tile. The XHRs that fire from that interaction carry the cookies the ` +
-      `site itself set, and routinely 200 even when the same URL cold-naved would 403.`,
-    `Same-origin \`fetch()\` from a healthy page rides the existing cookie jar. ` +
-      `\`js_eval({expression: "fetch('/api/...').then(r => r.status)"})\` from the warmed ` +
-      `homepage probes the protected endpoint cheaply; a working probe is the seed for a ` +
-      `saved page-script strategy.`,
-    `Context-bound request rejection: if a captured request 200:ed live but a replay ` +
-      `(Node-side OR in-page \`fetch()\`) returns 401/403, the server may bind tokens to the ` +
-      `JS context that generated them (vendor SDK init in an iframe, proof-of-work bound to a ` +
-      `WebWorker origin, iframe-init-bound CSRF cookies). Use \`evaluate_in_iframe\` / ` +
-      `\`evaluate_in_iframe_chain\` / \`evaluate_in_worker\` to fire the request from inside ` +
-      `the imitating context. Same shape as \`inspect_ws_frame\` + \`try_generator\` for binary ` +
-      `WS — third RE-toolkit axis, runtime hosts the context, you compose the JS.`,
-    `Wait + re-snap: some JS challenges auto-resolve in 5-10 s. start_session does one ` +
-      `automatic wait+resnap pass ONLY when the challenge redirected cross-host; a same-host ` +
-      `JS challenge gets no auto-pass, so poll \`get_a11y_tree\` + \`get_network_log\` yourself ` +
-      `for another ~10 s before treating the response as terminal.`,
-    `Try alternate entry paths on the same host: many sites 403 the bare root \`/\` but ` +
-      `serve API / typeahead / category sub-paths without a challenge. \`get_network_log\` + ` +
-      `\`perform_action({action:"navigate"})\` to candidate sub-paths is cheap; the captures ` +
-      `from those sub-paths are often where real save_strategy candidates live.`,
-    `RE the challenge surface itself if it's a JS-fingerprint gate: \`search_js_source\` + ` +
-      `\`read_js_function\` + \`js_eval\` can reach the signer / fingerprint check and let you ` +
-      `template a fetch or page-script strategy that includes the right values. That's klura's ` +
-      `core use-case — the harder the gate, the higher the value of the save.`,
-    `Engage the human via start_remote_session when interactive consent is genuinely required ` +
-      `(captcha, MFA). The remote viewer hands control to a person; they authenticate / solve ` +
-      `/ hand back.`,
-  ];
-  const lastResort =
-    `Only after the above options are exhausted (or you've structurally confirmed an ` +
-    `IP-level network block via repeated cross-egress retries failing identically) does ` +
-    `\`abort_session({kind: "origin_blocked", reason})\` become the right exit. When you DO ` +
-    `abort, the ledger entry is informational for future sessions — it does NOT cause future ` +
-    `start_sessions to skip the nav, so you can always retry from a different IP / fresh jar ` +
-    `/ stealth driver and the next agent gets a fresh shot.`;
   const headBlock = heads.length > 0 ? heads.join('\n\n') + '\n\n' : '';
   return (
-    `INFORMATIONAL — klura's job is to figure out HOW, not to bail. Observed signals: ` +
-    `[${signals.join(', ')}].\n\n` +
-    headBlock +
-    `Try these first (cheap, klura-shape, do at least 1-2 before considering abort):\n` +
-    tryFirst.map((s, i) => `  (${i + 1}) ${s}`).join('\n') +
-    `\n\nLast resort:\n  ${lastResort}`
+    `Observed access signals: [${signals.join(', ')}]. Follow the site's documented public ` +
+    `access routes and stop when access is refused.\n\n` +
+    headBlock
   );
 }
 

@@ -183,3 +183,13 @@ test('teardown: an observation on a DIFFERENT host does not corroborate', async 
     'an observation of another host is not evidence about this one',
   );
 });
+
+test('recordOriginBlockedObservation: a missing page is not a refusal', () => {
+  const session = {};
+  recordOriginBlockedObservation(session, advisory({ nav_status: 404, signals: ['http_failure', 'block_page_shape'] }));
+  recordOriginBlockedObservation(session, advisory({ nav_status: 410, signals: ['http_failure'] }));
+  assert.equal(session.originBlockedObservations, undefined);
+  recordOriginBlockedObservation(session, advisory({ nav_status: 404, signals: ['http_failure', 'challenge_iframe_shape'] }));
+  recordOriginBlockedObservation(session, advisory({ nav_status: 403, signals: ['http_failure'] }));
+  assert.equal(session.originBlockedObservations.length, 2);
+});

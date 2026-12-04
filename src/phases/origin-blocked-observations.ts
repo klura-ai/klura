@@ -22,11 +22,32 @@ const MAX_OBSERVATIONS = 20;
  *  a live `Session` or a plain object in tests. */
 type ObservationCarrier = Pick<Session, 'originBlockedObservations'>;
 
+/** Signals that still describe a refusal when the status says the page is gone. */
+const REFUSAL_SIGNALS = new Set([
+  'http_legal_block',
+  'cross_host_redirect',
+  'shape_anomaly',
+  'challenge_iframe_shape',
+]);
+
+/** A 404 or 410 on a same-host landing says the address does not exist, not
+ *  that the host refused this session. Exploring a site means guessing
+ *  addresses; one wrong guess must not mark the session refused, because that
+ *  disables every anonymous-read save for the rest of the session. The agent
+ *  still receives the advisory. */
+export function isMissingPageAdvisory(advisory: OriginBlockedAdvisory): boolean {
+  return (
+    (advisory.nav_status === 404 || advisory.nav_status === 410) &&
+    !advisory.signals.some((signal) => REFUSAL_SIGNALS.has(signal))
+  );
+}
+
 /** Record a detector advisory against the session that produced it. */
 export function recordOriginBlockedObservation(
   session: ObservationCarrier,
   advisory: OriginBlockedAdvisory,
 ): void {
+  if (isMissingPageAdvisory(advisory)) return;
   const list = session.originBlockedObservations ?? [];
   list.push(advisory);
   session.originBlockedObservations =

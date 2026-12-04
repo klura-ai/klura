@@ -107,13 +107,14 @@ const DefaultAbortSessionConsentCheckpoint: CheckpointHandler<'abort_session_con
       target: 'user',
       prompt:
         `The agent wants to abort_session (kind: \`${abort_kind}\`).${captures} Reason given: ` +
-        `"${reason}".\n\nklura's mission is to REVERSE-ENGINEER sites — not bail on first ` +
-        `friction. Before approving abort, consider whether the agent tried the cheap things: ` +
-        `wait + re-snap on iframe challenges (~10s), alternate entry paths under the same host ` +
-        `(\`/api/...\`, \`/typeahead/...\`), stealth driver if available, start_remote_session for ` +
-        `interactive challenges. Approve abort only if you're satisfied those were tried or are ` +
-        `genuinely unavailable. Reply yes/no — yes lands the abort + writes the platform's ` +
-        `recent_aborts ledger; no tells the agent to keep trying.`,
+        `"${reason}".\n\nA repeated HTTP 403 or an explicit anti-bot block is a stopping ` +
+        `condition. Do not alter cookies, headers, browser fingerprints, drivers, or network routes, ` +
+        `and do not inspect or reproduce challenge checks. Before approving abort, consider only ` +
+        `whether one documented public route or the site's normal user sign-in/consent flow remains. ` +
+        `Approve abort when those are unavailable or refused. Reply yes/no — yes lands the abort + ` +
+        `writes the platform's ` +
+        `recent_aborts ledger; no permits only a documented public route or the site's normal ` +
+        `sign-in/consent flow.`,
     });
   },
 };
