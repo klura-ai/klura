@@ -49,7 +49,7 @@ See [pool.md](pool.md) for the warm-pool / ready-page checkout protocol and [dri
 | `pool.warm.max_contexts` | number, 0–64 | `3` | Max idle warm backends. `0` = unlimited (bounded by TTL only). |
 | `pool.warm.idle_ttl_seconds` | number, 0–86400 | `600` | Seconds a warm backend may sit idle before eviction. |
 | `pool.connect.enabled` | boolean | `false` | Drive a normally-launched real Chrome over CDP instead of Playwright-launching it. Clears managed browser challenges that fail an automation-launched browser. See [drivers.md#connect-mode](drivers.md#connect-mode). Needs a runtime restart. |
-| `pool.connect.mode` | `spawn` \| `attach` | `spawn` | `spawn` = klura launches a real Chrome with a dedicated persistent profile; `attach` = connect to a Chrome you started with `--remote-debugging-port`. |
+| `pool.connect.mode` | `spawn` \| `attach` \| `isolated` | `spawn` | `spawn` = klura launches a real Chrome with a dedicated persistent profile; `attach` = connect to a Chrome you started with `--remote-debugging-port`; `isolated` = launch headed Chrome on a virtual display in a local Linux container. See [isolated Chrome requirements](drivers.md#isolated-chrome). |
 | `pool.connect.endpoint` | string | (unset) | CDP endpoint for `mode: attach`, e.g. `http://localhost:9222`. |
 | `pool.connect.chromePath` | string | (unset) | Chrome binary path override for `mode: spawn`. Defaults to the platform install. |
 | `pool.connect.profileDir` | string | (unset) | Persistent user-data-dir for `mode: spawn`. Defaults to `{KLURA_HOME}/connect-profile`. |
@@ -101,6 +101,12 @@ Convention: `max_rounds: 0` means unlimited — the middleware skips the soft-bl
 ### `secrets.*` — password-manager resolvers
 
 Map of `scheme → shell command template` for `{{secret:scheme:ref}}` interpolation. Managed via the dedicated `add_secret_resolver` / `remove_secret_resolver` tools (which validate scheme + shell metacharacters); the `configure` tool treats this branch as opaque. See [credentials.md](credentials.md).
+
+### `agent.*` — local Ollama
+
+Set `agent.provider` to `ollama` and `agent.model` to an installed tool-capable model from `ollama list`. The CLI uses `http://127.0.0.1:11434/v1` by default. Set `agent.base_url` to select a different Ollama server. For a single invocation, use `klura chat --provider ollama --model MODEL`. Selecting Ollama on the command line keeps that run separate from credentials and endpoints configured for a cloud provider.
+
+The Ollama adapter sends tool calls through Klura’s MCP server. If the model asks for a help topic, `read_klura_help` reads it over the same MCP connection. Regular tool replies include their own guidance.
 
 ## Programmatic overrides
 

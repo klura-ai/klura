@@ -114,9 +114,10 @@ export interface ConnectConfig {
   /**
    * 'spawn' — klura launches a real Chrome with a dedicated persistent profile
    * and attaches over CDP. 'attach' — connect to a Chrome you started yourself
-   * with `--remote-debugging-port`. Default 'spawn'.
+   * with `--remote-debugging-port`. 'isolated' — launch headed Chrome on
+   * a virtual display in a local Linux container managed by Docker. Default 'spawn'.
    */
-  mode?: 'spawn' | 'attach';
+  mode?: 'spawn' | 'attach' | 'isolated';
   /** CDP endpoint for mode 'attach', e.g. "http://localhost:9222". */
   endpoint?: string;
   /** Override the Chrome binary path (mode 'spawn'). Defaults to the platform's
@@ -244,7 +245,7 @@ export interface RuntimeBootConfig {
  * runtime/ARCHITECTURE.md "The CLI agent".
  */
 export interface AgentConfig {
-  /** Built-in provider id (`"openai"`, `"claude-code"`), or an npm package
+  /** Built-in provider id (`"ollama"`, `"openai"`, `"claude-code"`), or an npm package
    *  name / filesystem path resolving to a module that exports a `Provider`. */
   provider: string;
   /** Model id. Defaults to the resolved provider's own default when omitted. */
@@ -594,12 +595,12 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   {
     path: 'pool.connect.mode',
     type: 'enum',
-    enum: ['spawn', 'attach'] as const,
+    enum: ['spawn', 'attach', 'isolated'] as const,
     default: CONFIG_DEFAULTS.pool.connect?.mode ?? 'spawn',
     description:
       'spawn = klura launches a real Chrome with a dedicated persistent ' +
       'profile; attach = connect to a Chrome you started with ' +
-      '--remote-debugging-port.',
+      '--remote-debugging-port; isolated = launch headed Chrome on a virtual display in a local Linux container.',
     needsRestart: true,
   },
   {
@@ -778,7 +779,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
     default: undefined,
     description:
       'LLM provider for `klura chat` / `klura execute --agent`. Built-in id ' +
-      '("openai", "claude-code") or a BYO npm package name / path exporting a Provider. ' +
+      '("ollama", "openai", "claude-code") or a BYO npm package name / path exporting a Provider. ' +
       'Never used when klura is driven by an external MCP host.',
     needsRestart: false,
   },

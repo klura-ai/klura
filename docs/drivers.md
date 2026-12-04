@@ -116,14 +116,40 @@ Connect mode makes klura **attach to a normally-launched Chrome over CDP** inste
 ```
 
 - **`mode: "spawn"`** (default) — klura launches the real Chrome binary the ordinary way (a dedicated persistent profile under `{KLURA_HOME}/connect-profile`, no automation flags), waits for its DevTools endpoint, and `connectOverCDP`s to it. The spawned process is torn down on `closeBrowser`. Override the binary with `connect.chromePath` and the profile with `connect.profileDir`.
-  - **Launched in the background on macOS.** The Chrome application is opened as its own instance without being made the active application, so its windows appear behind whatever is in use and a run that launches Chrome repeatedly never takes the keyboard. It is still an ordinary visible window of a normally launched Chrome; only which application is frontmost differs. On other platforms the binary is spawned directly.
-  - **Sharing one Chrome between processes.** A profile holds one Chrome, and more than one klura process may want it at once — two runs started side by side, or a daemon and a script. Each process using a klura-owned profile's Chrome holds a *lease*, a file named for its pid under `{profileDir}/klura-leases/`, and the process that launched the Chrome records its DevTools endpoint in `{profileDir}/klura-chrome.json`. A process that finds the profile held by a Chrome another live process leases attaches to that Chrome over CDP and works in its own browser contexts beside it; processes that start at the same instant settle on whichever Chrome took the profile. Closing releases the lease and leaves the Chrome running while any other process still holds one; the last process out ends it.
+  - **Launched in the background on macOS.** The Chrome application is opened as its own instance without being made the active application, so its initial window opens behind the active application. Chrome can still activate a window when a tab or popup opens. On other platforms the binary is spawned directly.
+  - **Sharing one Chrome between processes.** A profile holds one Chrome, and more than one klura process may want it at once — two runs started side by side, or a daemon and a script. Each process using a klura-owned profile's Chrome holds a _lease_, a file named for its pid under `{profileDir}/klura-leases/`, and the process that launched the Chrome records its DevTools endpoint in `{profileDir}/klura-chrome.json`. A process that finds the profile held by a Chrome another live process leases attaches to that Chrome over CDP and works in its own browser contexts beside it; processes that start at the same instant settle on whichever Chrome took the profile. Closing releases the lease and leaves the Chrome running while any other process still holds one; the last process out ends it.
   - **Orphan reaping.** Chrome enforces one instance per profile via a `SingletonLock`. A holder with no live lease is one a previous run left behind. If a previous run left a Chrome holding the profile (an abnormal exit that skipped pool drain), a fresh spawn would hand its command line to that holder and exit without opening the debug port — surfacing as "failed to attach." So before spawning, klura reaps a **klura-owned** orphan: if a live lock holder is present and the profile is under `{KLURA_HOME}` (a path no human launches Chrome against), it SIGKILLs the holder and clears the stale lock. A holder on a **user-supplied** `profileDir` outside `{KLURA_HOME}` is never killed — it might be your own Chrome; the failure message names its pid so you can close it yourself. Note that changing `profileDir` to dodge a holder needs a runtime relaunch (it's a boot-time field), so closing/killing the holder is the in-process fix.
 - **`mode: "attach"`** — connect to a Chrome you launched yourself with `--remote-debugging-port`, via `connect.endpoint` (e.g. `http://localhost:9222`). Use this to drive your own real, already-signed-in browser.
+- **`mode: "isolated"`** — Klura launches headed Chrome on a separate virtual display. See [requirements and setup](#isolated-chrome).
 
 Connect mode always attaches with the **plain** Playwright chromium — never a stealth-wrapped one — because the browser is a genuine Chrome and must stay untouched; layering page-level evasions onto it would re-introduce detectable artifacts. It composes with the "no page-observable instrumentation by default" invariant (the built-in driver injects no init scripts), so the driven page stays byte-identical to a normal browser. This is squarely the "drive a real browser / human-in-the-loop" model, not behavioral bot-evasion: the browser passes because it genuinely is one. Cookie/login persistence still works via klura's per-platform `storageState`.
 
-Connect mode stays **off by default** — it needs a local Chrome install and a browser relaunch, so it's a user-consented change rather than a baseline. To make the opt-in discoverable at the moment it's warranted, the challenge detector (`origin-blocked-detector`) appends a nudge toward `pool.connect.enabled` in its advisory **only** when the landing is challenge-shaped (interstitial / cross-origin-iframe) **and** connect mode is currently off. It never nudges when connect is already on, nor on server-status blocks (`http_failure`, HTTP 451) that connect mode can't clear.
+Connect mode stays **off by default** — enable it for a specific browser setup and restart the runtime. To make the opt-in discoverable at the moment it's warranted, the challenge detector (`origin-blocked-detector`) appends a nudge toward `pool.connect.enabled` in its advisory **only** when the landing is challenge-shaped (interstitial / cross-origin-iframe) **and** connect mode is currently off. It never nudges when connect is already on, nor on server-status blocks (`http_failure`, HTTP 451) that connect mode can't clear.
+
+### Isolated Chrome
+
+The browser runs with ordinary Chrome windows on an X11 display inside a Linux container. New windows, keyboard input, and sign-in popups stay on that display. Use Klura’s viewer when a site needs your input.
+
+| Host    | Local engine                                                         |
+| ------- | -------------------------------------------------------------------- |
+| Linux   | Docker Engine or Docker Desktop with Linux containers                |
+| macOS   | A local Docker-compatible engine, such as Docker Desktop or OrbStack |
+| Windows | Docker Desktop in Linux container mode                               |
+
+The Docker CLI must be available to the Klura process. The selected Docker context needs a local Unix socket or Windows named pipe. Klura builds a Linux image for `amd64` or `arm64`. The Klura integration has been verified on Apple Silicon with OrbStack. Both Linux image architectures passed a headed Chrome popup and input smoke test there, with `amd64` running under emulation. Native Linux and Windows hosts still need end-to-end validation.
+
+Enable the isolated browser, then restart the Klura runtime.
+
+```sh
+klura configure pool.connect.mode isolated
+klura configure pool.connect.enabled true
+```
+
+Klura builds the image on first use and reuses one Chrome container per Klura home. Each container has its own browser profile. Its DevTools port is published on the host’s loopback interface.
+
+The container stays running across Klura restarts. To pause it, find its name with `docker ps --filter label=io.klura.isolated-chrome` and run `docker stop <name>`. Klura starts it again when it next needs the browser.
+
+Set `remote.auto_open` to `never` to open viewer links yourself. For a browser on another machine or managed by another container engine, start it yourself and use `pool.connect.mode = attach` with its CDP endpoint.
 
 ## Accessibility snapshot failure containment
 

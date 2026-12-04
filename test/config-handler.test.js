@@ -29,6 +29,12 @@ test('loadConfig returns defaults when no file exists', () => {
   assert.strictEqual(cfg.pool.warm.enabled, false);
 });
 
+test('isolated Chrome is a persisted connect mode that requires a restart', () => {
+  const { runtime_restart_required } = configureOne('pool.connect.mode', 'isolated');
+  assert.equal(runtime_restart_required, true);
+  assert.equal(loadConfig().pool.connect.mode, 'isolated');
+});
+
 test('loadConfig merges partial file with defaults', () => {
   fs.writeFileSync(configPath, JSON.stringify({ pool: { driver: 'custom' } }));
   const cfg = loadConfig();
