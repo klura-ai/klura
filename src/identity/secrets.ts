@@ -1,3 +1,4 @@
+import { rememberResolvedSecret } from '../gate/credential-secrets';
 import { execSync } from 'child_process';
 import { asNonEmptyBoundedString, ValidationError } from '../validators';
 import { loadConfig, updateSecrets } from '../config/handler';
@@ -88,7 +89,10 @@ export function resolveSecret(scheme: string, ref: string): string {
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'], // capture stderr too, but don't use it
     });
-    return result.replace(/\n$/, ''); // strip trailing newline
+    const secret = result.replace(/\n$/, ''); // strip trailing newline
+    // Capture masks this exact value from here on, whatever field carries it.
+    rememberResolvedSecret(secret);
+    return secret;
   } catch {
     throw new Error(`secret resolution failed for scheme "${scheme}" [REDACTED]`);
   }

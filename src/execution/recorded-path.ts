@@ -8,6 +8,7 @@
 // `probeOptionalLocator`, the a11y/CSS candidate cascade — since the only
 // callers are step execution.
 
+import { containsSecretReferenceMarker } from '../identity/secret-reference';
 import type { Session } from '../drivers/types/session';
 import type { TokenCache } from '../strategies/tokens';
 import * as skills from '../strategies/skills';
@@ -683,6 +684,10 @@ async function executeSteps(
     // protocol:"websocket" strategy after the threshold.
     const typedValues: string[] = [];
     for (const s of steps) {
+      // A value resolved from a secret reference is never a literal to match
+      // or keep: it stays out of the graduation observations.
+      const staticValue = (s as { value?: unknown }).value;
+      if (typeof staticValue === 'string' && containsSecretReferenceMarker(staticValue)) continue;
       const resolved = resolveVariables(s, args);
       if (
         (resolved.action === 'type' || resolved.action === 'select') &&

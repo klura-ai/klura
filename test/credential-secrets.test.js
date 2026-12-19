@@ -107,3 +107,35 @@ test('public read evidence detects expiring download grants with short signature
   assert.equal(containsCredential('https://media.example/cc?X-Amz-Signature=signed&X-Amz-Expires=60'), true);
   assert.equal(containsCredential('https://media.example/list?sig=music'), false);
 });
+
+test('a secret the runtime resolved is masked by value, whatever field carries it', async () => {
+  const { rememberResolvedSecret, forgetResolvedSecrets } = await import('../dist/gate/credential-secrets.js');
+  const secret = 'S3cr3t Value!"9&=';
+  const bodies = [
+    [JSON.stringify({ benutzer: 'a', kennwort: secret }), 'application/json'],
+    [JSON.stringify({ epost: 'a', 'lösenord': secret }), 'application/json'],
+    [JSON.stringify({ a: 'a@b.example', b: secret }), 'application/json'],
+    ['log=a&user_pass=' + encodeURIComponent(secret), 'application/x-www-form-urlencoded'],
+    [new URLSearchParams({ log: 'a', user_pass: secret }).toString(), 'application/x-www-form-urlencoded'],
+    ['opaque|' + secret + '|blob', 'text/plain'],
+  ];
+  const leaks = text => [secret, encodeURIComponent(secret), JSON.stringify(secret).slice(1, -1),
+    new URLSearchParams({ v: secret }).toString().slice(2)].some(spelling => String(text).includes(spelling));
+  forgetResolvedSecrets();
+  try {
+    // Before the runtime resolves it, these field names are not recognised.
+    assert.ok(bodies.every(([body, type]) => leaks(redactCredentialPayload(body, type))));
+    rememberResolvedSecret(secret);
+    for (const [body, type] of bodies) {
+      const masked = redactCredentialPayload(body, type);
+      assert.equal(leaks(masked), false, type);
+      assert.match(String(masked), /REDACTED/);
+    }
+    assert.equal(leaks(redactCredentialUrl('https://shop.example.test/in?next=/&k=' + encodeURIComponent(secret))), false);
+    assert.equal(leaks(JSON.stringify(redactCredentialValue({ frames: [{ payload: 'auth ' + secret }] }))), false);
+    // Unrelated text is left alone, and a very short secret is not recorded.
+    assert.equal(redactCredentialPayload('{"query":"winter boots"}', 'application/json'), '{"query":"winter boots"}');
+    rememberResolvedSecret('ab');
+    assert.equal(redactCredentialValue('abacus cabin'), 'abacus cabin');
+  } finally { forgetResolvedSecrets(); }
+});

@@ -45,6 +45,49 @@ const SECRET_LEAF_KEYS: ReadonlySet<string> = new Set([
 
 export const REDACTED_CREDENTIAL_VALUE = '[REDACTED]';
 
+// Values this runtime resolved from a secret resolver. Field names cannot
+// cover every site (a password may travel as `kennwort`, `user_pass` or an
+// opaque key), but the runtime knows the exact value it substituted, so that
+// value is masked wherever captured text carries it, whatever the field.
+const resolvedSecrets = new Set<string>();
+const MIN_MASKED_SECRET_LENGTH = 4;
+
+/** Record a resolved secret so capture masks it by value. Values shorter than
+ *  four characters are not recorded: masking them would shred ordinary text. */
+export function rememberResolvedSecret(value: string): void {
+  if (value.length >= MIN_MASKED_SECRET_LENGTH) resolvedSecrets.add(value);
+}
+
+/** Test seam: drop every recorded secret. */
+export function forgetResolvedSecrets(): void {
+  resolvedSecrets.clear();
+}
+
+function secretEncodings(secret: string): string[] {
+  return [
+    ...new Set([
+      secret,
+      encodeURIComponent(secret),
+      new URLSearchParams({ v: secret }).toString().slice(2),
+      JSON.stringify(secret).slice(1, -1),
+    ]),
+  ];
+}
+
+/** Mask every recorded secret in a string, in its raw, URL-encoded,
+ *  form-encoded and JSON-escaped spellings. */
+export function redactResolvedSecrets(text: string): string {
+  if (resolvedSecrets.size === 0) return text;
+  let masked = text;
+  for (const secret of resolvedSecrets) {
+    for (const spelling of secretEncodings(secret)) {
+      if (masked.includes(spelling))
+        masked = masked.split(spelling).join(REDACTED_CREDENTIAL_VALUE);
+    }
+  }
+  return masked;
+}
+
 function normalizedLeafKey(path: string): string {
   const seg = path.split('.').pop() ?? path;
   return seg
@@ -106,18 +149,20 @@ export function redactCredentialValue(value: unknown, depth = 0): unknown {
     }
     return result;
   }
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (!(trimmed.startsWith('{') || trimmed.startsWith('['))) return redactEmbeddedKeys(value);
-    try {
-      const parsed: unknown = JSON.parse(value);
-      const redacted = redactCredentialValue(parsed, depth + 1);
-      return JSON.stringify(redacted);
-    } catch {
-      return redactEmbeddedKeys(value);
-    }
-  }
+  if (typeof value === 'string') return redactResolvedSecrets(redactStringByField(value, depth));
   return value;
+}
+
+function redactStringByField(value: string, depth: number): string {
+  const trimmed = value.trim();
+  if (!(trimmed.startsWith('{') || trimmed.startsWith('['))) return redactEmbeddedKeys(value);
+  try {
+    const parsed: unknown = JSON.parse(value);
+    const redacted = redactCredentialValue(parsed, depth + 1);
+    return JSON.stringify(redacted);
+  } catch {
+    return redactEmbeddedKeys(value);
+  }
 }
 
 /** Sanitize credential-bearing headers without losing header names or the
@@ -148,9 +193,9 @@ export function redactCredentialUrl(value: string): string {
     for (const key of [...url.searchParams.keys()]) {
       if (isSecretLeafKey(key)) url.searchParams.set(key, REDACTED_CREDENTIAL_VALUE);
     }
-    return url.toString();
+    return redactResolvedSecrets(url.toString());
   } catch {
-    return value;
+    return redactResolvedSecrets(value);
   }
 }
 
@@ -158,6 +203,11 @@ export function redactCredentialUrl(value: string): string {
  *  structural field names. Unknown or opaque formats are returned unchanged
  *  so the runtime does not corrupt a site's non-credential request data. */
 export function redactCredentialPayload(value: unknown, contentType = ''): unknown {
+  const byField = redactPayloadByField(value, contentType);
+  return typeof byField === 'string' ? redactResolvedSecrets(byField) : byField;
+}
+
+function redactPayloadByField(value: unknown, contentType: string): unknown {
   if (typeof value !== 'string') return redactCredentialValue(value);
   const mediaType = contentType.toLowerCase();
   const trimmed = value.trimStart();
