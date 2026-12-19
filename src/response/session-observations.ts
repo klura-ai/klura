@@ -945,46 +945,29 @@ function stringifyCapped(v: unknown, cap: number): string {
  * fails on the response (XSSI-prefixed, HTML-wrapped, binary-framed, etc.) so
  * the classifier's `_observations` path has no candidate.
  */
-export function findRawCaptureMatches(
-  sessionId: string,
-  literal: string,
-): Array<{
+export interface RawCaptureMatch {
   request_i: number;
   method: string;
   url: string;
   match_location: 'response' | 'post_data' | 'url';
-}> {
+}
+
+function rawMatchLocation(
+  r: RawCaptureRecord,
+  literal: string,
+): RawCaptureMatch['match_location'] | null {
+  if (r.body_snippet.includes(literal)) return 'response';
+  if (r.post_snippet.includes(literal)) return 'post_data';
+  return r.url.includes(literal) ? 'url' : null;
+}
+
+export function findRawCaptureMatches(sessionId: string, literal: string): RawCaptureMatch[] {
   if (!sessionId || typeof literal !== 'string' || literal.length === 0) return [];
-  const buf = _rawCaptures.get(sessionId);
-  if (!buf) return [];
-  const out: Array<{
-    request_i: number;
-    method: string;
-    url: string;
-    match_location: 'response' | 'post_data' | 'url';
-  }> = [];
-  for (const r of buf) {
-    if (r.body_snippet.includes(literal)) {
-      out.push({
-        request_i: r.request_i,
-        method: r.method,
-        url: r.url,
-        match_location: 'response',
-      });
-      continue;
-    }
-    if (r.post_snippet.includes(literal)) {
-      out.push({
-        request_i: r.request_i,
-        method: r.method,
-        url: r.url,
-        match_location: 'post_data',
-      });
-      continue;
-    }
-    if (r.url.includes(literal)) {
-      out.push({ request_i: r.request_i, method: r.method, url: r.url, match_location: 'url' });
-    }
+  const out: RawCaptureMatch[] = [];
+  for (const r of _rawCaptures.get(sessionId) ?? []) {
+    const match_location = rawMatchLocation(r, literal);
+    if (match_location)
+      out.push({ request_i: r.request_i, method: r.method, url: r.url, match_location });
   }
   return out;
 }

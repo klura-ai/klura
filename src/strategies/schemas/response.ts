@@ -6,7 +6,8 @@ import { z } from 'zod';
 const jsonPathDescription =
   'Parse the matched element\'s text as JSON and return the raw value at this path (e.g. "props.pageProps.item.price", "items[0].id"); "" returns the whole parsed document. Wrap any key that itself contains a dot in brackets and quotes — `__DEFAULT_SCOPE__["webapp.user-detail"].userInfo` — otherwise the split shreds it and the path resolves to "". Use for data a site server-renders into a <script> tag instead of into markup — __NEXT_DATA__, __NUXT__, application/ld+json, rehydration blobs — which keeps the capability on the fetch tier instead of needing a browser to read a page global. Yields raw JSON (objects, arrays, numbers, booleans), not stringified values. Mutually exclusive with `attr` and `fields`.';
 
-const attrDescription = 'HTML attribute to read, such as "href". Omit attr to read the element text. If no matching attribute exists, "text" and "textContent" also read the element text.';
+const attrDescription =
+  'HTML attribute to read, such as "href". Omit attr to read the element text. If no matching attribute exists, "text" and "textContent" also read the element text.';
 
 const responseExtractLeafSchema = z
   .object({
