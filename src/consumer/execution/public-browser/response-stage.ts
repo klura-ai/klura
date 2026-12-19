@@ -1,7 +1,7 @@
 import type { BrowserFetchPausedV1 } from './fetch-paused';
 import { PublicHttpExecutionError } from '../node-http';
 import type { AdmittedBrowserRequestV1, FetchHandlerStateV1 } from './executor';
-import { describeRequest, releaseVanishedRequest } from './request-stage';
+import { describeRequest, recordRedirectSource, releaseVanishedRequest } from './request-stage';
 import { readPausedResponseBody, rewriteResponseHeaders } from './response-boundary';
 import { redirectChainKey, redirectLocation } from './response-redirect';
 
@@ -33,6 +33,7 @@ export async function handleResponseStage(
       return;
     }
     state.redirectHops.delete(chain);
+    state.redirectSources.delete(chain);
     const runtimeRequest = state.activeRuntimeRequest();
     if (admission.rule.phase === 'runtime_request' && runtimeRequest?.action) {
       runtimeRequest.responseStatus = responseStatus;
@@ -127,6 +128,7 @@ async function continueRedirect(
     );
   }
   state.redirectHops.set(chain, hops);
+  recordRedirectSource(state, chain, admission);
   // The next hop is paused under this same interception id as soon as the
   // redirect is released, so this admission is settled first: settled after,
   // it would remove the hop's own admission and hold its origin permit while

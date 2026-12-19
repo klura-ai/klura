@@ -19,7 +19,8 @@
 // traffic.
 
 import { load } from 'cheerio';
-import { documentRequestHeaders } from './document-request-headers';
+import { documentRequestHeaders, type DocumentRedirect } from './document-request-headers';
+import { isAppendedQueryRedirect } from '../public/contracts/appended-query';
 import type { InterceptedRequest, LoadedScript } from './types/network';
 import type { Session } from './types/session';
 import {
@@ -188,6 +189,28 @@ function decodedPublicHtml(entry: RawIntercepted, body: string): string | undefi
   }
 }
 
+// Chrome also base64-wraps a JSON answer served under an unusual content type
+// (application/octet-stream, a vendor type). Keep it as JSON when the bytes are
+// bounded, strict UTF-8 and parse as JSON; anything else stays base64.
+function decodedJson(body: string): unknown {
+  if (body.length > 4 * Math.ceil(ORDERED_DOCUMENT_MAX_BYTES / 3)) return undefined;
+  const bytes = Buffer.from(body, 'base64');
+  if (bytes.toString('base64') !== body) return undefined;
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return undefined;
+  }
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return undefined;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Wire Network domain listeners on the given CDP session. The capture array is
  * filled in place. Returns a disposer that removes listeners (best-effort — CDP
@@ -258,8 +281,17 @@ export async function attachCdpNetworkCapture(
     // A redirectResponse means the previous hop of this requestId just finished
     // with a 3xx. Finalize the old entry before overwriting it with the new
     // one.
+    let redirect: DocumentRedirect = params.redirectResponse ? 'other' : 'none';
     if (params.redirectResponse) {
       const prev = byReqId.get(params.requestId);
+      if (
+        prev?.isNavigation &&
+        prev.method === 'GET' &&
+        request.method === 'GET' &&
+        params.type === 'Document' &&
+        isAppendedQueryRedirect(prev.url, request.url)
+      )
+        redirect = 'appended_query';
       if (prev && prev.status === null) {
         prev.status = params.redirectResponse.status;
         const loc =
@@ -307,7 +339,7 @@ export async function attachCdpNetworkCapture(
     // call.
     if (params.type === 'Document') {
       entry.isNavigation = true;
-      documentHeaders.start(params.requestId, entry, Boolean(params.redirectResponse));
+      documentHeaders.start(params.requestId, entry, redirect);
     }
     if ((params.type === 'XHR' || params.type === 'Fetch') && !params.redirectResponse) {
       const label = params.initiator?.stack?.callFrames?.find((frame) =>
@@ -443,9 +475,14 @@ export async function attachCdpNetworkCapture(
         // otherwise (HTML, form responses, plaintext) so diagnostic dumps and
         // text_contains searches can still grep it.
         let stored: unknown;
+        const json =
+          wire.base64Encoded && decodedHtml === undefined ? decodedJson(wire.body) : undefined;
         if (decodedHtml !== undefined) {
           stored = decodedHtml;
           entry.responseBodyFormat = 'text';
+        } else if (json !== undefined) {
+          stored = json;
+          entry.responseBodyFormat = 'json';
         } else if (wire.base64Encoded) {
           stored = body;
           entry.responseBodyFormat = 'base64';

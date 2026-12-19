@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { type Browser, type CDPSession, type Page } from 'playwright';
 import type { JsonValueV1 } from '../../../public/contracts/json';
 import { validateJsonSchema } from '../../../public/contracts/json-schema';
@@ -38,6 +39,10 @@ import { parseBrowserFetchPaused } from './fetch-paused';
 import { resolveNavigationUrl, waitForBrowserStrategy } from './navigation-helpers';
 import { waitForOperationSettled, type OperationSettledWaiterV1 } from './operation-settled';
 import { handleBrowserRequestStage } from './request-stage';
+import {
+  BrowserRequestInitiatorTrackerV1,
+  type BrowserRequestInitiatorV1,
+} from './program-initiator';
 import { handleResponseStage, loadingFailedNetworkId } from './response-stage';
 import { releaseVanishedRequest } from './request-stage';
 
@@ -65,6 +70,8 @@ export interface AdmittedBrowserRequestV1 {
   /** Chromium's network-level id, by which a cancelled load is matched back
    *  to its admission; null when Chromium reported none. */
   network_id: string | null;
+  /** The admitted URL, against which an appended-query redirect hop is judged. */
+  url: string;
   /** The request named structurally — method, origin, path, phase. */
   description: string;
   /** Whether the response has arrived and its body is being read. */
@@ -82,6 +89,10 @@ export interface BrowserRuntimeRequestScopeV1 {
 export interface BrowserPageScriptScopeV1 {
   readonly kind: 'page_script';
   readonly strategy_id: string;
+  /** The `//# sourceURL` the reviewed source runs under, unique to this
+   *  scope, by which the boundary tells the program's own requests from the
+   *  page's by their initiator stacks. */
+  readonly program_source_url: string;
 }
 
 export interface BrowserNetworkBoundaryV1 extends BrowserInteractionNetworkBoundaryV1 {
@@ -413,6 +424,7 @@ export async function installBrowserNetworkBoundary(input: {
   const admitted = new Map<string, AdmittedBrowserRequestV1>();
   const ruleRequests = new Map<string, number>();
   const redirectHops = new Map<string, number>();
+  const redirectSources: FetchHandlerStateV1['redirectSources'] = new Map();
   let targetRequests = 0;
   let responseBytes = 0;
   let requestBodyBytes = 0;
@@ -426,7 +438,10 @@ export async function installBrowserNetworkBoundary(input: {
   let activePageScript: ActiveBrowserOperationV1 | null = null;
   let pageScriptNetworkSealed = false;
   let programOrigin: string | null = null;
+  let programSourceUrl: string | null = null;
+  let programRuleIds: ReadonlySet<string> | null = null;
   let activeRuntimeRequest: ActiveBrowserRuntimeRequestV1 | null = null;
+  const initiators = new BrowserRequestInitiatorTrackerV1();
 
   const finishQuietWaiter = (waiter: QuietWaiterV1): void => {
     if (!quietWaiters.delete(waiter)) return;
@@ -542,6 +557,7 @@ export async function installBrowserNetworkBoundary(input: {
     admitted,
     ruleRequests,
     redirectHops,
+    redirectSources,
     get targetRequests() {
       return targetRequests;
     },
@@ -583,6 +599,9 @@ export async function installBrowserNetworkBoundary(input: {
     activePageScript: () => activePageScript,
     pageScriptNetworkSealed: () => pageScriptNetworkSealed,
     programOrigin: () => programOrigin,
+    programRuleIds: () => programRuleIds,
+    programInitiator: async (networkId) =>
+      await initiators.attribute(networkId, programSourceUrl, () => closed),
     activeRuntimeRequest: () => activeRuntimeRequest,
     operationActivityChanged: notifyOperationSettled,
   };
@@ -606,6 +625,7 @@ export async function installBrowserNetworkBoundary(input: {
   const onLoadingFailed = (raw: unknown): void => {
     const networkId = loadingFailedNetworkId(raw);
     if (networkId === null) return;
+    initiators.forget(networkId);
     for (const admission of admitted.values()) {
       if (admission.network_id === networkId) {
         releaseVanishedRequest(admission.request_id, handlerState);
@@ -614,6 +634,10 @@ export async function installBrowserNetworkBoundary(input: {
   };
   cdp.on('Network.loadingFailed', onLoadingFailed);
   cdp.on('Network.loadingFinished', onLoadingFailed);
+  const onRequestWillBeSent = (raw: unknown): void => {
+    initiators.record(raw);
+  };
+  cdp.on('Network.requestWillBeSent', onRequestWillBeSent);
   return {
     cdp,
     target_requests: () => targetRequests,
@@ -655,6 +679,8 @@ export async function installBrowserNetworkBoundary(input: {
       requestBodyBytes = 0;
       pageScriptNetworkSealed = false;
       programOrigin = null;
+      programSourceUrl = null;
+      programRuleIds = null;
     },
     beginRuntimeRequest: (action) => {
       if (activeAction !== null || activePageScript !== null || activeRuntimeRequest !== null) {
@@ -765,8 +791,14 @@ export async function installBrowserNetworkBoundary(input: {
           'browser page-script scope is already active',
         );
       }
-      const scope = { kind: 'page_script', strategy_id: strategyId } as const;
+      const scope = {
+        kind: 'page_script',
+        strategy_id: strategyId,
+        program_source_url: `klura-program-${randomUUID()}.js`,
+      } as const;
       programOrigin = origin;
+      programSourceUrl = scope.program_source_url;
+      programRuleIds = new Set(expect.egress_rule_ids);
       activePageScript = {
         scope,
         phase: 'page_script',
@@ -875,6 +907,8 @@ export async function installBrowserNetworkBoundary(input: {
       cdp.off('Fetch.requestPaused', onPaused);
       cdp.off('Network.loadingFailed', onLoadingFailed);
       cdp.off('Network.loadingFinished', onLoadingFailed);
+      cdp.off('Network.requestWillBeSent', onRequestWillBeSent);
+      initiators.clear();
       await cdp.detach().catch(() => undefined);
     },
   };
@@ -889,6 +923,9 @@ export interface FetchHandlerStateV1 {
   ruleRequests: Map<string, number>;
   /** Redirect hops taken so far, by redirect chain. */
   redirectHops: Map<string, number>;
+  /** The admitted request a counted redirect hop came from, by redirect chain,
+   *  kept only when its rule may follow an appended-query redirect. */
+  redirectSources: Map<string, { url: string; rule: BrowserEgressRuleV1 }>;
   targetRequests: number;
   responseBytes: number;
   requestBodyBytes: number;
@@ -909,6 +946,12 @@ export interface FetchHandlerStateV1 {
   /** The reviewed program's origin from the moment its scope opens, kept while
    *  the scope is sealed; null when no program has run on this boundary. */
   programOrigin(): string | null;
+  /** The egress rules the reviewed program declared, from the moment its scope
+   *  opens, kept while the scope is sealed; null when no program has run. */
+  programRuleIds(): ReadonlySet<string> | null;
+  /** Who issued the request with this network id, judged against the current
+   *  program's source label; waits briefly for an initiator not yet reported. */
+  programInitiator(networkId: string | null): Promise<BrowserRequestInitiatorV1>;
   activeRuntimeRequest(): ActiveBrowserRuntimeRequestV1 | null;
   operationActivityChanged(operation: ActiveBrowserOperationV1): void;
 }

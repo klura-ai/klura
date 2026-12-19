@@ -1186,6 +1186,29 @@ test('reviewed page programs use sealed pristine intrinsics and a host-side JSON
         ),
       (error) => error?.code === 'response_contract_mismatch',
     );
+    // An undefined object property is an absent field, as in JSON.
+    assert.deepEqual(
+      await executeReviewedPageProgram(
+        page,
+        runnerName,
+        'async () => ({ items: [{ title: "a", date: "x".match(/y/)?.[1] }, { title: "b", date: "2026" }], note: undefined })',
+        {},
+        { kind: 'object', required_keys: ['items'] },
+        256,
+      ),
+      { items: [{ title: 'a' }, { title: 'b', date: '2026' }] },
+    );
+    // It still counts as missing when the key is required, and an undefined array element stays an error.
+    await assert.rejects(
+      () => executeReviewedPageProgram(page, runnerName, 'async () => ({ ok: true, item: undefined })', {},
+        { kind: 'object', required_keys: ['item', 'ok'] }, 256),
+      (error) => error?.code === 'response_contract_mismatch' && error.requiredKey === 'item',
+    );
+    await assert.rejects(
+      () => executeReviewedPageProgram(page, runnerName, 'async () => ({ items: [undefined] })', {},
+        { kind: 'object', required_keys: ['items'] }, 256),
+      (error) => error?.code === 'response_contract_mismatch',
+    );
   } finally {
     await context.close();
     await browser.close();

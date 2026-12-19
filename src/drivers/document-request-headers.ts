@@ -12,12 +12,20 @@ type CredentialState = NonNullable<InterceptedRequest['documentCredentialHeaders
 type Headers = Record<string, string | undefined>;
 interface Observation {
   entry?: InterceptedRequest;
-  request?: CredentialState;
-  status?: number;
+  /** Every request header classification seen for this network id, one per hop. */
+  requests: CredentialState[];
+  /** Every wire status seen for this network id, one per hop. */
+  statuses: number[];
+  /** Redirect hops started after the first request. */
+  hops: number;
   setsCookie?: boolean;
   network?: boolean;
   uncertain?: boolean;
 }
+
+/** How a document request was reached: directly, by one same-origin redirect
+ *  that only appended query pairs to the requested address, or otherwise. */
+export type DocumentRedirect = 'none' | 'appended_query' | 'other';
 
 // Unknown site-defined headers cannot establish a credential-free navigation.
 const ordinaryHeaders = new Set([
@@ -84,17 +92,35 @@ function classify(headers: Headers | undefined, associatedCookies: unknown): Cre
 }
 
 export interface DocumentRequestHeaders {
-  start(id: string, entry: InterceptedRequest, redirected: boolean): void;
+  start(id: string, entry: InterceptedRequest, redirect: DocumentRedirect): void;
   request(id: string, headers: Headers | undefined, associatedCookies: unknown): void;
   response(id: string, network: boolean): void;
   wireResponse(id: string, status?: number, headers?: Headers): void;
 }
 
+// Chrome reports every hop of a redirect chain under one network id, and the
+// extra-info events of a hop may arrive before or after the hop itself, so a
+// header record cannot be bound to one hop. A chain of exactly one
+// appended-query redirect is judged as a whole instead: the target request was
+// sent without credentials when every request of the chain was, one record per
+// hop, and its final answer is a direct 200 after one redirect status.
 function credentialHeaders(observation: Observation): CredentialState {
-  const { request, uncertain, status, network } = observation;
-  if (!uncertain && request === 'present') return 'present';
-  if (!uncertain && network && status === 200 && request === 'absent') return 'absent';
-  return 'unconfirmed';
+  const { requests, statuses, hops, uncertain, network } = observation;
+  if (uncertain || requests.length !== hops + 1) return 'unconfirmed';
+  if (hops === 0 && requests[0] === 'present') return 'present';
+  if (statuses.length !== hops + 1) return 'unconfirmed';
+  if (hops === 0)
+    return network && statuses[0] === 200 && requests[0] === 'absent' ? 'absent' : 'unconfirmed';
+  const [first, second] = [...statuses].sort((a, b) => a - b);
+  return hops === 1 &&
+    network &&
+    first === 200 &&
+    second !== undefined &&
+    second >= 300 &&
+    second < 400 &&
+    requests.every((request) => request === 'absent')
+    ? 'absent'
+    : 'unconfirmed';
 }
 
 export function documentRequestHeaders(): DocumentRequestHeaders {
@@ -108,7 +134,7 @@ export function documentRequestHeaders(): DocumentRequestHeaders {
         const oldest = pending.keys().next();
         if (!oldest.done) pending.delete(oldest.value);
       }
-      observation = {};
+      observation = { requests: [], statuses: [], hops: 0 };
       pending.set(id, observation);
     }
     apply(observation);
@@ -118,17 +144,22 @@ export function documentRequestHeaders(): DocumentRequestHeaders {
     entry.documentCredentialHeaders = credentialHeaders(observation);
   }
   return {
-    start(id: string, entry: InterceptedRequest, redirected: boolean) {
+    start(id: string, entry: InterceptedRequest, redirect: DocumentRedirect) {
       update(id, (observation) => {
-        if (observation.entry) observation.entry.documentCredentialHeaders = 'unconfirmed';
-        if (redirected || observation.entry) observation.uncertain = true;
+        if (observation.entry) {
+          // The earlier hop is a redirect: its own headers cannot be told apart.
+          observation.entry.documentCredentialHeaders = 'unconfirmed';
+          observation.hops += 1;
+          if (redirect !== 'appended_query' || observation.hops > 1) observation.uncertain = true;
+        } else if (redirect !== 'none') {
+          observation.uncertain = true;
+        }
         observation.entry = entry;
       });
     },
     request(id: string, headers: Headers | undefined, associatedCookies: unknown) {
       update(id, (observation) => {
-        if (observation.request !== undefined) observation.uncertain = true;
-        observation.request = classify(headers, associatedCookies);
+        observation.requests.push(classify(headers, associatedCookies));
       });
     },
     response(id: string, network: boolean) {
@@ -138,10 +169,10 @@ export function documentRequestHeaders(): DocumentRequestHeaders {
     },
     wireResponse(id: string, status?: number, headers?: Headers) {
       update(id, (observation) => {
-        if (observation.status !== undefined || !headers || typeof status !== 'number')
-          observation.uncertain = true;
-        observation.status = status;
-        observation.setsCookie = Boolean(
+        if (!headers || typeof status !== 'number') observation.uncertain = true;
+        else observation.statuses.push(status);
+        // A cookie any hop set may shape the document: count it against the target.
+        observation.setsCookie ||= Boolean(
           headers && Object.keys(headers).some((k) => k.toLowerCase() === 'set-cookie'),
         );
       });

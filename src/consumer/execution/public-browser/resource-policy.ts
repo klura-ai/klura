@@ -65,6 +65,10 @@ export interface BrowserEgressRuleV1 {
   max_requests: number;
   max_encoded_request_body_bytes: number;
   max_encoded_response_bytes: number;
+  /** A main-frame document GET this rule admits may be answered by one redirect
+   *  to the same origin, path and query with new query pairs appended; that hop
+   *  is admitted under this rule and counted against it. Absent: no such hop. */
+  redirect_appended_query?: true;
 }
 
 export interface BrowserResourcePolicyV1 {
@@ -299,6 +303,11 @@ function parseEgressRule(
   allowWrites: boolean,
   anonymousRead: boolean,
 ): BrowserEgressRuleV1 {
+  const optional =
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    Object.hasOwn(value, 'redirect_appended_query');
   const record = parseExactRecord(value, field, [
     'rule_id',
     'phase',
@@ -309,6 +318,7 @@ function parseEgressRule(
     'max_requests',
     'max_encoded_request_body_bytes',
     'max_encoded_response_bytes',
+    ...(optional ? ['redirect_appended_query'] : []),
   ]);
   if (!isBrowserEgressPhase(record.phase)) {
     throw new PublicContractError(`${field}.phase`, 'must be a browser egress phase');
@@ -356,7 +366,28 @@ function parseEgressRule(
         : 'must be zero when POST is not declared',
     );
   }
+  if (
+    optional &&
+    (record.redirect_appended_query !== true ||
+      record.phase !== 'navigation' ||
+      methods.length !== 1 ||
+      methods[0] !== 'GET' ||
+      resourceTypes.length !== 1 ||
+      resourceTypes[0] !== 'document' ||
+      parseInteger(
+        record.max_requests,
+        `${field}.max_requests`,
+        1,
+        MAX_BROWSER_REQUESTS_PER_TASK_V1,
+      ) < 2)
+  ) {
+    throw new PublicContractError(
+      `${field}.redirect_appended_query`,
+      'must be true, on a navigation rule for GET documents only, with max_requests of at least 2',
+    );
+  }
   return {
+    ...(optional ? { redirect_appended_query: true as const } : {}),
     rule_id: parseStableContractId(record.rule_id, `${field}.rule_id`),
     phase: record.phase,
     origin: parseHttpsOrigin(record.origin, `${field}.origin`),
@@ -528,9 +559,19 @@ function validatePathTemplate(path: string, field: string, rootSlots = false): v
     (!rootSlots && !segments.some((s) => literal(s) || numericSegmentPrefix(s))) ||
     segments.some((s) => !dynamic(s) && !literal(s))
   ) {
+    // Name the segment that failed and the slots that exist: a bare rule was
+    // answered with ":id" and ":type" again, neither of which is a slot.
+    const unsupported = segments.find((s) => !dynamic(s) && !literal(s));
+    let why = '; no segment is a slot';
+    if (unsupported) why = `; ${JSON.stringify(unsupported)} is not a supported slot`;
+    else if (segments.some(dynamic))
+      why = '; every segment is a slot, so name at least one fixed segment';
     throw new PublicContractError(
       field,
-      'must contain a fixed path segment or a labelled numeric segment and a supported template slot',
+      'must contain a fixed path segment or a labelled numeric segment and a supported template slot' +
+        why +
+        '. Slots are :slug (letters, digits and hyphens), :digits, and a label before digits such as ' +
+        'item-:digits; for example /movies/:slug/:slug',
     );
   }
 }

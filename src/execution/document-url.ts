@@ -33,6 +33,18 @@ export function documentScope(pattern: string): { origin: string; route: Browser
         ', and set document_url_input to the caller argument name.',
     );
   }
+  // A named slot (":section", ":articleId") is the usual second guess: the
+  // name reads as a description of the segment. Offer the route with each
+  // named slot written as :slug, which the author can copy as is.
+  const named = /\/:(?!slug(?:\/|$)|digits(?:\/|$))[A-Za-z_]\w{0,40}(?=\/|$)/g;
+  if (named.test(pattern)) {
+    const shaped = pattern.replace(named, '/:slug');
+    return invalid(
+      `route ${JSON.stringify(pattern)} names its slots. A slot is :slug (letters, digits and hyphens), ` +
+        ':digits, or a label before digits such as item-:digits; the name of the segment is not part of it. ' +
+        `Write ${JSON.stringify(shaped)}, or :digits where the segment is only digits.`,
+    );
+  }
   const url = URL.canParse(pattern) ? new URL(pattern) : null;
   if (
     !url ||

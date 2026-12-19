@@ -1,3 +1,4 @@
+import { isAppendedQueryRedirect } from '../../public/contracts/appended-query';
 import { retainedDocumentForCapture } from '../../response/retained-document';
 import { publishedRowsForCapture } from '../../response/published-json-rows';
 import { listingForCapture } from '../../response/public-read-rows';
@@ -93,6 +94,11 @@ function httpRequestPayload(
       ? { responseBody_truncated: r.responseBody_truncated }
       : {}),
     ...(r.redirectUrl ? { redirected: true } : {}),
+    // The Location itself is never archived; only whether it kept the requested
+    // address and appended query pairs, which lets a resumed order follow it.
+    ...(r.redirectUrl && URL.canParse(r.url) && isAppendedQueryRedirect(r.url, r.redirectUrl)
+      ? { redirectAppendedQuery: true }
+      : {}),
     ...(r.responseSetCookie || r.setCookieNames?.length ? { responseSetCookie: true } : {}),
     ...(r.documentCredentialHeaders
       ? { documentCredentialHeaders: r.documentCredentialHeaders }

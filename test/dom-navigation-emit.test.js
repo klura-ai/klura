@@ -324,3 +324,25 @@ test('an ordered read navigation to the order origin starts without site cookies
   await performAction(session.id,'navigate',origin+'/c/',undefined,{returnTree:false});
   assert.deepEqual(cleared,['site.example']);
 });
+
+test('an ordered read clears cookies on the order site\'s subdomains, and the ones sent to that address', async t => {
+  const {withPublicReadOrder} = await import('../dist/working-dir/public-read-order.js');
+  const driver = makeFakeDriver(), session = makeSession();
+  const order = {key:'order-subdomain-cookies', platform:session.platform, origin:'https://www.site.example',
+    capability:'search', examples:{search:[{q:'a'},{q:'b'}]}};
+  session.publicReadOrderKey = order.key;
+  const cleared = [];
+  driver.clearHostCookies = async (_session, host, url) => { cleared.push([host, url]); };
+  t.after(patchPool(session,driver));
+  const go = url => withPublicReadOrder(order,() => performAction(session.id,'navigate',url,undefined,{returnTree:false}));
+  await go('https://search.site.example/result?q=a');
+  await go('https://site.example/b/');
+  // Another site, a look-alike name and plain http stay untouched.
+  await go('https://other.example/');
+  await go('https://notsite.example/');
+  await go('http://search.site.example/');
+  assert.deepEqual(cleared, [
+    ['search.site.example', 'https://search.site.example/result?q=a'],
+    ['site.example', 'https://site.example/b/'],
+  ]);
+});

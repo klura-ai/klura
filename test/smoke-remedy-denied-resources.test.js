@@ -17,3 +17,11 @@ test('a refused page program with nothing denied keeps the plain remedy', () => 
   assert.doesNotMatch(remedy, /asked for and was refused/);
   assert.match(remedy, /signed contract refuses/);
 });
+
+test("the browser's own favicon fetch is not named as a request the program lost", () => {
+  const remedy = smokeRemedy({ kind: 'page_program_rejected', target_requests: 2, denied_resources: [
+    { url: 'https://api.records.example.test/favicon.ico', method: 'GET', resource_type: '', cdp_resource_type: 'Other' },
+  ] });
+  assert.doesNotMatch(remedy, /favicon|asked for and was refused/);
+  assert.match(remedy, /signed contract refuses/);
+});

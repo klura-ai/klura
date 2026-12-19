@@ -49,3 +49,35 @@ test('a route written as a placeholder template names the route to write instead
   assert.throws(() => documentScope('{{event_url}}'),
     err => /holds a placeholder/.test(err.message) && /site origin and path with :slug/.test(err.message));
 });
+
+test('a rejected route template names the segment that failed and the slots that exist', async () => {
+  const { parseBrowserRouteMatcher } = await import('../dist/consumer/execution/public-browser/resource-policy.js');
+  const route = value => ({ path: { kind: 'template', value }, query: { kind: 'none' } });
+  assert.equal(parseBrowserRouteMatcher(route('/movies/:slug/:slug'), 'r').path.value, '/movies/:slug/:slug');
+  assert.throws(() => parseBrowserRouteMatcher(route('/movies/:slug/:id'), 'r'),
+    /":id" is not a supported slot\. Slots are :slug .*:digits.*item-:digits.*\/movies\/:slug\/:slug/);
+  assert.throws(() => parseBrowserRouteMatcher(route('/:type/:slug'), 'r'), /":type" is not a supported slot/);
+  assert.throws(() => parseBrowserRouteMatcher(route('/:slug/:slug'), 'r'), /every segment is a slot, so name at least one fixed segment/);
+  assert.throws(() => parseBrowserRouteMatcher(route('/movies/all'), 'r'), /no segment is a slot/);
+});
+
+test('a route with named slots offers the same route written with :slug', () => {
+  const site = 'https://www.news.example.test';
+  assert.throws(() => documentScope(site + '/:section/a/:articleId/:slug'),
+    /names its slots.*Write "https:\/\/www\.news\.example\.test\/:slug\/a\/:slug\/:slug", or :digits/);
+  assert.throws(() => documentScope(site + '/movies/:id'), /Write "https:\/\/www\.news\.example\.test\/movies\/:slug"/);
+  // Supported slots and labelled digits are not named slots.
+  assert.equal(documentScope(site + '/section/a/:slug/:slug').route.path.value, '/section/a/:slug/:slug');
+  assert.equal(documentScope(site + '/a/:digits').route.path.value, '/a/:digits');
+  assert.equal(documentScope(site + '/item-:digits').route.path.value, '/item-:digits');
+});
+
+test('a generated route keeps empty public query values and names a pair it refuses', async () => {
+  const { templateRoute } = await import('../dist/factory/public-package/discovered-page.js');
+  const origin = 'https://www.news.example.test';
+  const route = templateRoute(origin + '/recherche/?search_keywords={{query}}&start_at=&end_at=&page=1', origin, ['query']);
+  assert.deepEqual(route.query, { kind: 'keys', required: ['end_at', 'page', 'search_keywords', 'start_at'],
+    allowed: ['end_at', 'page', 'search_keywords', 'start_at'] });
+  assert.throws(() => templateRoute(origin + '/s?q={{query}}&sort=a b', origin, ['query']), /"sort=a b" is neither/);
+  assert.throws(() => templateRoute(origin + '/s?q={{query}}&token=abc', origin, ['query']), /"token=abc" is neither/);
+});

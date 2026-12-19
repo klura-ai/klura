@@ -3,8 +3,10 @@ import { PublicHttpExecutionError } from '../node-http';
 import type {
   ActiveBrowserOperationV1,
   ActiveBrowserRuntimeRequestV1,
+  AdmittedBrowserRequestV1,
   FetchHandlerStateV1,
 } from './executor';
+import { isAppendedQueryRedirect } from '../../../public/contracts/appended-query';
 import type { BrowserFetchPausedV1 } from './fetch-paused';
 import {
   matchBrowserEgressRule,
@@ -62,7 +64,7 @@ export async function handleBrowserRequestStage(
       !PROGRAM_RESOURCE_TYPES.has(paused.resource_type) &&
       !mainFrameDocument);
   if (state.pageScriptNetworkSealed()) {
-    if (!program && !mainFrameDocument) {
+    if (!mainFrameDocument && (!program || (await issuedByPage(paused, state)))) {
       await state.deny(paused.request_id, denied);
       return;
     }
@@ -102,7 +104,8 @@ export async function handleBrowserRequestStage(
   // so it is matched as the fetch its rule declares.
   const resourceType = phase === 'runtime_request' ? 'fetch' : paused.resource_type;
   const isPreflight = paused.method === 'OPTIONS';
-  const rule = isPreflight
+  const hop = takeRedirectSource(paused, state);
+  let rule = isPreflight
     ? matchBrowserPreflightEgressRule(state.policy, {
         phase,
         url: paused.url,
@@ -116,6 +119,20 @@ export async function handleBrowserRequestStage(
         method: paused.method,
         resource_type: resourceType,
       });
+  // The one redirect a rule may follow beyond its route: the document it
+  // admitted, answered with the same address plus appended query pairs.
+  if (
+    rule === null &&
+    hop !== undefined &&
+    hop.rule.redirect_appended_query === true &&
+    hop.rule.phase === phase &&
+    paused.method === 'GET' &&
+    resourceType === 'document' &&
+    mainFrameDocument &&
+    isAppendedQueryRedirect(hop.url, paused.url)
+  ) {
+    rule = hop.rule;
+  }
   const originPolicy = findOriginPolicy(state.capability.origin_traffic_policies, paused.url);
   if (!rule || !originPolicy) {
     // Traffic the page issues on its own — a sub-resource, a beacon, a fetch
@@ -127,7 +144,7 @@ export async function handleBrowserRequestStage(
       mainFrameDocument ||
       (runtimeRequest !== null && !ambient) ||
       (pageScript !== null && program);
-    if (!own) {
+    if (!own || (pageScript !== null && program && (await issuedByPage(paused, state)))) {
       await state.deny(paused.request_id, denied);
       return;
     }
@@ -144,6 +161,10 @@ export async function handleBrowserRequestStage(
     return;
   }
   if (operation !== null && !operation.allowed_rule_ids.has(rule.rule_id)) {
+    if (operation === pageScript && program && (await issuedByPage(paused, state))) {
+      await state.deny(paused.request_id, denied);
+      return;
+    }
     await state.fail(
       paused.request_id,
       new PublicHttpExecutionError(
@@ -154,6 +175,10 @@ export async function handleBrowserRequestStage(
     return;
   }
   if (browserRequestBudgetExhausted(state, rule)) {
+    if (pageScript !== null && program && (await issuedByPage(paused, state))) {
+      await state.deny(paused.request_id, denied);
+      return;
+    }
     await failRequestBudget(paused, phase, state, rule);
     return;
   }
@@ -251,6 +276,7 @@ export async function handleBrowserRequestStage(
     permit,
     rule,
     network_id: paused.network_id,
+    url: paused.url,
     description: describeRequest(paused, phase),
     reading_response: false,
     origin_policy: originPolicy,
@@ -306,7 +332,31 @@ function followRedirectHop(
     );
   }
   state.redirectHops.set(chain, hops);
+  recordRedirectSource(state, chain, admission);
   return null;
+}
+
+/** Remember which admitted request a counted redirect hop came from, when its
+ *  rule may follow an appended-query redirect; the next request of the chain
+ *  takes it. */
+export function recordRedirectSource(
+  state: FetchHandlerStateV1,
+  chain: string,
+  admission: AdmittedBrowserRequestV1,
+): void {
+  if (admission.rule.redirect_appended_query === true)
+    state.redirectSources.set(chain, { url: admission.url, rule: admission.rule });
+  else state.redirectSources.delete(chain);
+}
+
+function takeRedirectSource(
+  paused: BrowserFetchPausedV1,
+  state: FetchHandlerStateV1,
+): { url: string; rule: BrowserEgressRuleV1 } | undefined {
+  const chain = paused.network_id ?? paused.redirected_from ?? paused.request_id;
+  const source = state.redirectSources.get(chain);
+  state.redirectSources.delete(chain);
+  return source;
 }
 
 /** Settles an admitted request the browser dropped before it completed. */
@@ -324,6 +374,27 @@ export function releaseVanishedRequest(requestId: string, state: FetchHandlerSta
 }
 
 const PROGRAM_RESOURCE_TYPES = new Set(['fetch', 'xhr']);
+
+/**
+ * Whether a same-origin fetch or xhr that would fail the task as the reviewed
+ * program's is in fact the page's own, and so is refused quietly instead. A
+ * program that declared no egress rules can issue nothing, so nothing is its.
+ * Otherwise the request's initiator stack decides: the program's source runs
+ * under a label unique to its scope, and a request whose reported initiator
+ * carries no frame of it was issued by the page. An unreported initiator is
+ * read strictly, as the program's. This only ever turns a failure into a
+ * quiet refusal; what the program's declared rules admit is unchanged, since
+ * the page's own code may legitimately issue a request the program awaits.
+ */
+async function issuedByPage(
+  paused: BrowserFetchPausedV1,
+  state: FetchHandlerStateV1,
+): Promise<boolean> {
+  const rules = state.programRuleIds();
+  if (rules === null) return false;
+  if (rules.size === 0) return true;
+  return (await state.programInitiator(paused.network_id)) === 'page';
+}
 
 /** Whether a declared resource rule admits this request as the page's own. */
 function coveredByResourceRule(paused: BrowserFetchPausedV1, state: FetchHandlerStateV1): boolean {

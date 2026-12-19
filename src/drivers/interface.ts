@@ -529,12 +529,13 @@ export abstract class BrowserDriver {
    * different buffer) can override.
    */
   /**
-   * Drop the session's cookies for one host and its subdomains, so the next
-   * document request to it carries no site state and is answered by the site
-   * rather than the HTTP cache. Drivers without a cookie jar of their own keep
-   * the default no-op.
+   * Drop the session's cookies for one host and its subdomains, and every
+   * cookie the browser would send to `url` (one set on a parent domain such
+   * as `.example.com` reaches each subdomain), so the next document request
+   * carries no site state and is answered by the site rather than the HTTP
+   * cache. Drivers without a cookie jar of their own keep the default no-op.
    */
-  clearHostCookies(_session: Session, _host: string): Promise<void> {
+  clearHostCookies(_session: Session, _host: string, _url?: string): Promise<void> {
     return Promise.resolve();
   }
 

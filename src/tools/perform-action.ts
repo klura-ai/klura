@@ -30,7 +30,11 @@ import {
   activePublicReadOrder,
   publicReadCaptures,
 } from '../working-dir/public-read-order';
-import { matchAnonymousGetCapture, type AnonymousGetCaptureMatch } from '../response/captured-body';
+import {
+  followAppendedQueryRedirects,
+  matchAnonymousGetCapture,
+  type AnonymousGetCaptureMatch,
+} from '../response/captured-body';
 import { previewProblem, retainedDocumentForCapture } from '../response/retained-document';
 import {
   type OrderedReadEvidence,
@@ -72,6 +76,10 @@ import { detectSensitiveFieldNames } from '../gate/save-warnings-sensitive-shape
 import { maybeFireSurfaceChanged } from '../phases/surface-changed';
 import { readInitialNavStatus } from './start-session';
 import { detectOriginBlocked } from '../phases/origin-blocked-detector';
+import {
+  humanVerificationField,
+  type HumanVerificationRequired,
+} from '../interruptions/human-verification';
 import { recordOriginBlockedObservation } from '../phases/origin-blocked-observations';
 import { snapVisibilityAnomalies } from '../phases/visibility';
 import type { OriginBlockedAdvisory } from '../phases/origin-blocked-detector';
@@ -168,6 +176,7 @@ export interface ActionResult {
    *  agent decides whether to abort or pivot — without it the agent
    *  burns a session arriving at a conclusion start_session would have
    *  short-circuited. Only fires on `action: "navigate"`. */
+  human_verification?: HumanVerificationRequired;
   origin_blocked?: OriginBlockedAdvisory;
   /** Annotate-by-exception list of interactive nodes that aren't plainly
    *  visible on the post-action page. Always populated when the action
@@ -1149,6 +1158,7 @@ export async function performAction(
     ...typingField,
     ...navStatusField,
     ...originBlockedField,
+    ...humanVerificationField(session, rawTree, navStatusForResponse, pageHandle),
     visibility_anomalies: visibilityAnomalies,
     ...subPagesField,
     ...checkpointField,
@@ -1228,7 +1238,26 @@ export function getActionHistory(
 // it is derived from must be fetched the way the package will fetch them. A
 // cookie a previous page set would make every later example a credentialed
 // capture that save_strategy cannot use; clear the site's cookies before each
-// explicit navigation to the order's origin instead.
+// explicit navigation to the order's site (its origin or a subdomain) instead.
+// The order's own site: its origin, or an https host under the same name
+// without a leading "www." (www.example.com orders reach search.example.com).
+function onOrderSite(url: URL, origin: string): boolean {
+  if (url.origin === origin) return true;
+  let start: URL;
+  try {
+    start = new URL(origin);
+  } catch {
+    return false;
+  }
+  const base = start.hostname.replace(/^www\./, '');
+  return (
+    url.protocol === 'https:' &&
+    start.protocol === 'https:' &&
+    base.includes('.') &&
+    (url.hostname === base || url.hostname.endsWith('.' + base))
+  );
+}
+
 async function clearOrderedReadCookies(
   driver: ReturnType<typeof pool.driverFor>,
   session: Session,
@@ -1251,9 +1280,9 @@ async function clearOrderedReadCookies(
   } catch {
     return;
   }
-  if (url.origin !== order.origin) return;
+  if (!onOrderSite(url, order.origin)) return;
   try {
-    await driver.clearHostCookies(session, url.hostname);
+    await driver.clearHostCookies(session, url.hostname, url.href);
   } catch {
     // A driver without a cookie jar leaves the capture to the anonymity check at save time.
   }
@@ -1319,9 +1348,12 @@ async function inspectOrderedReadUrls(
       'public_read_urls requires one anonymous read order and one URL per ordered input.',
     );
   }
+  // In an ordered read a requested address the site answered by appending query
+  // pairs on one redirect is covered by the document it reached.
+  const covered = activePublicReadOrder() ? followAppendedQueryRedirects(raw) : raw;
   const coverage = addresses.map((url, index) => ({
     input: examples[index],
-    status: matchAnonymousGetCapture(raw, url).reason,
+    status: matchAnonymousGetCapture(covered, url).reason,
   }));
   let next =
     'Reuse captured documents. Compare missing addresses with the intended request and the log.';
@@ -1517,7 +1549,11 @@ async function inspectObservedRows(
       order.capability,
     );
   }
-  const coverage = urls.map((url, example_index) => {
+  const followed = followAppendedQueryRedirects(documents);
+  documents = followed;
+  // A listing address given as the document a redirect reached stands for its request.
+  const listed = urls.map((url) => followed.find((doc) => doc.redirectedTo === url)?.url ?? url);
+  const coverage = listed.map((url, example_index) => {
     try {
       const data = observedListingRows(
         spec,
@@ -1542,8 +1578,8 @@ async function inspectObservedRows(
     const { inferObservedPageUrl, discoverObservedPage } =
       await import('../factory/public-package/discovered-page');
     const template = spec.directory
-      ? urls[0]
-      : inferObservedPageUrl(order.origin, urls, order.examples[order.capability] ?? []);
+      ? listed[0]
+      : inferObservedPageUrl(order.origin, listed, order.examples[order.capability] ?? []);
     if (template) {
       const { reviewedReadDraftInput } =
         await import('../factory/public-package/saved-read-review');

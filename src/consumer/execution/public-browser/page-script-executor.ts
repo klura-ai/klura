@@ -328,6 +328,7 @@ export async function executeBrowserPageScriptStrategyInBoundedPage(
         argumentsValue,
         strategy.program.result_shape,
         capability.max_encoded_outcome_bytes,
+        scriptScope.program_source_url,
       );
       if (strategy.program.expect.wait !== null) {
         stage = 'wait';
@@ -434,6 +435,9 @@ export async function executeReviewedPageProgram(
   input: JsonValueV1,
   resultShape: PublicBrowserPageScriptResultShapeV1,
   maximumBytes: number,
+  /** The `//# sourceURL` the source runs under, so the network boundary can
+   *  attribute the requests it issues; omitted, the source runs unlabelled. */
+  sourceUrl?: string,
 ): Promise<JsonValueV1> {
   const inputJson = canonicalJson(input);
   const resultShapeJson = canonicalJson({
@@ -441,7 +445,7 @@ export async function executeReviewedPageProgram(
     required_keys: resultShape.required_keys,
   });
   const runnerResult: unknown = await page.evaluate(
-    async ({ runnerName, source, inputJson, resultShapeJson, maximumBytes }) => {
+    async ({ runnerName, source, inputJson, resultShapeJson, maximumBytes, sourceUrl }) => {
       const runner = (
         globalThis as unknown as Record<
           string,
@@ -450,6 +454,7 @@ export async function executeReviewedPageProgram(
             inputJson: string,
             resultShapeJson: string,
             maximumBytes: number,
+            sourceUrl: string,
           ) => Promise<
             | { kind: 'success'; encoded: string }
             | {
@@ -463,9 +468,9 @@ export async function executeReviewedPageProgram(
       if (typeof runner !== 'function') {
         throw new TypeError('reviewed page program runner is unavailable');
       }
-      return await runner(source, inputJson, resultShapeJson, maximumBytes);
+      return await runner(source, inputJson, resultShapeJson, maximumBytes, sourceUrl);
     },
-    { runnerName, source, inputJson, resultShapeJson, maximumBytes },
+    { runnerName, source, inputJson, resultShapeJson, maximumBytes, sourceUrl: sourceUrl ?? '' },
   );
   if (runnerResult === null || typeof runnerResult !== 'object') {
     throw new ReviewedPageProgramExecutionError(
@@ -478,7 +483,8 @@ export async function executeReviewedPageProgram(
     if (envelope.code === 'output_too_large') {
       throw new ReviewedPageProgramExecutionError(
         'response_too_large',
-        'page program result exceeds its signed byte ceiling',
+        `page program result exceeds its signed byte ceiling of ${maximumBytes} bytes: return fewer rows ` +
+          '(for example .slice(0, 20) on the row list) or fewer and shorter fields',
       );
     }
     if (envelope.code === 'result_contract_mismatch') {
@@ -519,7 +525,8 @@ export async function executeReviewedPageProgram(
   if (Buffer.byteLength(encoded, 'utf8') > maximumBytes) {
     throw new ReviewedPageProgramExecutionError(
       'response_too_large',
-      'page program result exceeds its signed byte ceiling',
+      `page program result is ${Buffer.byteLength(encoded, 'utf8')} bytes, over its signed byte ceiling of ` +
+        `${maximumBytes}: return fewer rows (for example .slice(0, 20) on the row list) or fewer and shorter fields`,
     );
   }
   let result: JsonValueV1;
@@ -590,11 +597,15 @@ function installReviewedPageProgramRunnerInPage(runnerName: string): void {
   const weakSetAdd = functionCall.bind(WeakSet.prototype.add);
   const arrayPush = functionCall.bind(Array.prototype.push);
   const arrayJoin = functionCall.bind(Array.prototype.join);
+  const regExpTest = functionCall.bind(RegExp.prototype.test);
+  const sourceUrlPattern =
+    /^klura-program-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.js$/;
   const runner = async (
     source: string,
     inputJson: string,
     resultShapeJson: string,
     maximumBytes: number,
+    sourceUrl: string,
   ): Promise<
     | { kind: 'success'; encoded: string }
     | {
@@ -681,6 +692,7 @@ function installReviewedPageProgramRunnerInPage(runnerName: string): void {
       }
       const keys = reflectOwnKeys(value);
       append('{');
+      let written = 0;
       for (let index = 0; index < keys.length; index += 1) {
         const key = keys[index];
         if (typeof key !== 'string') {
@@ -690,7 +702,13 @@ function installReviewedPageProgramRunnerInPage(runnerName: string): void {
         if (!descriptor || !descriptor.enumerable || !hasOwn(descriptor, 'value')) {
           return failResultContract();
         }
-        if (index > 0) append(',');
+        // An object property set to undefined is an absent field, as in JSON
+        // (`{date: match?.[1]}` for a row without a date). The required-keys
+        // check still sees it as missing. An undefined array element stays an
+        // error: it has no absent form.
+        if (descriptor.value === undefined) continue;
+        if (written > 0) append(',');
+        written += 1;
         append(jsonStringify(key));
         append(':');
         encodeJson(descriptor.value, depth + 1);
@@ -703,7 +721,13 @@ function installReviewedPageProgramRunnerInPage(runnerName: string): void {
       required_keys: string[];
     };
     try {
-      const program = FunctionCtor('return (' + source + ');')();
+      // The label names the frames of the reviewed source in initiator stacks,
+      // so the network boundary can tell the program's requests from the page's.
+      const label =
+        typeof sourceUrl === 'string' && regExpTest(sourceUrlPattern, sourceUrl)
+          ? '\n//# sourceURL=' + sourceUrl
+          : '';
+      const program = FunctionCtor('return (' + source + ');' + label)();
       if (typeof program !== 'function') {
         return { kind: 'failure', code: 'execution_failed' };
       }

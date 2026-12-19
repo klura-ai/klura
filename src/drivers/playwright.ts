@@ -2229,7 +2229,7 @@ export class PlaywrightDriver extends BrowserDriver {
     await this.destroySession(shell);
   }
 
-  override async clearHostCookies(session: Session, host: string): Promise<void> {
+  override async clearHostCookies(session: Session, host: string, url?: string): Promise<void> {
     const context = sessionContexts.get(session);
     if (!context) return;
     const escaped = host
@@ -2245,6 +2245,13 @@ export class PlaywrightDriver extends BrowserDriver {
       // The clear below still runs; the capture is judged at save time.
     }
     await context.clearCookies({ domain: new RegExp('^\\.?(?:.+\\.)?' + escaped + '$', 'i') });
+    // A cookie on a parent domain is sent to this host too; clear exactly the
+    // ones the next request to `url` would carry.
+    if (url) {
+      for (const cookie of await context.cookies(url)) {
+        await context.clearCookies({ name: cookie.name, domain: cookie.domain, path: cookie.path });
+      }
+    }
     // A document answered from the HTTP cache has no request headers to
     // confirm, so it would stay unconfirmed however often it is reopened.
     try {

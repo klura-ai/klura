@@ -3283,12 +3283,12 @@ test('a page receives only the templated argument fields and may omit a declared
     assert.ok(inputSchemaFromParams({...local,prerequisites:[{...step,args_template}]}).required.includes('limit'));
   }
   assert.ok(inputSchemaFromParams({...local,prerequisites:[{...step,url:step.url.replace('search','{{limit}}')}]}).required.includes('limit'));
-  const older = {minimum_inclusive:'0.7.8',maximum_exclusive:'0.8.0'};
+  const older = {minimum_inclusive:'0.7.7',maximum_exclusive:'0.8.0'};
   const supported = browserFeatureExportRange(pkg, older);
-  assert.deepEqual(supported,{...older,minimum_inclusive:'0.7.9'});
+  assert.deepEqual(supported,{...older,minimum_inclusive:'0.7.8'});
   assert.doesNotThrow(() => assertPackageRuntimeRange(pkg,supported));
-  assert.throws(() => assertPackageRuntimeRange(pkg,older), /optional page argument fields require Klura 0.7.9/);
-  assert.throws(() => browserFeatureExportRange(pkg,{...older,maximum_exclusive:'0.7.9'}), /excludes all runtimes/);
+  assert.throws(() => assertPackageRuntimeRange(pkg,older), /optional page argument fields require Klura 0.7.8/);
+  assert.throws(() => browserFeatureExportRange(pkg,{...older,maximum_exclusive:'0.7.8'}), /excludes all runtimes/);
 });
 
 test('static document mode is signed, explicit and requires a capable runtime', () => {
@@ -3302,9 +3302,12 @@ test('static document mode is signed, explicit and requires a capable runtime', 
   assert.equal(parse(strategy).site_javascript,'disabled');
   assert.throws(() => parse({...strategy,site_javascript:true}), /site_javascript/);
   assert.throws(() => parse({...strategy,interaction:{}}), /without interaction/);
-  const old = {minimum_inclusive:'0.7.8',maximum_exclusive:'0.8.0'};
-  assert.throws(() => assertPackageRuntimeRange(pkg,old), /static document readers require Klura 0.7.9/);
-  assert.equal(browserFeatureExportRange(pkg,old).minimum_inclusive,'0.7.9');
+  const old = {minimum_inclusive:'0.7.7',maximum_exclusive:'0.8.0'};
+  assert.throws(() => assertPackageRuntimeRange(pkg,old), /static document readers require Klura 0.7.8/);
+  assert.equal(browserFeatureExportRange(pkg,old).minimum_inclusive,'0.7.8');
+  // The runtime that ships the mode exports it: 0.7.8 itself is in range.
+  const current = {minimum_inclusive:'0.7.8',maximum_exclusive:'0.8.0'};
+  assert.doesNotThrow(() => assertPackageRuntimeRange(pkg,current));
 });
 
 test('strict local js-eval export compiles into an installable reviewed page script', () => {
@@ -7650,5 +7653,15 @@ test('guarded actions enter the account queue before checking the named session'
         }
       }
     });
+  }
+});
+
+test('a rejected JSON Pointer names what arrived and what a pointer looks like', () => {
+  const { parseJsonPointer } = require('../dist/public/contracts/common');
+  assert.equal(parseJsonPointer('', 'f'), '');
+  assert.equal(parseJsonPointer('/value/0/subCards', 'f'), '/value/0/subCards');
+  for (const bad of ['.', '$', 'items', '#/items']) {
+    assert.throws(() => parseJsonPointer(bad, 'public_read.fields.items'),
+      new RegExp('public_read\\.fields\\.items.*received ' + JSON.stringify(bad).replace(/[.$#/]/g, '\\$&') + '.*Write "" for the value itself.*starts with "/"'));
   }
 });

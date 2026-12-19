@@ -620,3 +620,27 @@ test('ordered public HTML retains complete documents within a bounded replay bud
   }
   assert.equal((await capture(html)).responseBody_truncated, true);
 });
+
+test('a JSON answer Chrome base64-wraps is kept as JSON; other encoded data stays base64', async () => {
+  const cdp = makeFakeCdp();
+  const b64 = text => Buffer.from(text, 'utf8').toString('base64');
+  cdp._responseBodies = {
+    wrapped: { body: b64('{"data":{"stories":[{"headline":"Värld"}]}}'), base64Encoded: true },
+    list: { body: b64(' [1,2]'), base64Encoded: true },
+    notjson: { body: b64('{"broken":'), base64Encoded: true },
+    image: { body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff]).toString('base64'), base64Encoded: true },
+  };
+  const sink = [];
+  await attachCdpNetworkCapture(cdp, sink);
+  for (const id of Object.keys(cdp._responseBodies)) {
+    cdp.emit('Network.requestWillBeSent', { requestId: id, request: { url: 'https://x.com/api/' + id, method: 'GET', headers: {} } });
+    cdp.emit('Network.loadingFinished', { requestId: id });
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  const [wrapped, list, notjson, image] = getInterceptedFromSink({ intercepted: sink });
+  assert.deepEqual(wrapped.responseBody, { data: { stories: [{ headline: 'Värld' }] } });
+  assert.equal(wrapped.responseBodyFormat, 'json');
+  assert.deepEqual(list.responseBody, [1, 2]);
+  assert.equal(notjson.responseBodyFormat, 'base64');
+  assert.equal(image.responseBodyFormat, 'base64');
+});

@@ -42,6 +42,10 @@ export interface InterceptedRequest {
   /** For 3xx responses: the Location header value, i.e. where the browser
    *  ended up. */
   redirectUrl?: string;
+  /** Set only on the evidence view `followAppendedQueryRedirects` builds: this
+   *  entry is the document at `redirectedTo`, standing for the requested address
+   *  in `url` that redirected there by appending query pairs only. */
+  redirectedTo?: string;
   /**
    * Names of cookies set by this response's Set-Cookie header(s). Names only —
    * VALUES are deliberately omitted (they're typically session-bearing
