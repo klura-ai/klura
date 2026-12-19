@@ -33,6 +33,10 @@ import {
   matchingPublicOrderLinks,
 } from '../response/session-observations';
 import { detectOriginBlocked, isResolvableChallengeShape } from '../phases/origin-blocked-detector';
+import {
+  humanVerificationField,
+  type HumanVerificationRequired,
+} from '../interruptions/human-verification';
 import { recordOriginBlockedObservation } from '../phases/origin-blocked-observations';
 import { ESCALATION_ABORT_KINDS } from './abort_session';
 import { loadConfig } from '../config/handler';
@@ -453,6 +457,7 @@ export interface StartSessionResult {
    * signal taxonomy; `recommended_action` is informational and lists
    * try-first options before mentioning abort.
    */
+  human_verification?: HumanVerificationRequired;
   origin_blocked?: import('../phases/origin-blocked-detector').OriginBlockedAdvisory;
   /**
    * Visibility anomalies on the landing's interactive elements. Annotate-
@@ -2032,6 +2037,7 @@ export async function startSession(
   const result: StartSessionResult = {
     sessionId: session.id,
     a11yTree: trimmed.tree,
+    ...humanVerificationField(session, rawTree, navStatus),
     a11y_total_chars: trimmed.total_chars,
     a11y_truncated: trimmed.truncated,
     url: currentUrl,

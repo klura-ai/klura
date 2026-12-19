@@ -138,3 +138,5 @@ Runtime-emitted reasons (`triage_plan`, `surface_changed`, `recorded_step_failed
 - [checkpoints.md](checkpoints.md) — runtime-emitted known-kind events; direct dispatch.
 - [gates.md](gates.md) — save/commit-time structural gates. Shared `buildTokenGate` factory.
 - [principles.md](principles.md) §Interruptions + §Checkpoints — the "why" for the split.
+
+On a recognised human-verification page, `start_session` and `perform_action` can include a `human_verification` observation alongside the accessibility snapshot. It identifies the session and page that need human attention. The field describes the observed page state. Repeated snapshots can report the same state. Receiving it does not resolve a challenge or acknowledge a checkpoint. Consumers can pause the affected job without an extra model call.
