@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { canonicalJson, type JsonValueV1 } from '../public/contracts/json';
 import { asIdentifierSlug, asPlatformSlug } from '../validators';
 import { isSecretLeafKey } from '../gate/credential-secrets';
+import { isAppendedQueryRedirect } from '../public/contracts/appended-query';
 import type { Session } from '../drivers/types/session';
 import type { InterceptedRequest } from '../drivers/types/network';
 import type { SessionArchive } from './schema';
@@ -110,6 +111,52 @@ interface RecoveryRef {
   at: number;
 }
 
+/** A recorded redirect that only appended query pairs to an anonymous address on
+ *  the origin, linked to the next recorded document GET at such an address: kept
+ *  without a body, so that document can stand for the requested address (see
+ *  followAppendedQueryRedirects). The archive keeps no Location of its own. */
+function appendedQueryHop(
+  row: SessionArchive['http'][number],
+  later: readonly SessionArchive['http'][number][],
+  origin: string,
+): InterceptedRequest | undefined {
+  if (
+    row.method !== 'GET' ||
+    !row.redirected ||
+    !row.redirectAppendedQuery ||
+    typeof row.status !== 'number' ||
+    row.status < 300 ||
+    row.status > 399 ||
+    !URL.canParse(row.url)
+  )
+    return undefined;
+  const url = new URL(row.url);
+  if (
+    url.origin !== origin ||
+    url.username ||
+    url.password ||
+    [...url.searchParams.keys()].some(isSecretLeafKey)
+  )
+    return undefined;
+  const target = later.find((next) => next.method === 'GET' && next.isNavigation)?.url;
+  if (
+    target === undefined ||
+    !isAppendedQueryRedirect(url.href, target) ||
+    [...new URL(target).searchParams.keys()].some(isSecretLeafKey)
+  )
+    return undefined;
+  return {
+    method: 'GET',
+    url: url.href,
+    headers: {},
+    postData: null,
+    status: row.status,
+    redirectUrl: target,
+    responseBody: null,
+    ...(row.isNavigation ? { isNavigation: true } : {}),
+  };
+}
+
 function loadDocuments(scope: Scope, ids: string[]): InterceptedRequest[] {
   const rows = new Map<string, InterceptedRequest>();
   const refs = ids.map((id) => ({
@@ -130,7 +177,13 @@ function loadDocuments(scope: Scope, ids: string[]): InterceptedRequest[] {
       archive.meta.public_read_order.origin !== scope.origin
     )
       throw Error('Interrupted order archive has a different scope.');
-    for (const row of archive.http) {
+    for (const [index, row] of archive.http.entries()) {
+      const hop = appendedQueryHop(row, archive.http.slice(index + 1), scope.origin);
+      if (hop) {
+        rows.delete(hop.url);
+        rows.set(hop.url, hop);
+        continue;
+      }
       if (!row.isNavigation || row.method !== 'GET') continue;
       let url: URL;
       try {
@@ -168,9 +221,11 @@ function loadDocuments(scope: Scope, ids: string[]): InterceptedRequest[] {
         observed_public_json_rows,
         ...document
       } = row;
+      // A cookie the response set is no credential. It keeps an archived row's
+      // observations out only when the browser did not confirm the request.
       const retainObservations =
-        !row.responseSetCookie &&
-        (!row.documentCredentialHeaders || row.documentCredentialHeaders === 'absent');
+        row.documentCredentialHeaders === 'absent' ||
+        (!row.documentCredentialHeaders && !row.responseSetCookie);
       rows.set(url.href, {
         ...document,
         url: url.href,
@@ -178,7 +233,7 @@ function loadDocuments(scope: Scope, ids: string[]): InterceptedRequest[] {
         postData: null,
         status: 200,
         responseBody: row.responseBody,
-        // A retained reader was checked against this original anonymous HTML, cookie or not.
+        // A retained reader was checked against this original anonymous HTML.
         ...(observed_retained_document && row.documentCredentialHeaders === 'absent'
           ? { observed_retained_document }
           : {}),

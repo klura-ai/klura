@@ -35,6 +35,7 @@ import {
 import { checkpointEvent, invokeCheckpointAndGate, type CheckpointEnvelope } from '../checkpoints';
 import { probeStrategySelectors } from '../strategies/probe';
 import { paramExampleValues } from '../strategies/probe-helpers';
+import { collectPlaceholderUses } from '../strategies/placeholder-semantics';
 import { isMutatingStrategy } from '../gate/save-warnings-mutating-verification';
 import { isSecretLeafKey } from '../gate/credential-secrets';
 import {
@@ -1604,8 +1605,27 @@ export async function saveStrategy(
       !readVerificationArgs ||
       (sessionForAudit.identity && sessionForAudit.identity !== 'default')
     ) {
+      // Name the one condition that failed: the three share no remedy, and a
+      // lumped message was answered by resending the same strategy.
+      let why = 'this save has no discovery session';
+      if (sessionForAudit?.identity && sessionForAudit.identity !== 'default') {
+        why = `the session uses the ${JSON.stringify(sessionForAudit.identity)} identity; public_read needs the anonymous default session`;
+      } else if (readCandidateReason === 'unsatisfied_placeholders') {
+        why =
+          'the example inputs do not fill ' +
+          readCandidateMissing.map((name) => '{{' + name + '}}').join(', ') +
+          '. Every placeholder in the strategy must be a caller input the examples give: write values that never ' +
+          'change as literals in the endpoint, and keep only the caller inputs as placeholders';
+      } else if (readCandidateReason === 'safe_read_unproven') {
+        why =
+          'the strategy cannot be proven a read: it must be a GET fetch whose prerequisites are themselves reads';
+      } else if (sessionForAudit && !readVerificationArgs) {
+        why = 'no example inputs are known for this capability';
+      }
       throw new Error(
-        'invalid_strategy: public_read needs an anonymous session, a safe read and complete example inputs.',
+        'invalid_strategy: public_read needs an anonymous session, a safe read and complete example inputs; ' +
+          why +
+          '.',
       );
     }
     reviewedDraft = discoverPublicRead(
@@ -1846,7 +1866,8 @@ export async function saveStrategy(
             `(${placeholderList}) that neither session-declared ` +
             `args nor notes.params.*.example can satisfy. Re-running with undefined args would produce ` +
             `false-negative failures. Either declare these args via start_session({args}) or add ` +
-            `notes.params.<name>.example values; then re-save.`,
+            `notes.params.<name>.example values; then re-save.` +
+            optionalPlacementHint(data, unsatisfied),
         };
       } else if (strategyHasAuthPrereq(data, platform)) {
         // Auth-prereq strategies can't be probed cold — the login the prereq
@@ -2153,6 +2174,19 @@ function computeRunnablePrereqBinds(data: Strategy, baseSatisfiable: Set<string>
   return runnable;
 }
 
+/** Names an optional parameter the executor cannot omit where it sits. */
+function optionalPlacementHint(data: Strategy, unsatisfied: Set<string>): string {
+  const params =
+    (data as { notes?: { params?: Record<string, { optional?: unknown }> } }).notes?.params ?? {};
+  const optional = [...unsatisfied].filter((name) => params[name]?.optional === true);
+  if (!optional.length) return '';
+  return (
+    ` ${optional.map((n) => '{{' + n + '}}').join(', ')} ${optional.length === 1 ? 'is' : 'are'} declared optional ` +
+    'but sit(s) in a path segment or inside a body string, where an omitted value cannot be dropped: make it ' +
+    'required with an example, or move it to a whole query value (key={{name}}) that the runtime can omit.'
+  );
+}
+
 export function findUnsatisfiedPlaceholders(
   data: Strategy,
   args: Record<string, unknown>,
@@ -2181,6 +2215,11 @@ export function findUnsatisfiedPlaceholders(
       }
     }
   }
+  const uses = collectPlaceholderUses(data);
+  const omittable = (name: string): boolean => {
+    const own = uses.filter((use) => use.ref === name);
+    return own.length === 0 || own.every((use) => use.optionalOmittable);
+  };
   const missing = new Set<string>();
   // \w+ avoids the unbounded-non-close-brace pattern that sonarjs flags as
   // backtracking-friendly. Placeholder names in klura are
@@ -2194,7 +2233,10 @@ export function findUnsatisfiedPlaceholders(
       if (!name) continue;
       if (name.startsWith('__gen.')) continue;
       if (runnableBinds.has(name)) continue;
-      if (optionalParams.has(name)) continue;
+      // An optional value is droppable only where the executor can omit it
+      // (a whole query value or object value); in a path segment or inside a
+      // body string an omitted value leaves the placeholder unfilled.
+      if (optionalParams.has(name) && omittable(name)) continue;
       if (!argKeys.has(name)) missing.add(name);
     }
   }
@@ -2885,9 +2927,17 @@ async function deriveOrderedReadArguments(
         next,
     );
   }
+  let setAside = '';
   if (args.strategy !== undefined) {
-    await rejectUnverifiableOrderedBody(order, args);
-    return args;
+    if (!unverifiableOrderedBody(order, args)) return args;
+    // The body cannot be verified against the order's examples, and Klura
+    // derives the reader from the session's evidence anyway. Authors sent the
+    // body again after being told so (40 times in 14 sessions), so set it
+    // aside and derive, saying what happened.
+    setAside =
+      'The hand-written strategy body was set aside: an ordered browser read is derived from the evidence ' +
+      'this session retained, so save_strategy needs only platform, capability and session_id. ';
+    args = { ...args, strategy: undefined, audit_token: undefined, audit_answers: undefined };
   }
   const session = pool.getSession(args.session_id);
   if (
@@ -2913,7 +2963,15 @@ async function deriveOrderedReadArguments(
     );
   }
   const { evidence, derived } = await orderedEvidence(order, args);
-  if (!derived) throw Error(evidenceRejection(evidence));
+  if (!derived) {
+    const rejection = evidenceRejection(evidence);
+    // Keep the "invalid_strategy:" prefix first: callers classify on it.
+    throw Error(
+      setAside
+        ? rejection.replace(/^invalid_strategy: /, 'invalid_strategy: ' + setAside)
+        : rejection,
+    );
+  }
   const rows = derived.rows;
   return {
     ...args,
@@ -2953,17 +3011,14 @@ async function orderedEvidence(
 }
 
 /** A body sent for an ordered read with neither public_read nor a reviewed
- *  draft can never be verified against the order's examples. Say so before the
- *  audit asks the author to justify a strategy that cannot be saved. */
-async function rejectUnverifiableOrderedBody(
-  order: PublicReadOrder,
-  args: AgentSaveArgs,
-): Promise<void> {
+ *  draft can never be verified against the order's examples. A fetch body
+ *  still needs public_read; any other body is set aside by the caller. */
+function unverifiableOrderedBody(order: PublicReadOrder, args: AgentSaveArgs): boolean {
   let session;
   try {
     session = pool.getSession(args.session_id);
   } catch {
-    return;
+    return false;
   }
   if (
     order.capability !== args.capability ||
@@ -2975,28 +3030,14 @@ async function rejectUnverifiableOrderedBody(
     !Object.hasOwn(session.publicReadExamples, args.capability) ||
     reviewedReadDraftInput(args.platform, args.capability)
   )
-    return;
+    return false;
   const tier = (args.strategy as { strategy?: unknown } | undefined)?.strategy;
   if (tier === 'fetch') {
     throw Error(
       'invalid_strategy: public_read fields are required to verify this discovery order’s public example inputs.',
     );
   }
-  let next = '';
-  try {
-    next =
-      ' Evidence so far: ' +
-      (await orderedEvidence(order, { ...args, strategy: undefined })).evidence.next_step;
-  } catch {
-    /* the remedy stands without the evidence line */
-  }
-  throw Error(
-    'invalid_strategy: an ordered browser read is not saved from a hand-written body. Call save_strategy with only ' +
-      'platform, capability and session_id: Klura derives the reader from the evidence this session retained and ' +
-      'reports what is missing. When the data came from a public GET response, save a `fetch` strategy with ' +
-      'public_read.fields instead.' +
-      next,
-  );
+  return true;
 }
 
 // Name the condition that failed: the agent can fix a body it sent, but not an

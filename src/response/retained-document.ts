@@ -10,7 +10,7 @@ import {
   REDACTED_CREDENTIAL_VALUE,
 } from '../gate/credential-secrets';
 import { captureBodyWasClipped } from './captured-body';
-import { staticListingProblem } from './public-read-rows';
+import { publicDocumentProblem } from './public-read-rows';
 
 type RetainedScalar = string | number;
 export type RetainedData = Record<string, RetainedScalar | Array<Record<string, RetainedScalar>>>;
@@ -30,8 +30,8 @@ const MAX_INPUT_PREVIEWS = 5;
 // DOM mutations, unrelated browser state and generated values cannot establish a fixture.
 export function retainedCaptureProblem(doc: InterceptedRequest | undefined): string | undefined {
   // A retained reader is checked against the original HTML the anonymous
-  // request returned, so a cookie that response sets cannot have shaped it.
-  const problem = staticListingProblem(doc);
+  // request returned; a cookie that response sets does not make it personal.
+  const problem = publicDocumentProblem(doc);
   if (problem) return problem;
   if (doc?.documentCredentialHeaders !== 'absent')
     return 'anonymous document headers were not confirmed';
@@ -233,7 +233,11 @@ export function retainedResultProblem(
         JSON.stringify(String(missing).slice(0, 80)) +
         ' does not occur in the captured document: ' +
         'neither in its visible text, its link, image, time or label attributes, nor its JSON-LD or JSON data scripts. ' +
-        'Return values as the document publishes them.';
+        // The preview read it from the live page, so the page added it after
+        // the document loaded. Rewriting the reader cannot change that.
+        'The live page shows it, so the page builds it with JavaScript after the document loads, and a reader of the ' +
+        'document cannot return it. Find the request that delivers these rows with get_network_log and read that ' +
+        'response instead (a fetch strategy with public_read for a public GET), or return values the document itself publishes.';
 }
 
 const observations = new WeakMap<
@@ -295,15 +299,22 @@ export function retainedDocumentForCapture(
     return row.sample;
 }
 
-const previewProblems = new WeakMap<Session, { url: string; reason: string }>();
+/** `capture` marks a problem with how the page was loaded (a cookie, a
+ *  credential header, a clipped body) rather than with what the reader returned. */
+export interface PreviewProblem {
+  url: string;
+  reason: string;
+  capture?: boolean;
+}
+const previewProblems = new WeakMap<Session, PreviewProblem>();
 /** Why the newest ordered preview was not kept, so a save can repeat the reason. */
 export function rememberPreviewProblem(
   session: Session,
-  problem: { url: string; reason: string } | undefined,
+  problem: PreviewProblem | undefined,
 ): void {
   if (problem) previewProblems.set(session, problem);
   else previewProblems.delete(session);
 }
-export function previewProblem(session: Session): { url: string; reason: string } | undefined {
+export function previewProblem(session: Session): PreviewProblem | undefined {
   return previewProblems.get(session);
 }

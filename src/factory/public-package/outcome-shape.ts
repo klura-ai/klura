@@ -7,6 +7,7 @@
 // contract parser's own, read from it, so "this fits" means the same thing
 // when a strategy is saved as when a package is compiled from it.
 import { JSON_SCHEMA_LIMITS_V1 } from '../../public/contracts/json-schema';
+import { isIdentityKey } from './fixture-identifiers';
 
 /** The most one outcome may carry, as encoded JSON. */
 export const MAX_OUTCOME_BYTES_V1 = 16_384;
@@ -199,6 +200,137 @@ export function inferOutcomeSchemaFromExamples(values: readonly unknown[]): Infe
 }
 
 /**
+ * The schema a package signs for a read, from the examples discovery observed.
+ *
+ * One or two observations cannot tell which descriptive values the site
+ * always publishes: a price, a score that reads "tbd", a gust reading on a
+ * calm day. Signing every value seen in the sample as required and non-null
+ * makes the next real call fail verification for data that was never
+ * promised. So a descriptive scalar leaf (or a list of scalars) is signed as
+ * optional and nullable, keeping its type: a string stays a string when it is
+ * present.
+ *
+ * What identifies the answer stays strict: the top-level shape, every object
+ * and row list that holds the result, a field named as an identifier or a
+ * record address (`isIdentityKey`), a field whose value repeats a caller input
+ * in every example, and every field an assertion reads (`pinned`, JSON
+ * pointers into the result).
+ */
+export function inferPublishedOutcomeSchema(
+  examples: ReadonlyArray<{ input: unknown; data: unknown }>,
+  pinned: readonly string[] = [],
+): InferredSchemaV1 {
+  const schema = inferOutcomeSchemaFromExamples(examples.map((example) => example.data));
+  const pinnedPaths = new Set(pinned.map((pointer) => pointerPath(pointer)));
+  const samples = examples.map((example) => ({
+    values: [example.data],
+    echoes: echoedValues(example.input),
+  }));
+  return relaxDescriptiveLeaves(schema, samples, '', pinnedPaths);
+}
+
+type ObservedSamples = Array<{ values: unknown[]; echoes: Set<string> }>;
+
+/** A JSON pointer as the walk below names a node: array indices become `*`. */
+function pointerPath(pointer: string): string {
+  if (pointer === '') return '';
+  return pointer
+    .slice(1)
+    .split('/')
+    .map((token) => token.replace(/~1/g, '/').replace(/~0/g, '~'))
+    .map((token) => (/^(?:0|[1-9]\d*)$/.test(token) ? '*' : token))
+    .map((token) => '/' + token)
+    .join('');
+}
+
+function isScalarSchema(schema: InferredSchemaV1): boolean {
+  return schema.type === 'boolean' || schema.type === 'number' || schema.type === 'string';
+}
+
+/** A value that describes a record rather than holds one: a scalar, or a list
+ *  of scalars. */
+function isDescriptiveLeaf(
+  schema: InferredSchemaV1,
+): schema is Extract<InferredSchemaV1, { type: 'boolean' | 'number' | 'string' | 'array' }> {
+  if (isScalarSchema(schema)) return true;
+  return schema.type === 'array' && schema.items !== undefined && isScalarSchema(schema.items);
+}
+
+/** Whether, in every example that has a value here, one of them repeats a
+ *  caller input. */
+function echoesInput(samples: ObservedSamples): boolean {
+  let seen = false;
+  for (const { values, echoes } of samples) {
+    const scalars = values.filter(
+      (value): value is string | number =>
+        (typeof value === 'string' && value.trim() !== '') || typeof value === 'number',
+    );
+    if (!scalars.length) continue;
+    seen = true;
+    if (!scalars.some((value) => echoes.has(String(value)))) return false;
+  }
+  return seen;
+}
+
+function relaxDescriptiveLeaves(
+  schema: InferredSchemaV1,
+  samples: ObservedSamples,
+  path: string,
+  pinned: Set<string>,
+): InferredSchemaV1 {
+  if (schema.type === 'array') {
+    if (!schema.items) return schema;
+    const items = samples.map(({ values, echoes }) => ({
+      values: values.flatMap((value): unknown[] =>
+        Array.isArray(value) ? (value as unknown[]) : [],
+      ),
+      echoes,
+    }));
+    return { ...schema, items: relaxDescriptiveLeaves(schema.items, items, path + '/*', pinned) };
+  }
+  if (schema.type !== 'object') return schema;
+  const properties: Record<string, InferredSchemaV1> = {};
+  const relaxed = new Set<string>();
+  for (const [key, property] of Object.entries(schema.properties)) {
+    const childPath = path + '/' + (/^(?:0|[1-9]\d*)$/.test(key) ? '*' : key);
+    const child = samples.map(({ values, echoes }) => ({
+      values: values.flatMap((value) =>
+        value !== null &&
+        typeof value === 'object' &&
+        !Array.isArray(value) &&
+        Object.hasOwn(value, key)
+          ? [(value as Record<string, unknown>)[key]]
+          : [],
+      ),
+      echoes,
+    }));
+    const strict = isIdentityKey(key) || pinned.has(childPath) || echoesInput(child);
+    if (!strict && isDescriptiveLeaf(property)) {
+      properties[key] = { ...property, nullable: true };
+      relaxed.add(key);
+    } else {
+      properties[key] = relaxDescriptiveLeaves(property, child, childPath, pinned);
+    }
+  }
+  return {
+    ...schema,
+    properties,
+    required: schema.required.filter((key) => !relaxed.has(key)),
+  };
+}
+
+/** The scalar values a call's own arguments carry, as strings. */
+function echoedValues(args: unknown): Set<string> {
+  const echoed = new Set<string>();
+  const collect = (value: unknown): void => {
+    if (typeof value === 'string' || typeof value === 'number') echoed.add(String(value));
+    else if (value !== null && typeof value === 'object') Object.values(value).forEach(collect);
+  };
+  collect(args);
+  return echoed;
+}
+
+/**
  * Whether a response is a record with fields and nothing in them.
  *
  * A lookup asked for something the site does not have answers in full shape:
@@ -209,13 +341,7 @@ export function inferOutcomeSchemaFromExamples(values: readonly unknown[]): Infe
  * value. A body made only of booleans is left alone: that can be the answer.
  */
 export function isHollowRecord(body: unknown, args: unknown = {}): boolean {
-  const echoed = new Set<string>();
-  const collect = (value: unknown): void => {
-    if (typeof value === 'string' || typeof value === 'number') echoed.add(String(value));
-    else if (value !== null && typeof value === 'object') Object.values(value).forEach(collect);
-  };
-  collect(args);
-
+  const echoed = echoedValues(args);
   let fields = 0;
   let filled = 0;
   const visit = (value: unknown): void => {

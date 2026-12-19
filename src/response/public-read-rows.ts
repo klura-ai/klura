@@ -22,19 +22,23 @@ import {
 } from '../public/contracts/common';
 import { parseStrictJson, type JsonValueV1 } from '../public/contracts/json';
 import { resolveJsonPointer } from '../public/contracts/value-expression';
-import { captureBodyWasClipped } from './captured-body';
+import { captureBodyWasClipped, responseSetCookie } from './captured-body';
 
 function invalid(message: string): never {
   throw Error('invalid_strategy: observed_rows ' + message);
 }
-function fieldName(value: unknown): string {
+function fieldName(value: unknown, where?: string): string {
   if (
     typeof value !== 'string' ||
     !/^[A-Za-z]\w{0,63}$/.test(value) ||
     ['constructor', 'prototype'].includes(value) ||
     isSecretLeafKey(value)
   )
-    return invalid('needs public result field names.');
+    return invalid(
+      'needs public result field names' +
+        (where ? ` (${where} received ${shown(value)})` : '') +
+        ': a name such as "title" or "url" — a letter, then letters, digits or _.',
+    );
   return value;
 }
 
@@ -104,7 +108,11 @@ export function parseObservedRows(value: unknown): ObservedRowsSelection {
   // can identify rows even when several unrelated elements use the same key.
   const selector = (input: unknown): string => {
     if (typeof input !== 'string' || input.length > 160 || !simpleSelector(input) || !input)
-      return invalid('needs a tag, id, class or attribute-presence selector.');
+      return invalid(
+        `needs a tag, id, class or attribute-presence selector; received ${shown(input)}. ` +
+          'Use a tag with at most one qualifier: main, div.card, a#id, a[data-id] or a[data-kind="value"]. ' +
+          'Substring matches such as a[href*="/x/"] and descendant chains are not accepted here.',
+      );
     return input;
   };
   const detail = Object.fromEntries(
@@ -112,8 +120,12 @@ export function parseObservedRows(value: unknown): ObservedRowsSelection {
       ([name, value]) => {
         const pointer = parseJsonPointer(value, 'observed_rows.detail_fields');
         if (!pointer.startsWith('/') || pointer.split('/').some(isSecretLeafKey))
-          return invalid('needs public detail field pointers.');
-        return [fieldName(name), pointer] as const;
+          return invalid(
+            `needs public detail field pointers: detail_fields.${name} is ${JSON.stringify(value)}. ` +
+              'detail_fields reads published JSON-LD on each linked detail page, e.g. {"price":"/offers/price"}. ' +
+              'For text on the listing card itself use cards.fields with a selector, and leave detail_fields {}.',
+          );
+        return [fieldName(name, 'detail_fields key'), pointer] as const;
       },
     ),
   );
@@ -127,8 +139,8 @@ export function parseObservedRows(value: unknown): ObservedRowsSelection {
     return invalid(
       'external links can only be returned as data from the selected rows, without linked detail reads or a directory.',
     );
-  const urlField = fieldName(spec.url_field),
-    labelField = fieldName(spec.label_field);
+  const urlField = fieldName(spec.url_field, 'url_field'),
+    labelField = fieldName(spec.label_field, 'label_field');
   if (
     urlField === labelField ||
     Object.hasOwn(detail, urlField) ||
@@ -243,7 +255,12 @@ export function parseObservedRows(value: unknown): ObservedRowsSelection {
   };
 }
 
-const cookieListingProblem = 'the response set a cookie';
+// A cookie the response sets does not personalise it: ordered navigations
+// start with the site's cookies cleared, so only the request decides whether
+// the document is anonymous. An older capture without the browser's
+// confirmation of its request headers cannot show the request carried none.
+const cookieListingProblem =
+  'the response set a cookie and the browser did not confirm that the request carried none';
 
 export function publicDocumentProblem(doc: InterceptedRequest | undefined): string | undefined {
   if (
@@ -264,23 +281,8 @@ export function publicDocumentProblem(doc: InterceptedRequest | undefined): stri
     return 'the browser could not confirm the document request headers';
   if (!/^text\/html(?:\s*;|$)/i.test(doc.responseMimeType ?? ''))
     return 'the response was not HTML';
-  if (doc.setCookieNames?.length || doc.responseSetCookie) return cookieListingProblem;
-}
-
-// Browser-rendered observations can depend on a cookie set by the document.
-// Only the original complete HTML can supply rows in this case.
-export function staticListingProblem(doc: InterceptedRequest | undefined): string | undefined {
-  const problem = publicDocumentProblem(doc);
-  if (
-    problem !== cookieListingProblem ||
-    !doc ||
-    doc.documentCredentialHeaders !== 'absent' ||
-    doc.responseBodyFormat !== 'text' ||
-    typeof doc.responseBody !== 'string' ||
-    captureBodyWasClipped(doc)
-  )
-    return problem;
-  return undefined;
+  if (responseSetCookie(doc) && doc.documentCredentialHeaders !== 'absent')
+    return cookieListingProblem;
 }
 
 export function publicDocument(doc: InterceptedRequest | undefined): boolean {
@@ -743,7 +745,7 @@ export function observedListingRows(
   if (publicUrl(listing, origin, origin) !== listing)
     return invalid('requires an exact public listing URL on the ordered origin.');
   if (!doc) return invalid('is missing the listing document.');
-  const problem = staticListingProblem(doc);
+  const problem = publicDocumentProblem(doc);
   if (problem)
     return invalid(
       'needs a successful anonymous HTML listing: ' +
@@ -1479,7 +1481,7 @@ export function archivedSearchRoute(
       const [match] = matching;
       if (matching.length !== 1 || !match) return [];
       const [input_field, value] = match;
-      const problem = staticListingProblem(doc);
+      const problem = publicDocumentProblem(doc);
       const submission: SavedSubmission = {
         example_index: terms.indexOf(value),
         archive_i,
@@ -1528,7 +1530,7 @@ export function archivedSearchRoute(
     if (!match) return { example_index, document: 'missing' };
     if (matches.length > 1)
       return { example_index, document: 'ambiguous', urls: matches.map((doc) => doc.url) };
-    const problem = staticListingProblem(match);
+    const problem = publicDocumentProblem(match);
     const fields = searchCardFieldHints(match, order.origin, term ?? '');
     return {
       example_index,
@@ -2111,7 +2113,7 @@ export async function capturedSearchEvidence(
   }
   const selectorHint =
     current?.length === 1 && searchCardFieldHints(capture, page.origin, current[0] ?? '');
-  const problem = staticListingProblem(capture);
+  const problem = publicDocumentProblem(capture);
   if (
     problem &&
     (problem === cookieListingProblem ||
@@ -2124,4 +2126,8 @@ export async function capturedSearchEvidence(
       ...(selectorHint ? { selector_hint: selectorHint } : {}),
     };
   if (selectorHint) return { document: 'captured_structure' as const, selector_hint: selectorHint };
+}
+
+function shown(value: unknown): string {
+  return value === undefined ? 'nothing' : JSON.stringify(value);
 }

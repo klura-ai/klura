@@ -17,6 +17,7 @@ import {
 import { parseStrictJson, type JsonValueV1 } from '../public/contracts/json';
 import { resolveJsonPointer } from '../public/contracts/value-expression';
 import type { PublicReadOrder } from '../working-dir/public-read-order';
+import { responseSetCookie } from './captured-body';
 
 export interface ObservedPublicFields {
   example_index: number;
@@ -76,9 +77,10 @@ function eligible(request: InterceptedRequest, origin: string): request is Eligi
     request.status === 200 &&
     (request.postData === null || request.postData === undefined) &&
     !request.redirectUrl &&
-    !request.setCookieNames?.length &&
-    !request.responseSetCookie &&
-    (!request.documentCredentialHeaders || request.documentCredentialHeaders === 'absent') &&
+    // A cookie the response sets is no credential; only an unconfirmed request
+    // that may have carried one keeps such a document out.
+    (request.documentCredentialHeaders === 'absent' ||
+      (!request.documentCredentialHeaders && !responseSetCookie(request))) &&
     !Object.keys(request.headers).some(isSecretLeafKey) &&
     request.responseMimeType === 'text/html'
   );
@@ -287,10 +289,8 @@ export async function publicDocumentFieldChoices(
       Object.values(example)[0] === url,
   );
   if (index < 0) return;
-  const current = async (): Promise<InterceptedRequest | undefined> =>
-    (await driver.getInterceptedRequests(session))
-      .filter((r) => r.isNavigation && r.url === url)
-      .at(-1);
+  const current = (): Promise<InterceptedRequest | undefined> =>
+    latestNavigation(driver, session, url);
   const before = await current();
   if (!before || !eligible(before, order.origin) || (await driver.getUrl(session)) !== url) return;
   const response = (await driver.evaluateExpression(
@@ -379,17 +379,15 @@ export async function observePublicFields(
     throw Error(
       'The requested document is not the current page. Check the navigation result before recording its fields.',
     );
-  const current = async (): Promise<InterceptedRequest | undefined> =>
-    (await driver.getInterceptedRequests(session))
-      .filter((r) => r.isNavigation && r.url === url)
-      .at(-1);
+  const current = (): Promise<InterceptedRequest | undefined> =>
+    latestNavigation(driver, session, url);
   const request = await current();
   if (!request || !eligible(request, order.origin) || session.domNavigations?.at(-1)?.url !== url) {
     throw Error(
       'The active page has no matching successful anonymous HTML navigation' +
-        (request && (request.responseSetCookie || request.setCookieNames?.length)
-          ? ': its response sets cookies, so its fields are not retained. Keep a reader expression instead: js_eval ' +
-            'with keep_read_draft:true returning one object such as ({items: [...]}).'
+        (request && responseSetCookie(request) && !request.documentCredentialHeaders
+          ? ': its response sets cookies and the browser did not confirm that the request carried none. ' +
+            'Navigate to the address again with perform_action so the request is recorded.'
           : '.'),
     );
   }
@@ -494,4 +492,14 @@ export function pendingFieldExamples(
   return (order.examples[order.capability] ?? []).flatMap((_, index) =>
     observed.has(index) ? [] : [index],
   );
+}
+
+async function latestNavigation(
+  driver: BrowserDriver,
+  session: Session,
+  url: string,
+): Promise<InterceptedRequest | undefined> {
+  return (await driver.getInterceptedRequests(session))
+    .filter((r) => r.isNavigation && r.url === url)
+    .at(-1);
 }

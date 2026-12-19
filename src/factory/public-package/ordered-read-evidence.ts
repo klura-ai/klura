@@ -6,7 +6,13 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { InterceptedRequest } from '../../drivers/types/network';
 import type { JsonValueV1 } from '../../public/contracts/json';
-import { matchAnonymousGetCapture } from '../../response/captured-body';
+import {
+  followAppendedQueryRedirects,
+  matchAnonymousGetCapture,
+  redirectShapeProblem,
+  responseSetCookie,
+} from '../../response/captured-body';
+import { appendedQueryRedirectProblem } from '../../public/contracts/appended-query';
 import { savedPublishedRowSelection } from '../../response/published-json-rows';
 import type { Strategy } from '../../strategies/skills';
 import { encodeLowercasePathSegment } from '../../utils/url-segment';
@@ -57,7 +63,7 @@ export interface OrderedReadEvidenceInput {
   rowUrls?: readonly string[];
   review?: ReadDraftInput;
   /** Why the newest reader preview in this session was not kept as evidence. */
-  previewProblem?: { url: string; reason: string };
+  previewProblem?: { url: string; reason: string; capture?: boolean };
   /** Author overrides. Without them the runtime infers both. */
   address?: string;
   reader?: DerivedReader;
@@ -147,11 +153,50 @@ function exampleAddresses(
           doc.observed_public_fields?.some((field) => field.example_index === index),
       )
       .at(-1)?.url;
+    const listed = input.rowUrls?.length === examples.length ? input.rowUrls[index] : undefined;
     return (
       retained ??
       addressCarrying(example, order.origin, captures) ??
-      (input.rowUrls?.length === examples.length ? input.rowUrls[index] : undefined)
+      // A listing address given as the document a redirect reached stands for its request.
+      (listed === undefined
+        ? undefined
+        : (captures.find((doc) => doc.redirectedTo === listed)?.url ?? listed))
     );
+  });
+}
+
+/** Example addresses that are documents reached by a redirect Klura does not
+ *  follow, with the redirect named: why the requested address cannot be used. */
+function unfollowedRedirects(
+  captures: readonly InterceptedRequest[],
+  urls: readonly string[],
+): string[] {
+  return urls.flatMap((url) => {
+    const at = captures.findIndex(
+      (doc) =>
+        doc.method === 'GET' &&
+        typeof doc.redirectUrl === 'string' &&
+        URL.canParse(doc.redirectUrl, doc.url) &&
+        new URL(doc.redirectUrl, doc.url).href === url,
+    );
+    const hop = captures[at];
+    if (!hop) return [];
+    const earlier = captures.some(
+      (doc, index) =>
+        index < at &&
+        doc.method === 'GET' &&
+        typeof doc.redirectUrl === 'string' &&
+        URL.canParse(doc.redirectUrl, doc.url) &&
+        new URL(doc.redirectUrl, doc.url).href === hop.url,
+    );
+    const again = captures.some(
+      (doc) => doc.url === url && (doc.redirectedTo !== undefined || doc.redirectUrl !== undefined),
+    );
+    const shape =
+      earlier || again
+        ? 'the chain has more than one redirect, and Klura follows one redirect only'
+        : appendedQueryRedirectProblem(hop.url, url);
+    return shape ? [`${hop.url} redirected to ${url}: ${shape}`] : [];
   });
 }
 
@@ -224,9 +269,9 @@ function cheapestReader(
   );
   const bodies = docs.map((doc) => doc.responseBody as string);
   if (bodies.length && bodies.every((body) => body.includes('application/ld+json'))) {
-    // Field observations refuse a document whose response sets cookies;
-    // a reader expression can still read its JSON-LD.
-    return docs.some((doc) => doc.responseSetCookie || doc.setCookieNames?.length)
+    // Field observations refuse a cookie-setting document whose request the
+    // browser did not confirm; a reader expression can still read its JSON-LD.
+    return docs.some((doc) => responseSetCookie(doc) && doc.documentCredentialHeaders !== 'absent')
       ? 'expression'
       : 'fields';
   }
@@ -374,6 +419,17 @@ function noTemplateStep(
   input: OrderedReadEvidenceInput,
   urls: readonly string[],
 ): string {
+  const redirects = unfollowedRedirects(input.captures, urls).slice(0, 3);
+  if (redirects.length) {
+    return (
+      'The example pages were reached by redirects Klura does not follow: ' +
+      redirects.join('; ') +
+      '. A saved read requests the address built from the caller inputs and follows at most one redirect, ' +
+      'and only to the same address with new query pairs appended. Pass `address` with an address on this site ' +
+      'that answers each input directly, each caller input as a whole {{name}} path segment or query value, ' +
+      'or abort this session and say which redirect blocked the read.'
+    );
+  }
   const examples = evidence.examples.map((row) => row.input);
   const parts = uncarriedParts(input.order.origin, urls, examples).slice(0, 3);
   if (!parts.length) {
@@ -409,7 +465,17 @@ function noTemplateStep(
   );
 }
 
-function unkeptPreviewStep(problem: { url: string; reason: string }): string {
+function unkeptPreviewStep(problem: { url: string; reason: string; capture?: boolean }): string {
+  // How the page was loaded is not something a rewritten reader changes.
+  if (problem.capture) {
+    return (
+      `The last reader preview on ${problem.url} was not kept as evidence: ${problem.reason}. That is about how ` +
+      'the page was loaded, not about the reader, so rewriting the reader will not change it. Open the page again ' +
+      "with perform_action navigate (Klura clears the site's cookies first) and preview once more. If the same " +
+      'reason returns, this page cannot be read anonymously: read the data from the request that delivers it ' +
+      '(get_network_log), or abort and say which page it was.'
+    );
+  }
   return (
     `The last reader preview on ${problem.url} was not kept as evidence: ${problem.reason} Correct the reader and ` +
     'preview it again with js_eval keep_read_draft:true for each example, then call save_strategy with only platform, ' +
@@ -418,16 +484,35 @@ function unkeptPreviewStep(problem: { url: string; reason: string }): string {
 }
 
 /** Why one example's capture cannot be used, and what changes that. */
-function unusableStep(evidence: OrderedReadEvidence, index: number): string {
+function unusableStep(
+  evidence: OrderedReadEvidence,
+  index: number,
+  captures: readonly InterceptedRequest[],
+): string {
   const row = evidence.examples[index];
   if (!row) return '';
+  const redirect =
+    row.capture === 'not_ok' && row.address
+      ? redirectShapeProblem(captures, row.address)
+      : undefined;
+  if (redirect)
+    return (
+      `Example ${index + 1} cannot be read from its address: ${redirect}. Use an address the site answers ` +
+      'directly, or one it redirects only by appending query pairs.'
+    );
   const why: Record<Exclude<CaptureState, 'captured' | 'missing'>, string> = {
     credentialed:
       'was sent with site cookies or answered from the browser cache; open it again with perform_action ' +
       'navigate, which clears both',
     not_ok: `answered HTTP ${String(row.status ?? '')}; choose an example that exists or the address it redirects to`,
     clipped:
-      'was clipped during capture; retain the needed part with get_network_log(public_read_json_rows) or public_read_rows',
+      'was clipped during capture: the document is larger than a capture keeps. Retain only its rows, with no ' +
+      'page visit: get_network_log({"session_id":"<session>","public_read_urls":' +
+      JSON.stringify(evidence.examples.map((example) => example.address ?? '')) +
+      ',"public_read_rows":{"collection":"items","container":"main","links":"a.title","url_field":"url",' +
+      '"label_field":"title","detail_fields":{},"cards":{"row":"div.card","fields":{"price":{"selector":"span.price"}}}}}) ' +
+      "— replace main, a.title, div.card and span.price with this page's own selectors (a tag with at most one " +
+      '#id, .class or [attribute]). A page that publishes its rows in a JSON script uses public_read_json_rows instead',
     encoded: 'was recorded as base64, not as a document',
   };
   return `Example ${index + 1} (${row.address ?? ''}) ${why[row.capture as keyof typeof why]}.`;
@@ -513,7 +598,7 @@ function nextStep(
           'with keep_read_draft:true and args set to that example.';
   }
   const unusable = evidence.examples.findIndex((row) => row.capture !== 'captured');
-  if (unusable >= 0) return unusableStep(evidence, unusable);
+  if (unusable >= 0) return unusableStep(evidence, unusable, input.captures);
   if (!evidence.address.template) {
     return noTemplateStep(evidence, input, urls);
   }
@@ -533,7 +618,10 @@ function nextStep(
   );
 }
 
-export function orderedReadEvidence(input: OrderedReadEvidenceInput): OrderedReadDerivation {
+export function orderedReadEvidence(given: OrderedReadEvidenceInput): OrderedReadDerivation {
+  // A document reached by one redirect that only appended query pairs stands
+  // for the address that was requested: the template is built on that address.
+  const input = { ...given, captures: followAppendedQueryRedirects(given.captures) };
   const { order, captures } = input;
   const examples = order.examples[order.capability] ?? [];
   const fixedPage = input.address ? undefined : fixedReaderPage(examples, order.origin, captures);

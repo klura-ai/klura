@@ -130,7 +130,15 @@ export function parseOutputPath(value: unknown, field: string): OutputPathV1 {
 export function parseJsonPointer(value: unknown, field: string): JsonPointerV1 {
   const text = parseString(value, field, 512);
   if (text.startsWith('#') || (text.length > 0 && !text.startsWith('/'))) {
-    throw new PublicContractError(field, 'must be a canonical RFC 6901 JSON Pointer');
+    // Name what arrived and what a pointer looks like: "." and "$" (the row
+    // itself, in other path dialects) are the usual mistake, and a bare
+    // rejection was answered with the same value again.
+    throw new PublicContractError(
+      field,
+      'must be a canonical RFC 6901 JSON Pointer; received ' +
+        JSON.stringify(text.slice(0, 60)) +
+        '. Write "" for the value itself, or a path that starts with "/" such as "/items/0/title"',
+    );
   }
   for (const token of text.split('/').slice(1)) {
     for (let index = 0; index < token.length; index += 1) {

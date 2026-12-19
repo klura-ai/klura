@@ -7,6 +7,7 @@ import type { JsonValueV1 } from '../public/contracts/json';
 import {
   observeRetainedDocument,
   rememberPreviewProblem,
+  retainedCaptureProblem,
   rememberRetainedDocument,
 } from '../response/retained-document';
 import { activePublicReadOrder } from '../working-dir/public-read-order';
@@ -706,6 +707,7 @@ export async function jsEval(args: JsEvalArgs): Promise<
             rememberPreviewProblem(session, {
               url: draftPage,
               reason: documentExample.reason ?? '',
+              capture: !doc || retainedCaptureProblem(doc) !== undefined,
             });
           }
         } else if (

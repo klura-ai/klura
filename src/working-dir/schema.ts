@@ -90,6 +90,8 @@ export interface HttpRequestPayload {
   responseBodyFormat?: 'json' | 'text' | 'base64';
   responseBody_truncated?: boolean;
   redirected?: boolean;
+  /** The recorded redirect led to the requested address with query pairs appended. */
+  redirectAppendedQuery?: boolean;
   responseSetCookie?: boolean;
   /** Response body size or string — caller decides. */
   responseBody?: unknown;

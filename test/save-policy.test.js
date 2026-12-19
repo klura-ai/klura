@@ -323,6 +323,20 @@ test('a retry with a flattened literal answer receives the same substantive chec
   }
   assert.throws(()=>retry({'literal_provenance_steps[1].url':'static'}),/exact checklist field/);
   assert.throws(()=>retry({'literal_provenance_steps[0].url':'static',literal_provenance:{}}),/inside audit_answers/);
+  // A colon between the classifier and the path is regrouped the same way.
+  const colon = retry({'literal_provenance:steps[0].url':'static'});
+  const nested = retry({literal_provenance:{'steps[0].url':'static'}});
+  assert.equal(colon.status,nested.status);
+  assert.deepEqual(colon.rejection?.classifier_issues,nested.rejection?.classifier_issues);
+  assert.throws(()=>retry({'literal_provenance:steps[1].url':'static'}),/exact checklist field/);
+  // Sibling answers and a shape tag written into the key are regrouped too.
+  const keyed = retry({'literal_provenance:steps[0].url':'static',
+    'observed_siblings:GET /api/other':'not_worth_recording:unrelated','mutating_verification_required:rpc-read':'reads rows only'});
+  const plain = retry({literal_provenance:{'steps[0].url':'static'},
+    observed_siblings:{'GET /api/other':'not_worth_recording:unrelated'},mutating_verification_required:'rpc-read: reads rows only'});
+  assert.equal(keyed.status,plain.status);
+  assert.deepEqual(keyed.rejection?.classifier_issues,plain.rejection?.classifier_issues);
+  assert.throws(()=>retry({'observed_siblings:GET /api/other':'recorded',observed_siblings:{}}),/inside audit_answers/);
 });
 
 test('skills.saveStrategy: auto-synth origin refuses sensitive saves; nothing lands on disk', () => {

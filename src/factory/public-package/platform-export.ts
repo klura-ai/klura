@@ -1957,9 +1957,19 @@ export function smokeRemedy(diagnostic: PublicExecutionDiagnosticV1 | undefined)
     }
     // Name what was refused (origin and path only: query values stay out),
     // so a program that fetches another origin sees which request it lost.
+    // The browser's own favicon fetch (no page initiator) is never the
+    // program's request; naming it sends a reader after the wrong cause.
+    const pageRequests = diagnostic.denied_resources.filter(
+      (resource) =>
+        !(
+          resource.cdp_resource_type === 'Other' &&
+          URL.canParse(resource.url) &&
+          new URL(resource.url).pathname === '/favicon.ico'
+        ),
+    );
     const refused = [
       ...new Set(
-        diagnostic.denied_resources.map((resource) => {
+        pageRequests.map((resource) => {
           const url = URL.canParse(resource.url) ? new URL(resource.url) : null;
           return resource.method + ' ' + (url ? url.origin + url.pathname : resource.resource_type);
         }),

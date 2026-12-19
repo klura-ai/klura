@@ -76,6 +76,9 @@ test('values a document publishes in its JSON-LD count as document content for a
   assert.match(retainedResultProblem(doc, rows), /bare list.*\(\{items: \[\.\.\.\]\}\)/);
   assert.equal(observeRetainedDocument(doc, 'draft', { events: [{ title: 'runtime-only' }] }), undefined);
   assert.match(retainedResultProblem(doc, { events: [{ title: 'runtime-only' }] }), /"runtime-only" does not occur in the captured document/);
+  // A value only the live page shows was added by script: say where to read it instead.
+  assert.match(retainedResultProblem(doc, { events: [{ title: 'runtime-only' }] }),
+    /builds it with JavaScript after the document loads.*get_network_log/);
 });
 
 test('a document whose response sets a cookie is evidence for a reader checked against its original HTML', async () => {
@@ -92,6 +95,19 @@ test('a document whose response sets a cookie is evidence for a reader checked a
   assert.ok(observeRetainedDocument(docs[0], 'draft', { title: 'tea' }));
   // The request itself must still have gone without cookies.
   assert.match(retainedCaptureProblem({ ...docs[0], documentCredentialHeaders: 'present' }), /credential/);
+});
+
+test('JSON-LD on cookie-setting documents from credential-free requests is offered to the fields reader', () => {
+  const order = { key: 'evidence-cookie-fields', platform: 'evidence-test', origin: 'https://events.example.test',
+    capability: 'search_events', examples: { search_events: [{ topic: 'tea' }, { topic: 'jazz' }] } };
+  const doc = (topic, i, extra = {}) => ({ url: 'https://events.example.test/find/?topic=' + topic, method: 'GET', status: 200,
+    headers: {}, timestamp: i + 1, isNavigation: true, documentCredentialHeaders: 'absent', responseBodyFormat: 'text',
+    responseMimeType: 'text/html', responseSetCookie: true, ...extra,
+    responseBody: '<script type="application/ld+json">{"name":"' + topic + '"}</script>' });
+  const step = (captures) => orderedReadEvidence({ order, captures }).evidence.next_step;
+  assert.match(step([doc('tea', 0), doc('jazz', 1)]), /Retain one: get_network_log\(public_read_fields\)/);
+  // Without the browser's confirmation of the request, only a reader expression is offered.
+  assert.match(step([doc('tea', 0), doc('jazz', 1, { documentCredentialHeaders: undefined })]), /Retain one: js_eval/);
 });
 
 test('an input that spans several path segments is named with the split it needs', () => {
@@ -126,6 +142,12 @@ test('the reason a reader preview was not kept is the step a save names', () => 
   const { evidence } = orderedReadEvidence({ order, captures: [doc],
     previewProblem: { url: doc.url, reason: 'The reader returned a bare list.' } });
   assert.match(evidence.next_step, /^The last reader preview on https:\/\/events\.example\.test\/calendar\/ was not kept as evidence: The reader returned a bare list\./);
+  assert.match(evidence.next_step, /Correct the reader and preview it again/);
+  // A problem with how the page was loaded is not answered by rewriting the reader.
+  const loaded = orderedReadEvidence({ order, captures: [doc],
+    previewProblem: { url: doc.url, reason: 'the response set a cookie', capture: true } }).evidence.next_step;
+  assert.match(loaded, /not kept as evidence: the response set a cookie\. That is about how the page was loaded.*rewriting the reader will not change it.*perform_action navigate.*get_network_log/);
+  assert.doesNotMatch(loaded, /Correct the reader/);
 });
 
 test('an unfit value in a previewed row is named with its row and field', async () => {

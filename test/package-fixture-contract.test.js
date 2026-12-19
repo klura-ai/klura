@@ -292,3 +292,12 @@ test('fixture admission retains ordinary links and dates without an access signa
   ];
   assert.deepEqual(parsePublicPackageFixture(fixture, 'fixture'), fixture);
 });
+
+test('a fixture may carry a recorded response nested deeper than caller-facing values, up to the package bound', () => {
+  const nest = levels => { let value = 'leaf'; for (let i = 0; i < levels; i += 1) value = { next: value }; return value; };
+  const withBody = body => { const fixture = callFixture(); fixture.responses[0].response.body = body; return fixture; };
+  // 20 levels inside the body: past the 12 of a caller-facing value, within 32 overall.
+  const deep = withBody(nest(20));
+  assert.equal(parsePublicPackageFixtureBytes(JSON.stringify(deep), 'deep fixture').kind, 'call');
+  assert.throws(() => parsePublicPackageFixtureBytes(JSON.stringify(withBody(nest(40))), 'too deep'), /exceeds maximum depth 32/);
+});

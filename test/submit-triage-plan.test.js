@@ -335,7 +335,12 @@ test('an ordered read with a retained preview on its current page can move direc
   assert.deepEqual(secondPreview.document_example.save_arguments,ready.suggested_save_arguments);
   assert.deepEqual(ready.suggested_save_arguments,{session_id:session.id,platform:session.platform,
     capability:'get_book',read_draft_id:preview.read_draft.id,observed_page_url:'{{url}}'});
+  // A cookie the response sets leaves the anonymous request intact; a request
+  // that carried a credential does not.
   session.intercepted.at(-1).responseSetCookie = true;
+  assert.deepEqual((await withPublicReadOrder(order,triage)).retained_read_draft,{id:preview.read_draft.id,
+    document_navigation:{document_url_input:'url',url:'https://shop.example.com/books/:digits'}});
+  session.intercepted.at(-1).documentCredentialHeaders = 'present';
   assert.deepEqual((await withPublicReadOrder(order,triage)).retained_read_draft,{id:preview.read_draft.id});
   assert.ok(accepted.message.includes(preview.read_draft.id));
   assert.doesNotMatch(accepted.message,/try fetch FIRST/);

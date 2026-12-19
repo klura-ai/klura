@@ -167,10 +167,13 @@ export default tseslint.config(
     //   scroll/etc.) plus get_a11y_tree/get_action_history/get_network_log.
     // save-strategy.ts: bundles save_strategy + patch_step entry points
     //   plus the cross-tier audit handoff.
+    // js-tools.ts: bundles js_eval with its ordered-read preview handling and
+    //   the js tool definitions (prettier's wrapping takes it past the cap).
     files: [
       'src/tools/start-session.ts',
       'src/tools/perform-action.ts',
       'src/tools/save-strategy.ts',
+      'src/tools/js-tools.ts',
     ],
     rules: {
       'max-lines': 'off',

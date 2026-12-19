@@ -238,7 +238,12 @@ export function reserveReadCall(
     }
     throw new PublicContractError(
       'platform_export.review.capabilities.' + name,
-      reason + ' Inspect the retained candidate before another site request.',
+      reason +
+        ' Inspect the retained candidate before another site request. Saving the same read again repeats ' +
+        'this refusal: change what the read does. For a read derived from retained evidence, editing the ' +
+        'strategy body changes nothing; preview the changed reader (for example one that returns fewer ' +
+        'rows) with js_eval keep_read_draft:true, then call save_strategy with only platform, capability ' +
+        'and session_id.',
     );
   }
   return (check, findings) => {
@@ -501,9 +506,15 @@ function scrubFixtureText(value: JsonValueV1, removed: Set<string>): JsonValueV1
   return scrubbed;
 }
 
+/** Scan what the fixture keeps. Credential headers are always removed, and their
+ * values must not reappear anywhere in the kept data. Public headers stay only
+ * when `keepHeaders` is set: a projected fixture stores none, so a public header
+ * that echoes a cookie value (a geo header naming the city cookie) is not kept
+ * and is not a reason to refuse. */
 function publicFixture(
   fixture: PublicPackageCallFixtureV1,
   name: string,
+  keepHeaders: boolean,
 ): PublicPackageCallFixtureV1 {
   const removed = new Set<string>();
   const embedded = new Set<string>();
@@ -523,7 +534,7 @@ function publicFixture(
           removed.add(value.slice(value.indexOf(' ') + 1));
       } else safe[header] = value;
     }
-    response.headers = safe;
+    response.headers = keepHeaders ? safe : {};
     response.body = scrubFixtureText(response.body, embedded);
   }
   const bytes = JSON.stringify(fixture);
@@ -667,13 +678,13 @@ export async function replayReadCallEvidence(
     const fixture = parsed.splice(index, 1)[0];
     if (fixture?.kind !== 'call') throw invalid();
     // Check only what the fixture keeps: response fields the projection never
-    // reads are dropped first. Headers stay for the check, so a credential they
-    // carried cannot reappear in the kept body unnoticed.
+    // reads are dropped first. Headers are restored for the check, so a
+    // credential they carried cannot reappear in the kept data unnoticed; a
+    // projected fixture then keeps none of them.
     const headers = fixture.responses.map(({ response }) => [response, response.headers] as const);
     const minimized = minimizeProjectedFixture(fixture, capability);
     for (const [response, original] of headers) response.headers = original;
-    publicFixture(fixture, name);
-    if (minimized) for (const { response } of fixture.responses) response.headers = {};
+    publicFixture(fixture, name, !minimized);
     let i = 0;
     const response = (id: StableContractIdV1): Promise<PublicHttpResponseV1> => {
       const item = fixture.responses[i++];

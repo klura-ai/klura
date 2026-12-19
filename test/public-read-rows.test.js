@@ -460,7 +460,8 @@ test('an ordered query exposes an unusable capture even when its article titles 
   }};
   const hint = await capturedSearchEvidence(driver,session,listing,[]);
   assert.equal(hint.document,'anonymous_listing_unavailable');
-  assert.equal(hint.reason,'the response set a cookie');
+  // An older capture without the browser's request confirmation.
+  assert.equal(hint.reason,'the response set a cookie and the browser did not confirm that the request carried none');
   for (const [state,url] of [[session,origin+'/'],[session,origin+'/search?q=unknown'],
     [session,listing+'&other=south'],[{...session,identity:'member'},listing],
     [{...session,originBlockedObservations:[{}]},listing]]) {
@@ -470,15 +471,20 @@ test('an ordered query exposes an unusable capture even when its article titles 
 });
 
 
-test('a public response setting a cookie supplies complete source rows only',()=>{
+test('a public response setting a cookie to a credential-free request is anonymous row evidence',()=>{
   const url=origin+'/list';
   const captured={...doc(url,'<main>'+anchor('a')+'</main>'),responseSetCookie:true,documentCredentialHeaders:'absent',
-    observed_public_listing:{container:'main',links:'a.story',anchors:[{label:'Private DOM',url:link('private')}]}};
+    observed_public_listing:{container:'main',links:'a.story',anchors:[{label:'Rendered story',url:link('rendered')}]}};
   const spec=parseObservedRows({collection:'stories',container:'main',links:'a.story',label_field:'title',url_field:'url',detail_fields:{}});
   const read=changes=>observedListingRows(spec,origin,[{...captured,...changes}],url);
   assert.deepEqual(read({}).stories,[{title:'Story a',url:link('a')}]);
+  // The rendered observation of a clipped listing counts as it would without the cookie.
+  assert.deepEqual(read({responseBody_truncated:true}).stories,[{title:'Rendered story',url:link('rendered')}]);
+  assert.deepEqual(read({responseSetCookie:undefined,setCookieNames:['visitor'],responseBody_truncated:true}).stories,
+    [{title:'Rendered story',url:link('rendered')}]);
+  assert.throws(()=>read({responseBody_truncated:true,observed_public_listing:undefined}),/clipped listing/);
   for(const changes of [{documentCredentialHeaders:'present'},{documentCredentialHeaders:'unconfirmed'},
-    {documentCredentialHeaders:undefined},{responseBody_truncated:true},{headers:{Authorization:'redacted'}},
+    {documentCredentialHeaders:undefined},{headers:{Authorization:'redacted'}},{headers:{Cookie:'redacted'}},
     {redirectUrl:origin+'/other'},{responseMimeType:'application/json'}]){
     assert.throws(()=>read(changes),/successful anonymous HTML/);
   }

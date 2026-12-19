@@ -36,7 +36,10 @@ export type PackageFixtureKindV1 =
 export const PACKAGE_FIXTURE_LIMITS = {
   maximumBytes: 512 * 1024,
   maximumResponses: 128,
-  maximumDepth: PUBLIC_CONTRACT_LIMITS.maxDepth,
+  // A fixture carries a site's recorded response inside its own envelope, and
+  // real API answers nest deeper than the 12 levels of caller-facing values.
+  // It shares the package-structure bound instead (decision 2026-12-05).
+  maximumDepth: PUBLIC_CONTRACT_LIMITS.maxPackageDepth,
   maximumFileStemChars: 128,
   maximumSelectorMatches: 32,
   // Matches the selector bound the outcome contract's html_selector_exists

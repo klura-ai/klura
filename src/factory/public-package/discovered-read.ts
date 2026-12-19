@@ -24,11 +24,7 @@ import { projectOutcome } from '../../public/contracts/outcome-projection';
 import type { OutcomeJsonObjectEntryV1, OutcomeProjectionV1 } from '../../public/contracts/outcome';
 import type { Strategy } from '../../strategies/skills';
 import { exportReviewedLocalFetchStrategySource } from './http-export';
-import {
-  inferOutcomeSchemaFromExamples,
-  isHollowRecord,
-  MAX_OUTCOME_BYTES_V1,
-} from './outcome-shape';
+import { inferPublishedOutcomeSchema, isHollowRecord, MAX_OUTCOME_BYTES_V1 } from './outcome-shape';
 import { inputSchemaFromParams, savedReadExample } from './package-readiness';
 import type { ReadDraftInput } from './saved-read-review';
 import { requestedDetailIdentifiers } from './fixture-identifiers';
@@ -244,8 +240,18 @@ export function discoverPublicRead(
         return invalid('needs a captured HTML document.');
       body = projectHtml(observed.responseBody, compiled.projection);
     } else {
-      if (media !== 'application/json' && !media.endsWith('+json'))
-        return invalid('needs a captured JSON response.');
+      // A capture without a recorded media type (a response read by the page's
+      // own fetch) counts when its body was captured as parsed JSON. A recorded
+      // type that is not JSON still disqualifies it, and is named.
+      const parsedJson = media === '' && observed.responseBodyFormat === 'json';
+      if (media !== 'application/json' && !media.endsWith('+json') && !parsedJson)
+        return invalid(
+          'needs a captured JSON response; ' +
+            observed.url +
+            ' was recorded as ' +
+            (media || 'an unnamed media type without a parsed JSON body') +
+            '.',
+        );
       const raw = observed.responseBody;
       body = parseStrictJson(
         typeof raw === 'string' && observed.responseBodyFormat !== 'json'
@@ -324,7 +330,6 @@ export function discoveredReadReview(options: {
   const invalid = (reason: string): never => {
     throw Error('invalid_strategy: public_read ' + reason);
   };
-  const shape = inferOutcomeSchemaFromExamples(examples.map((example) => example.data));
   const ids = requestedDetailIdentifiers(capability, examples[0]?.input);
   // A catalogue number or station code may be published as plain 'id'.
   // Require two different observed values and an unambiguous correspondence.
@@ -374,8 +379,18 @@ export function discoveredReadReview(options: {
       output_pointer: '/' + output,
     };
   });
+  // Descriptive values may be absent or null on a later call; the fields the
+  // assertions read stay required.
+  const shape = inferPublishedOutcomeSchema(
+    examples,
+    assertions.map((assertion) => assertion.output_pointer),
+  );
   const version = readConsumerRuntimeVersion();
   const [major, minor] = version.split('.');
+  // Only a read whose evidence needed the appended-query redirect follows one hop.
+  const redirectHops = browserResources?.egress_rules.some((rule) => rule.redirect_appended_query)
+    ? 1
+    : 0;
   const contract = {
     description,
     visibility: 'public',
@@ -390,7 +405,7 @@ export function discoveredReadReview(options: {
         requests_per_second: 1,
         burst: 1,
         min_delay_ms: 1000,
-        max_redirect_hops: 0,
+        max_redirect_hops: redirectHops,
         circuit_breaker: {
           transient_failure_threshold: 2,
           transient_window_ms: 30000,
@@ -399,7 +414,7 @@ export function discoveredReadReview(options: {
       },
     ],
     browser_resources: browserResources ?? null,
-    max_target_requests_per_call: 1,
+    max_target_requests_per_call: 1 + redirectHops,
     max_encoded_outcome_bytes: MAX_OUTCOME_BYTES_V1,
     call_timeouts: { per_request_timeout_ms: 15000, total_timeout_ms: 30000 },
     call_retry_policy: {

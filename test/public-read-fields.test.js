@@ -88,6 +88,31 @@ test('only selected values stay with their original document navigation', async 
   }
 });
 
+test('a cookie the response sets does not refuse fields from a request the browser confirmed carried none', async () => {
+  const f = openFixture();
+  Object.assign(f.doc, { setCookieNames: ['visitor'], responseSetCookie: true, documentCredentialHeaders: 'absent' });
+  await f.record();
+  assert.deepEqual(fieldsForCapture(f.session, f.doc).map((row) => row.values), [{ hours: ['Mo 09:00-18:00'] }]);
+  for (const change of [
+    { documentCredentialHeaders: 'present' },
+    { documentCredentialHeaders: 'unconfirmed' },
+    { documentCredentialHeaders: undefined },
+    { headers: { Cookie: 'fixture' } },
+    { redirectUrl: f.doc.url },
+  ]) {
+    assert.deepEqual(fieldsForCapture(f.session, { ...f.doc, ...change }), []);
+  }
+  // A request that sent a cookie is refused before the page is read.
+  const sent = openFixture();
+  Object.assign(sent.doc, { responseSetCookie: true, documentCredentialHeaders: 'present' });
+  await assert.rejects(sent.record(), /no matching successful anonymous HTML navigation\.$/);
+  // An older capture cannot show its request carried no cookie.
+  const legacy = openFixture();
+  legacy.doc.responseSetCookie = true;
+  await assert.rejects(legacy.record(), /did not confirm that the request carried none/);
+  assert.equal(sent.reads() + legacy.reads(), 0);
+});
+
 test('reject an unbound page, a private request or an out-of-scope example before reading the DOM', async () => {
   for (const change of [
     (f) => {

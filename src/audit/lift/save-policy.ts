@@ -164,34 +164,72 @@ export function evaluateSavePolicy(input: SavePolicyInput): AuditResult {
   return { status: 'committed', warnings: allWarnings };
 }
 
-// Some workers flatten the classifier and checklist path into one JSON key.
-// Regroup their explicit answers on retry. The normal checklist still rejects
-// unknown paths, missing answers and values inconsistent with the strategy.
+// Some workers flatten the classifier and checklist path into one JSON key:
+// "literal_provenance_<path>", "literal_provenance:<path>" or
+// "observed_siblings:<checklist key>". Regroup their explicit answers on
+// retry. The normal checklist still rejects unknown paths, missing answers and
+// values inconsistent with the strategy.
 function nestLiteralAnswers(input: AuditInput, strategy: Strategy): AuditInput {
   const { answers } = input;
   if (!input.token || !answers) return input;
-  const prefix = 'literal_provenance_';
-  const flat = Object.keys(answers).filter((key) => key.startsWith(prefix));
-  if (!flat.length) return input;
-  if (Object.hasOwn(answers, 'literal_provenance')) {
-    throw Error(
-      'invalid_strategy: put all literal classifications inside audit_answers.literal_provenance when using that object.',
-    );
+  const literal = flatKeys(answers, ['literal_provenance_', 'literal_provenance:']);
+  const siblings = flatKeys(answers, ['observed_siblings:']);
+  // "mutating_verification_required:<shape tag>" carries the tag in the key;
+  // the classifier still judges the combined reason.
+  const mutating = flatKeys(answers, ['mutating_verification_required:']).filter(
+    (entry) => typeof answers[entry.key] === 'string',
+  );
+  if (!literal.length && !siblings.length && mutating.length !== 1) return input;
+  for (const [kind, flat] of [
+    ['literal_provenance', literal],
+    ['observed_siblings', siblings],
+  ] as const) {
+    if (flat.length && Object.hasOwn(answers, kind)) {
+      throw Error(
+        `invalid_strategy: put all ${kind} answers inside audit_answers.${kind} when using that object.`,
+      );
+    }
   }
   const paths = new Set(collectScannedFields(strategy).map((field) => field.path));
-  if (flat.some((key) => !paths.has(key.slice(prefix.length)))) {
+  if (literal.some((entry) => !paths.has(entry.rest))) {
     throw Error(
       'invalid_strategy: use the exact checklist field paths as keys inside audit_answers.literal_provenance.',
     );
   }
-  const flatKeys = new Set(flat);
+  const reason = mutating.length === 1 ? mutating[0] : undefined;
+  if (reason && Object.hasOwn(answers, 'mutating_verification_required')) {
+    throw Error('invalid_strategy: give one audit_answers.mutating_verification_required string.');
+  }
+  const moved = new Set(
+    [...literal, ...siblings, ...(reason ? [reason] : [])].map((entry) => entry.key),
+  );
   const grouped: typeof answers = Object.fromEntries(
-    Object.entries(answers).filter(([key]) => !flatKeys.has(key)),
+    Object.entries(answers).filter(([key]) => !moved.has(key)),
   );
-  grouped.literal_provenance = Object.fromEntries(
-    flat.map((key) => [key.slice(prefix.length), answers[key]]),
-  );
+  if (literal.length) {
+    grouped.literal_provenance = Object.fromEntries(
+      literal.map((entry) => [entry.rest, answers[entry.key]]),
+    );
+  }
+  if (siblings.length) {
+    grouped.observed_siblings = Object.fromEntries(
+      siblings.map((entry) => [entry.rest, answers[entry.key]]),
+    );
+  }
+  if (reason) {
+    grouped.mutating_verification_required = `${reason.rest}: ${String(answers[reason.key])}`;
+  }
   return { ...input, answers: grouped };
+}
+
+function flatKeys(
+  answers: Record<string, unknown>,
+  prefixes: readonly string[],
+): { key: string; rest: string }[] {
+  return Object.keys(answers).flatMap((key) => {
+    const prefix = prefixes.find((candidate) => key.startsWith(candidate));
+    return prefix ? [{ key, rest: key.slice(prefix.length) }] : [];
+  });
 }
 
 /** Input to the rejection-bounce policy. `renderedMessage` is the normal

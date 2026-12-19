@@ -236,7 +236,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 // A reader must be able to parse the signed expression even on a call that
 // omits every optional input.
 const pageQueryRuntime = parsePackageVersion('0.7.8-rc.9', 'runtime.version');
-const pageArgumentRuntime = parsePackageVersion('0.7.9', 'runtime.version');
+const pageArgumentRuntime = parsePackageVersion('0.7.8', 'runtime.version');
 
 function browserFeatureMinimum(
   pkg: PublicToolPackageV1,
@@ -247,7 +247,7 @@ function browserFeatureMinimum(
       if (strategy.kind !== 'browser_page_script') continue;
       if (strategy.site_javascript === 'disabled')
         return {
-          version: parsePackageVersion('0.7.9', 'runtime.version'),
+          version: parsePackageVersion('0.7.8', 'runtime.version'),
           feature: 'static document readers',
         };
       const args = strategy.program.arguments;

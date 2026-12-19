@@ -10,6 +10,7 @@ import { documentScope, resolveDocumentUrl } from '../../execution/document-url'
 import { jsonRowsReader } from '../../response/published-json-rows';
 import { directoryInput, directoryTerm } from '../../response/public-directory';
 import { parseObservedRows } from '../../response/public-read-rows';
+import { followAppendedQueryRedirects } from '../../response/captured-body';
 import { observedListReader } from './discovered-list';
 import type { JsonValueV1 } from '../../public/contracts/json';
 // Discovery can authorize a fixed single-document reader. Additional detail
@@ -144,12 +145,60 @@ export function inferObservedPageUrl(
   return origin + slots.join('');
 }
 
+/** The single-document navigation policy. `redirected`: the evidence reached
+ *  each requested address through one redirect that appended query pairs, so
+ *  the rule follows exactly that hop and the budgets count it. */
+function documentPolicy(
+  origin: string,
+  route: BrowserRouteMatcherV1,
+  redirected: boolean,
+): ReturnType<typeof parseBrowserResourcePolicy> {
+  const requests = redirected ? 2 : 1;
+  return parseBrowserResourcePolicy(
+    {
+      egress_rules: [
+        {
+          rule_id: 'document',
+          phase: 'navigation',
+          origin,
+          methods: ['GET'],
+          resource_types: ['document'],
+          route,
+          max_requests: requests,
+          max_encoded_request_body_bytes: 0,
+          max_encoded_response_bytes: 1_000_000,
+          ...(redirected ? { redirect_appended_query: true } : {}),
+        },
+      ],
+      max_requests_per_browser_task: requests,
+      max_encoded_request_body_bytes_per_browser_task: 0,
+      max_encoded_response_bytes_per_browser_task: 1_000_000,
+      max_proxy_wire_bytes_per_browser_task: 2_000_000,
+      max_single_request_body_bytes: 0,
+      max_single_response_bytes: 1_000_000,
+      service_workers: 'block',
+      downloads: 'block',
+      popups: 'block',
+      websockets: 'block',
+      webtransport: 'block',
+      webrtc_direct_egress: 'block',
+      browser_cache: 'block',
+    },
+    'observed_page_url.browser_resources',
+    false,
+    true,
+  );
+}
+
 export function discoverObservedPage(
   order: PublicReadOrder,
   value: unknown,
-  documents: readonly InterceptedRequest[],
+  captured: readonly InterceptedRequest[],
   rows?: ObservedPageRows,
 ): { strategy: Strategy; draft: ReadDraftInput } {
+  // A document reached by one redirect that only appended query pairs stands
+  // for the requested address (see followAppendedQueryRedirects).
+  const documents = followAppendedQueryRedirects(captured);
   const template = parseString(value, 'observed_page_url', 4096);
   const origin = order.origin;
   const direct = /^\{\{([A-Za-z]\w{0,63})\}\}$/.exec(template)?.[1];
@@ -203,39 +252,7 @@ export function discoverObservedPage(
   if (direct && !pattern)
     return reject('needs distinct canonical document addresses with a shared bounded route.');
   const route = pattern ? documentScope(pattern).route : templateRoute(template, origin, names);
-  const policy = parseBrowserResourcePolicy(
-    {
-      egress_rules: [
-        {
-          rule_id: 'document',
-          phase: 'navigation',
-          origin,
-          methods: ['GET'],
-          resource_types: ['document'],
-          route,
-          max_requests: 1,
-          max_encoded_request_body_bytes: 0,
-          max_encoded_response_bytes: 1_000_000,
-        },
-      ],
-      max_requests_per_browser_task: 1,
-      max_encoded_request_body_bytes_per_browser_task: 0,
-      max_encoded_response_bytes_per_browser_task: 1_000_000,
-      max_proxy_wire_bytes_per_browser_task: 2_000_000,
-      max_single_request_body_bytes: 0,
-      max_single_response_bytes: 1_000_000,
-      service_workers: 'block',
-      downloads: 'block',
-      popups: 'block',
-      websockets: 'block',
-      webtransport: 'block',
-      webrtc_direct_egress: 'block',
-      browser_cache: 'block',
-    },
-    'observed_page_url.browser_resources',
-    false,
-    true,
-  );
+  let policy = documentPolicy(origin, route, false);
   const firstInput = inputs[0];
   if (!firstInput || inputs.length < 2)
     return reject('needs two distinct ordered examples to establish the address and fields.');
@@ -303,6 +320,20 @@ export function discoverObservedPage(
     urls.add(url);
     return { input, url: capturedSpelling(url, documents) };
   });
+  const redirected = pages.some(
+    ({ url }) =>
+      documents.filter((doc) => doc.isNavigation && doc.url === url).at(-1)?.redirectedTo !==
+      undefined,
+  );
+  if (redirected) {
+    if (direct || (rows && 'review' in rows && rows.review))
+      return reject(
+        'reached its example documents through a redirect that appended query pairs; only a page address ' +
+          'template built from caller inputs, without a reviewed browser contract, can follow that redirect. ' +
+          'Save the read from the ordered evidence (save_strategy with only platform, capability and session_id).',
+      );
+    policy = documentPolicy(origin, route, true);
+  }
   const { expression, examples, fields } = observedPageReader(
     order,
     direct,
@@ -660,7 +691,11 @@ function observedStructuredReader(
   return { examples, expression, fields: first.fields };
 }
 
-function templateRoute(template: string, origin: string, names: string[]): BrowserRouteMatcherV1 {
+export function templateRoute(
+  template: string,
+  origin: string,
+  names: string[],
+): BrowserRouteMatcherV1 {
   const [pathname = '', query, extra] = template.slice(origin.length).split('?');
   if (extra !== undefined) return reject('has an invalid query.');
   const slot = (part: string): boolean => names.some((name) => part === '{{' + name + '}}');
@@ -678,13 +713,19 @@ function templateRoute(template: string, origin: string, names: string[]): Brows
       ?.split('&')
       .map((pair) => {
         const [key = '', val = '', trailing] = pair.split('=');
+        // An empty value ("start_at=") is a public literal like any other: the
+        // site's own search form sends it.
         if (
           trailing !== undefined ||
           !/^[\w-]+$/.test(key) ||
           isSecretLeafKey(key) ||
-          !(slot(val) || /^[a-zA-Z0-9._~-]+$/.test(val))
+          !(slot(val) || /^[a-zA-Z0-9._~-]*$/.test(val))
         )
-          return reject('needs named query keys with public literal values or whole input slots.');
+          return reject(
+            'needs named query keys with public literal values or whole input slots; ' +
+              JSON.stringify(pair.slice(0, 80)) +
+              ' is neither.',
+          );
         return key;
       })
       .sort() ?? [];

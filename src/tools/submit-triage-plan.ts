@@ -653,6 +653,12 @@ export const TOOL_DEF: ToolDef = {
         description:
           '1-3 sentence non-technical summary the user reads via the triage_plan checkpoint.',
       },
+      acks: {
+        type: 'object',
+        additionalProperties: { type: 'string' },
+        description:
+          'Acknowledgements for ackable warnings from a rejected plan, keyed by warning kind, value a one-sentence reason (e.g. {"enum_value_baked_into_slug": "listings is the entity this capability searches"}).',
+      },
     },
     required: [
       'session_id',

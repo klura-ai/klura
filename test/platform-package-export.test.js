@@ -1857,6 +1857,13 @@ test('an already decoded JSON string cannot stand in for a captured record', () 
   const derive = fields => discoverPublicRead('library','get_book',strategy,intent,{id:'N1'},[{...capture,...fields}]);
   assert.throws(()=>derive({responseBodyFormat:'json'}),/consistent object or array/);
   assert.deepEqual(derive({responseBodyFormat:'text'}).examples, [{input:{id:'N1'},data:{id:'N1',title:'Northbound'}}]);
+  // A capture with no recorded media type counts when its body was captured as parsed JSON.
+  const parsed = {responseMimeType:undefined,responseBodyFormat:'json',responseBody:{id:'N1',title:'Northbound'}};
+  assert.deepEqual(derive(parsed).examples, [{input:{id:'N1'},data:{id:'N1',title:'Northbound'}}]);
+  // A recorded type that is not JSON still disqualifies it, and is named.
+  assert.throws(()=>derive({...parsed,responseMimeType:'text/html'}),
+    /needs a captured JSON response; https:\/\/library\.example\.test\/book\?id=N1 was recorded as text\/html/);
+  assert.throws(()=>derive({responseMimeType:undefined,responseBodyFormat:'text'}),/unnamed media type without a parsed JSON body/);
 });
 
 test('changed consumer data cannot be certified as the answer seen during discovery', async t => {
@@ -1955,6 +1962,52 @@ test('public search proves populated and empty inputs together and exports only 
   const repeated=await verifyPublicReadPackageDraft({platform,review},{capability,strategy},{require_saved_evidence:true});
   assert.equal(repeated.kind,'package_draft_verified',JSON.stringify(repeated));
   assert.equal(calls.length,before);
+});
+
+test('a projected fixture is scanned as stored: dropped fields and public headers do not refuse it, selected credentials do', async t => {
+  const {discoverPublicRead}=require('../dist/factory/public-package/discovered-read');
+  const nodeHttp=require('../dist/consumer/execution/node-http');
+  const capability='search_stories', origin='https://news.example.test';
+  const strategy={schema_version:1,strategy:'fetch',method:'GET',baseUrl:origin,endpoint:'/search/{{q}}',headers:{},
+    response:{format:'json'},notes:{params:{q:{kind:'text',description:'A topic word',example:'tech',source:'caller'}}}};
+  // Raw stories carry a credential-named key and a signed URL the reader never selects.
+  const story=(id,link)=>({id,headline:'Story '+id,webpageUrl:link,
+    media:{player:{access_token:'synthetic-media-token-7731'},stream:origin+'/s.m3u8?api_key=synthetic-raw-key'}});
+  const body=(q,link)=>({data:{stories:{content:[story(q+'-1',origin+'/'+q+'/1'),story(q+'-2',link ?? origin+'/'+q+'/2')]}}});
+  const capture=q=>({url:origin+'/search/'+q,method:'GET',status:200,headers:{},responseMimeType:'application/json',responseBody:body(q)});
+  const intent={description:'Find stories by topic',examples:[{q:'sport'}],
+    fields:{items:{items:'/data/stories/content',fields:{id:'/id',headline:'/headline',link:'/webpageUrl'}}}};
+  const verify=async (platform,link,output)=>{
+    const previous=process.env.KLURA_HOME;
+    process.env.KLURA_HOME=fs.mkdtempSync(path.join(os.tmpdir(),'klura-projected-fixture-'));
+    t.after(()=>{fs.rmSync(process.env.KLURA_HOME,{recursive:true,force:true});process.env.KLURA_HOME=previous;});
+    const {review,examples}=discoverPublicRead(platform,capability,strategy,intent,{q:'tech'},[capture('tech'),capture('sport')]);
+    t.mock.method(nodeHttp,'executeNodeHttpStrategy',async (_cap,_s,opts)=>({status:200,body_kind:'json_object',
+      media_type:'application/json',target_requests:1,body:body(opts.input.q,opts.input.q==='sport'?link:undefined),
+      // The city cookie value reappears in a public geo header the fixture never keeps.
+      headers:{'content-type':'application/json','set-cookie':'city=STOCKHOLM; path=/','meta-geo':'SE--AB--STOCKHOLM'}}));
+    return verifyPublicReadPackageDraft({platform,review,...(output ? {tools_repository_path:output} : {})},{capability,strategy},
+      {discovery_examples:examples,retain_draft_attempt:true});
+  };
+  const output=fs.mkdtempSync(path.join(os.tmpdir(),'klura-projected-out-'));
+  t.after(()=>fs.rmSync(output,{recursive:true,force:true}));
+  fs.mkdirSync(path.join(output,'tools'));
+  const clean=await verify('projected-news',undefined,output);
+  assert.equal(clean.kind,'package_draft_verified',JSON.stringify(clean));
+  const exported=clean.export();
+  assert.equal(exported.kind,'package_exported',JSON.stringify(exported));
+  const docs=exported.fixture_paths.map(file=>JSON.parse(fs.readFileSync(file,'utf8')));
+  for (const doc of docs) {
+    assert.deepEqual(doc.responses[0].response.headers,{});
+    for (const row of doc.responses[0].response.body.data.stories.content)
+      assert.deepEqual(Object.keys(row).sort(),['headline','id','webpageUrl']);
+  }
+  assert.doesNotMatch(JSON.stringify(docs),/STOCKHOLM|set-cookie|synthetic-media-token|synthetic-raw-key|access_token/);
+  // A credential inside a selected field is still refused.
+  const leaked=await verify('projected-news-leak',origin+'/sport/2?api_key=synthetic-selected-key');
+  assert.equal(leaked.kind,'export_audit_failed');
+  assert.match(leaked.issues[0].message,/credential/);
+  assert.ok(!JSON.stringify(leaked).includes('synthetic-selected-key'));
 });
 
 
@@ -2208,7 +2261,8 @@ test('two clipped public list examples survive interruption and reconstruct the 
     docs.push(doc);
     const args={session_id:session.id,public_read_json_rows:{url,example_index:i,selection}};
     await withPublicReadOrder(active,async()=>{
-      for (const override of [{responseSetCookie:true},{documentCredentialHeaders:'present'},{documentCredentialHeaders:'unconfirmed'}]) {
+      // A cookie the response sets is refused only on an older capture without the request confirmation.
+      for (const override of [{responseSetCookie:true,documentCredentialHeaders:undefined},{documentCredentialHeaders:'present'},{documentCredentialHeaders:'unconfirmed'}]) {
         docs.push({...doc,...override});
         await assert.rejects(()=>tool(args),/confirmed anonymous/);
         docs.pop();
@@ -2326,20 +2380,20 @@ test('export sets the browser query runtime floor and preserves a stricter revie
 });
 
 test('a derived runtime floor outside the verifying runtime stops before a fixture executes', async t => {
-  t.mock.method(require('../dist/consumer/runtime-version'), 'readConsumerRuntimeVersion', () => '0.7.8');
+  t.mock.method(require('../dist/consumer/runtime-version'), 'readConsumerRuntimeVersion', () => '0.7.7');
   const strategy = localStrategy();
   delete strategy.runtime_meta;
   strategy.prerequisites[0].args_template = {limit:'{{limit}}'};
   strategy.notes.params.limit = {source:'caller',kind:'integer',optional:true,example:10};
   const raw = review();
-  raw.catalog.runtime_range = {minimum_inclusive:'0.7.8',maximum_exclusive:'0.8.0'};
+  raw.catalog.runtime_range = {minimum_inclusive:'0.7.7',maximum_exclusive:'0.8.0'};
   raw.capabilities.get_product.contract.input_schema.properties.limit = {type:'integer'};
   let called = false;
   const checked = await verifyPublicReadPackageDraft({platform:'shop-example',review:raw},
     {capability:'get_product',strategy},{smoke_call: async () => {called = true; throw Error('Unexpected fixture call');}});
   assert.equal(called,false);
   assert.equal(checked.kind,'export_audit_failed');
-  assert.match(checked.issues[0].message,/must include the exporting runtime.*0\.7\.9/);
+  assert.match(checked.issues[0].message,/must include the exporting runtime 0\.7\.7.*0\.7\.8/);
 });
 
 test('save_strategy compiles retained document previews and requires installed verification', async t => {
@@ -2468,11 +2522,22 @@ test('an ordered save without a body derives address and reader from retained ev
     public_read:{description:'Read the month heading.',fields:{title:'/title'}},
     strategy:{strategy:'page-script',baseUrl:origin,endpoint:'/calendar/',prerequisites:[{kind:'js-eval',url:origin+'/calendar/',expression}]}})),
     /needs a public GET fetch .* call save_strategy with only platform, capability and session_id/);
-  // A hand-written body can never be verified against the order: refused before any audit round.
+  // A hand-written body can never be verified against the order: it is set
+  // aside and the read is derived from the evidence, as for a bare save.
   await assert.rejects(withPublicReadOrder(order,()=>save({session_id:session.id,platform,capability,
     strategy:{strategy:'page-script',baseUrl:origin,endpoint:'/calendar/',notes:{params:{month:{kind:'text',example:'2027-01'}}},
       prerequisites:[{kind:'js-eval',url:origin+'/calendar/?month={{month}}',expression}]}})),
-    /invalid_strategy: an ordered browser read is not saved from a hand-written body\..* Evidence so far: No captured page carries example 2/);
+    /invalid_strategy: The hand-written strategy body was set aside: .*only platform, capability and session_id\. .*evidence_incomplete — No captured page carries example 2/s);
+  // A fetch body without public_read still needs public_read.
+  await assert.rejects(withPublicReadOrder(order,()=>save({session_id:session.id,platform,capability,
+    strategy:{strategy:'fetch',baseUrl:origin,endpoint:'/calendar/?month={{month}}',method:'GET'}})),
+    /public_read fields are required/);
+  // A placeholder the examples do not fill is named, with what to do about it.
+  await assert.rejects(withPublicReadOrder(order,()=>save({session_id:session.id,platform,capability,
+    public_read:{description:'Read the month heading.',fields:{title:'/title'}},
+    strategy:{strategy:'fetch',baseUrl:origin,endpoint:'/calendar/?month={{month}}&variables={{variables}}',method:'GET',
+      notes:{params:{month:{kind:'text',example:'2027-01'},variables:{kind:'text',example:'{}'}}}}})),
+    /public_read needs an anonymous session, a safe read and complete example inputs; the example inputs do not fill \{\{variables\}\}\. .*write values that never change as literals/);
 
   captured.push({...doc(urls[1],1),documentCredentialHeaders:'present'});
   evidence = await report();
