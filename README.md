@@ -205,7 +205,7 @@ jobs:
   fetch:
     runs-on: ubuntu-latest
     steps:
-      - uses: klura-ai/klura@main
+      - uses: klura-ai/klura@v0.7.17
         with:
           tool: open-meteo.get_forecast
           input: '{"latitude":59.33,"longitude":18.07}'
