@@ -44,5 +44,9 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
+      # The deploy step looks the upload up by name. Straight after the upload
+      # GitHub does not always list it yet, and the deploy then fails.
+      - name: Give GitHub time to list the uploaded site
+        run: sleep 20
       - id: deployment
         uses: actions/deploy-pages@v4
