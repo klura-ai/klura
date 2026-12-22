@@ -75,8 +75,12 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
-    "cheerio": "^1.2.0",
+    "css-select": "^7.0.0",
     "css-what": "^8.1.0",
+    "domhandler": "^6.0.1",
+    "domutils": "^4.1.2",
+    "parse5": "^8.1.1",
+    "parse5-htmlparser2-tree-adapter": "^8.0.2",
     "playwright": "^1.50.0",
     "ws": "^8.20.0",
     "zod": "^4.3.6"
@@ -85,18 +89,14 @@
     "@eslint/js": "^10.0.1",
     "@types/node": "^25.5.2",
     "@types/ws": "^8.18.1",
+    "cheerio": "^1.2.0",
     "eslint": "^10.2.0",
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-sonarjs": "^4.0.3",
     "husky": "^9.1.7",
     "lint-staged": "^16.4.0",
     "prettier": "^3.8.1",
-    "semver": "^7.8.6",
     "typescript": "^6.0.2",
     "typescript-eslint": "^8.58.0"
-  },
-  "overrides": {
-    "parse5": "8.1.1",
-    "css-what": "$css-what"
   }
 }
