@@ -22,6 +22,7 @@
 
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const root = path.resolve(__dirname, '..');
@@ -70,13 +71,34 @@ run('npm', ['test']);
 run('npm', ['run', 'build']);
 
 const original = fs.readFileSync(manifestPath, 'utf8');
+let tarball;
 try {
   const manifest = JSON.parse(original);
   manifest.bundleDependencies = BUNDLED;
   delete manifest.overrides;
   fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  // The build digest covers package.json, and the MCP server refuses to start
+  // when the installed files do not match it. So it is written again for the
+  // manifest that is packed, not the one the build above saw.
+  run('node', ['scripts/write-build-info.js']);
   // The build above is the one being packed; `prepack` would only repeat it.
   run('npm', ['pack', '--ignore-scripts', '--pack-destination', destination]);
+  tarball = path.join(destination, `klura-runtime-${manifest.version}.tgz`);
 } finally {
   fs.writeFileSync(manifestPath, original);
+  run('node', ['scripts/write-build-info.js']);
 }
+
+// Check the tarball itself, the way an installed copy checks itself at start.
+const unpacked = fs.mkdtempSync(path.join(os.tmpdir(), 'klura-pack-'));
+try {
+  execFileSync('tar', ['-xzf', tarball, '-C', unpacked]);
+  const packed = path.join(unpacked, 'package');
+  if (JSON.parse(fs.readFileSync(path.join(packed, 'package.json'), 'utf8')).overrides) {
+    throw new Error('the packed manifest still has overrides, which npm 10 cannot install');
+  }
+  require(path.join(packed, 'scripts', 'write-build-info.js')).assertRuntimeBuildFresh(packed);
+} finally {
+  fs.rmSync(unpacked, { recursive: true, force: true });
+}
+process.stdout.write(`Checked ${tarball}\n`);
