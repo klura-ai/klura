@@ -383,7 +383,31 @@
         cursor: pointer;
         color: var(--ink);
         font-weight: 600;
-        list-style-position: outside;
+        list-style: none;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .tool summary::-webkit-details-marker {
+        display: none;
+      }
+      .tool summary::before {
+        content: '';
+        width: 6px;
+        height: 6px;
+        border-right: 2px solid var(--soft);
+        border-bottom: 2px solid var(--soft);
+        transform: rotate(-45deg);
+        transition: transform 0.15s ease;
+        flex: none;
+      }
+      .tool details[open] summary::before {
+        transform: rotate(45deg);
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .tool summary::before {
+          transition: none;
+        }
       }
       .tool dl {
         margin: 8px 0 0;
@@ -412,12 +436,14 @@
         border-radius: 8px;
       }
       .tool .cmd code {
-        font-size: 13.5px;
-        padding: 9px 12px;
+        font-size: 12.5px;
+        padding: 10px 10px;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
       .tool .cmd button.copy {
-        min-width: 64px;
-        padding: 0 12px;
+        min-width: 56px;
+        padding: 0 10px;
       }
       .empty {
         color: var(--soft);
