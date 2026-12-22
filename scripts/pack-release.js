@@ -12,6 +12,11 @@
 // beside it, `npm install` in this checkout runs out of memory (npm 11). So it
 // is added for the length of `npm pack` and taken out again.
 //
+// `overrides` is taken out of the packed manifest for the same length of time.
+// It has done its work once the patched copies are bundled, and npm 10, which
+// ships with Node 22, fails an install of a package that bundles dependencies
+// and overrides one by reference: "Unable to resolve reference $css-what".
+//
 //   npm run pack:release [-- <output directory>]
 //   npm publish <the tarball it prints>
 
@@ -68,6 +73,7 @@ const original = fs.readFileSync(manifestPath, 'utf8');
 try {
   const manifest = JSON.parse(original);
   manifest.bundleDependencies = BUNDLED;
+  delete manifest.overrides;
   fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
   // The build above is the one being packed; `prepack` would only repeat it.
   run('npm', ['pack', '--ignore-scripts', '--pack-destination', destination]);
