@@ -164,6 +164,32 @@ These hosts share the same MCP config shape. Drop the snippet into the host's MC
 }
 ```
 
+### Docker
+
+For a server or a CI job there is an image with klura and the browser its tools need:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/klura-ai/klura/main/docker/seccomp-chromium.json
+
+docker run --rm \
+  --security-opt seccomp=seccomp-chromium.json \
+  -v klura-data:/data \
+  ghcr.io/klura-ai/klura install arxiv
+
+docker run --rm \
+  --security-opt seccomp=seccomp-chromium.json \
+  -v klura-data:/data \
+  ghcr.io/klura-ai/klura call arxiv.search_papers \
+  --input '{"query":"dark matter","page":1,"page_size":5}'
+```
+
+- The `klura-data` volume keeps installed tools and run results between containers.
+- `seccomp-chromium.json` is Docker's default profile plus user namespaces. Chromium builds its sandbox from them, and klura does not start a browser without its sandbox. Tools that make plain HTTP requests run without the profile.
+- Sites block datacenter addresses more often than home connections, so a tool that works on your machine can fail from a server.
+- Tools that sign in are meant for your own machine. Do not put a signed-in session on a shared server.
+
+On a Linux machine without Docker, install the browser once after `npm install`: `npx playwright install --with-deps chromium`. Run klura as an ordinary user there: Chromium's sandbox refuses to start as root.
+
 ### From a local checkout (development)
 
 If you're working on klura itself, link the local build into your global path so MCP hosts and the `klura` CLI both see your changes:
