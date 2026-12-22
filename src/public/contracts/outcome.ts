@@ -10,7 +10,7 @@ import {
   type StableContractIdV1,
 } from './common';
 import { canonicalJson, type JsonValueV1 } from './json';
-import { parseJsonSchema, validateJsonSchema, type JsonSchemaV1 } from './json-schema';
+import { conformToJsonSchema, parseJsonSchema, type JsonSchemaV1 } from './json-schema';
 import {
   evaluateValueExpression,
   parseValueExpression,
@@ -335,7 +335,8 @@ export function evaluateOutcomeContracts(
   if (!selected) return { kind: 'unclassified_response', reason: 'no case matched' };
   const caseLabel = `case ${selected.case.case_id} (outcome ${selected.outcome.outcome_id})`;
   try {
-    const data = projectOutcome(selected.case.projection, response);
+    const projected = projectOutcome(selected.case.projection, response);
+    let data = projected;
     if (selected.outcome.output_schema === null) {
       if (data !== null || selected.case.assertions.length > 0) {
         return {
@@ -350,7 +351,8 @@ export function evaluateOutcomeContracts(
           reason: `${caseLabel} projected nothing (projection ${selected.case.projection.kind}) but its outcome declares an output_schema`,
         };
       }
-      validateJsonSchema(data, selected.outcome.output_schema, 'outcome.data');
+      // Fields the package never signed for are left out, not treated as a fault.
+      data = conformToJsonSchema(projected, selected.outcome.output_schema, 'outcome.data');
       for (const assertion of selected.case.assertions) {
         const inputValue =
           assertion.kind === 'input_output_equal'

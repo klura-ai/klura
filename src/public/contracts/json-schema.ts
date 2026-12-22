@@ -62,6 +62,45 @@ export function validateJsonSchema(
   return value;
 }
 
+/**
+ * The value a caller receives for a signed schema: every declared field,
+ * checked, and nothing the schema does not name.
+ *
+ * A schema is derived from the responses seen when a capability was reviewed.
+ * A site that later adds a field has not broken the capability, and the new
+ * field was never part of what the package signed for, so it is left out
+ * rather than failing the call. Only a closed object (`additionalProperties:
+ * false`) drops keys; everything declared is validated exactly as
+ * `validateJsonSchema` does, including required keys and types.
+ */
+export function conformToJsonSchema(
+  value: unknown,
+  schema: JsonSchemaV1,
+  field = 'value',
+): JsonValueV1 {
+  assertJsonValue(value, field, JSON_SCHEMA_LIMITS_V1.maximumDepth);
+  const conformed = dropUndeclared(value, schema);
+  validateAgainstSchema(conformed, schema, field);
+  return conformed;
+}
+
+// eslint-disable-next-line sonarjs/function-return-type -- It returns one JSON value union.
+function dropUndeclared(value: JsonValueV1, schema: JsonSchemaV1): JsonValueV1 {
+  if (schema.type === 'array' && Array.isArray(value)) {
+    return value.map((entry) => dropUndeclared(entry, schema.items));
+  }
+  if (schema.type !== 'object' || value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value;
+  const kept: Record<string, JsonValueV1> = {};
+  for (const [name, entry] of Object.entries(value)) {
+    const declared = Object.hasOwn(schema.properties, name) ? schema.properties[name] : undefined;
+    if (declared) kept[name] = dropUndeclared(entry, declared);
+    else if (schema.additionalProperties !== false)
+      kept[name] = dropUndeclared(entry, schema.additionalProperties);
+  }
+  return kept;
+}
+
 function parseSchema(
   value: unknown,
   field: string,
