@@ -1,0 +1,50 @@
+name: klura
+description: Call a klura web data tool and save what it returns to a file.
+branding:
+  icon: download
+  color: purple
+
+inputs:
+  tool:
+    description: The capability to call, as package.capability, for example open-meteo.get_forecast.
+    required: true
+  input:
+    description: The capability's input as JSON.
+    required: false
+    default: '{}'
+  output:
+    description: File to write the returned data to, as JSON.
+    required: false
+    default: klura-result.json
+  version:
+    description: Version of @klura/runtime to use.
+    required: false
+    default: latest
+
+outputs:
+  file:
+    description: Path of the file the data was written to.
+    value: ${{ steps.call.outputs.file }}
+  case:
+    description: Which of the capability's outcomes was returned, for example search_papers_ok.
+    value: ${{ steps.call.outputs.case }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+    - name: Install klura
+      shell: bash
+      env:
+        KLURA_VERSION: ${{ inputs.version }}
+      run: npm install --global "@klura/runtime@${KLURA_VERSION}"
+    - id: call
+      name: Call the tool
+      shell: bash
+      env:
+        KLURA_TOOL: ${{ inputs.tool }}
+        KLURA_INPUT: ${{ inputs.input }}
+        KLURA_OUTPUT: ${{ inputs.output }}
+      run: node "${GITHUB_ACTION_PATH}/scripts/github-action-call.js"

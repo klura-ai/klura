@@ -190,6 +190,34 @@ docker run --rm \
 
 On a Linux machine without Docker, install the browser once after `npm install`: `npx playwright install --with-deps chromium`. Run klura as an ordinary user there: Chromium's sandbox refuses to start as root.
 
+### GitHub Actions
+
+To fetch something on a schedule without a machine of your own, call a tool from a workflow. This one saves the forecast for Stockholm every morning:
+
+```yaml
+name: Forecast
+on:
+  schedule:
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: klura-ai/klura@main
+        with:
+          tool: open-meteo.get_forecast
+          input: '{"latitude":59.33,"longitude":18.07}'
+          output: forecast.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forecast
+          path: forecast.json
+```
+
+The step installs klura and the tool's package, calls the capability and writes the returned data to the file. It fails, with the tool's own reason, when the tool does not return a result. GitHub's Ubuntu runners have Chrome, so tools that use a browser work there too; the note above about datacenter addresses applies.
+
 ### From a local checkout (development)
 
 If you're working on klura itself, link the local build into your global path so MCP hosts and the `klura` CLI both see your changes:

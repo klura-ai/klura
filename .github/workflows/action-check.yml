@@ -1,0 +1,43 @@
+name: Check the GitHub Action
+
+# Runs the action in action.yml the way a user's workflow would, against the
+# public registry and a live site.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'action.yml'
+      - 'scripts/github-action-call.js'
+      - '.github/workflows/action-check.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  call:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - id: plain
+        uses: ./
+        with:
+          tool: open-meteo.get_forecast
+          input: '{"latitude":59.33,"longitude":18.07}'
+          output: out/forecast.json
+      - id: browser
+        uses: ./
+        with:
+          tool: arxiv.search_papers
+          input: '{"query":"dark matter","page":1,"page_size":3}'
+          output: out/papers.json
+      - name: Both files hold data
+        env:
+          PLAIN_CASE: ${{ steps.plain.outputs.case }}
+          BROWSER_CASE: ${{ steps.browser.outputs.case }}
+        run: |
+          test "$PLAIN_CASE" = get_forecast_ok
+          test "$BROWSER_CASE" = search_papers_ok
+          node -e 'for (const f of ["out/forecast.json", "out/papers.json"]) JSON.parse(require("fs").readFileSync(f, "utf8"))'
