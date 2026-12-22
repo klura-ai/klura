@@ -14,7 +14,6 @@
   <a href="https://www.npmjs.com/package/@klura/runtime"><img alt="npm downloads" src="https://img.shields.io/npm/dm/@klura/runtime?style=flat-square&logo=npm&color=cb3837"></a>
   <a href="https://nodejs.org/"><img alt="Node.js" src="https://img.shields.io/node/v/@klura/runtime?style=flat-square&logo=node.js&logoColor=white&color=339933"></a>
   <a href="https://www.typescriptlang.org/"><img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-strict-3178c6?style=flat-square&logo=typescript&logoColor=white"></a>
-  <a href="https://discord.gg/YJQ2zZYJ"><img alt="Discord" src="https://img.shields.io/discord/1496415213765791774?color=5865F2&label=Discord&logo=discord&logoColor=white&style=flat-square"></a>
   <a href="LICENSE"><img alt="License: BUSL-1.1" src="https://img.shields.io/badge/license-BUSL--1.1-blue?style=flat-square"></a>
 </p>
 
@@ -85,14 +84,29 @@ search → inspect → install → call once, or run a bounded scrape
 ```bash
 npm install -g @klura/runtime
 
-klura search products
+klura search weather
+klura show open-meteo.search_locations
+klura install open-meteo
+klura call open-meteo.search_locations --input '{"name":"Kiruna"}'
+```
+
+Needs Node.js 20 or newer. The whole catalog is listed at [klura.ai](https://klura.ai/#tools).
+
+The general shape:
+
+```bash
+klura search [query]
 klura show <package[.capability]>
 klura install <package[@version]>
 klura call <package.capability> --input '{"...":"..."}'
 klura run <package.capability> --input '{"...":"..."}' --output results.ndjson
 ```
 
+In a terminal, results are laid out for reading. Add `--json`, or pipe the output, and every command prints one JSON value instead, so `klura call ... | jq .result.data` works without a flag.
+
 `call` returns one typed, verified read result. `run` writes a bounded local collection and can be detached, inspected, cancelled, or explicitly resumed under the exact installed package digest. `klura factory --help` is the separate advanced authoring surface; it is never entered automatically when a catalog search has no match.
+
+Calls go through a background process that klura starts on demand and that keeps browser sessions warm. `klura daemon status` shows it and `klura daemon stop` ends it.
 
 ### MCP hosts
 
@@ -155,13 +169,12 @@ These hosts share the same MCP config shape. Drop the snippet into the host's MC
 If you're working on klura itself, link the local build into your global path so MCP hosts and the `klura` CLI both see your changes:
 
 ```bash
-cd runtime
 npm install
 npm run build
 npm link
 ```
 
-After every code change, re-run `npm run build` and restart the daemon: `klura restart-runtime --force` (or `pkill -f 'klura.*daemon'`).
+After every code change, re-run `npm run build` and stop the background process with `klura daemon stop`. The next call starts it again from the new build.
 
 ### Advanced: author or maintain a tool
 
@@ -672,7 +685,6 @@ Start here:
 Klura is new and moving fast. If the idea resonates:
 
 - ⭐ **Star the repo** to follow along.
-- 💬 **Join the [Discord](https://discord.gg/YJQ2zZYJ)** — discovery walkthroughs, what's breaking, what's next.
 - 🐛 **Open an issue** naming a site you wish your agent could just _use_. Real workflows drive what gets built.
 - 🔧 **Contribute** a driver, transport, prerequisite method, or validation improvement — see [Contributing](#contributing).
 
