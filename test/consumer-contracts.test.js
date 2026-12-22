@@ -5846,6 +5846,20 @@ test('consumer daemon routes validate their closed inputs and preserve request c
   let resumeSignal;
   const operationHome = mkdtempSync(path.join(os.tmpdir(), 'klura-route-operations-'));
   t.after(() => rmSync(operationHome, { recursive: true, force: true }));
+  // Search below asks the default registry. Whether the real one is reachable,
+  // or already cached in this machine's own home, is not this test's business:
+  // the network is held closed and the home is an empty one.
+  const originalFetch = globalThis.fetch;
+  const originalHome = process.env.KLURA_HOME;
+  globalThis.fetch = async () => {
+    throw new TypeError('fetch failed');
+  };
+  process.env.KLURA_HOME = operationHome;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    if (originalHome === undefined) delete process.env.KLURA_HOME;
+    else process.env.KLURA_HOME = originalHome;
+  });
   const routes = new ConsumerDaemonRoutesV1(
     {
       call: async (input) => {
