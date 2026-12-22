@@ -70,6 +70,35 @@ function warnChromiumFallback(cause: Error): void {
 }
 
 /**
+ * Says what to do about a browser that did not start. Playwright answers with
+ * a boxed banner and a call log; the three causes a new machine meets each
+ * have one fix, so that is what the caller is told. Anything else keeps
+ * Playwright's first line.
+ */
+export function explainBrowserLaunchFailure(message: string): string {
+  if (/sandbox/i.test(message)) {
+    return (
+      "Chromium's sandbox could not start, and klura does not run a browser without it. " +
+      'Run klura as an ordinary user, not root. In Docker, also pass ' +
+      '`--security-opt seccomp=seccomp-chromium.json` (see Docker in the README).'
+    );
+  }
+  if (/Executable doesn't exist/i.test(message)) {
+    return (
+      'no browser is installed. Install Google Chrome, or run ' +
+      '`npx playwright install --with-deps chromium`.'
+    );
+  }
+  if (/missing dependencies|error while loading shared libraries/i.test(message)) {
+    return (
+      'the browser is installed but system libraries it needs are missing. ' +
+      'Run `npx playwright install-deps chromium`.'
+    );
+  }
+  return message.split('\n')[0] ?? message;
+}
+
+/**
  * Launches the public browser: the installed Google Chrome when present, since
  * its transport fingerprint and rendering are those of an ordinary browser and
  * sites serve it their full page, and Playwright's bundled Chromium otherwise.
@@ -107,7 +136,7 @@ export async function launchPublicBrowser(
   } catch (error) {
     throw new PublicHttpExecutionError(
       'browser_unavailable',
-      `public browser launch failed: ${asError(error).message}`,
+      `public browser launch failed: ${explainBrowserLaunchFailure(asError(error).message)}`,
     );
   }
 }
