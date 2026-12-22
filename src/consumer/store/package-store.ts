@@ -73,10 +73,22 @@ export interface PackageStorePathsV1 {
   installed: string;
 }
 
+/** How long an install or remove waits for another one to finish. */
+const ACTIVATION_LOCK_WAIT_MS_V1 = 10_000;
+
+/** The activation lock is held right now; distinct from a failure inside it. */
+class ActivationLockBusy extends Error {}
+
+function sleepSync(milliseconds: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+}
+
 export class PackageStoreV1 {
   readonly paths: PackageStorePathsV1;
+  private readonly activationLockWaitMs: number;
 
-  constructor(home = defaultConsumerHome()) {
+  constructor(home = defaultConsumerHome(), options: { activation_lock_wait_ms?: number } = {}) {
+    this.activationLockWaitMs = options.activation_lock_wait_ms ?? ACTIVATION_LOCK_WAIT_MS_V1;
     this.paths = {
       home,
       packages: path.join(home, 'packages'),
@@ -262,12 +274,31 @@ export class PackageStoreV1 {
     return path.join(this.paths.packages, digest, 'package.json');
   }
 
+  /**
+   * Two installs started side by side both reach this lock, and the work under
+   * it is one read and one write of installed.json. The second waits its turn
+   * instead of failing: only a lock that stays held is an error.
+   */
   private withActivationLock<Value>(operation: () => Value): Value {
     const lockPath = path.join(this.paths.home, 'activation.lock');
-    return withOwnerFileLock(lockPath, operation, {
-      onLocked: () =>
-        new PublicContractError('activation_lock', 'is held by another local install or remove'),
-    });
+    const deadline = Date.now() + this.activationLockWaitMs;
+    for (let delay = 10; ; delay = Math.min(delay * 2, 200)) {
+      try {
+        return withOwnerFileLock(lockPath, operation, {
+          onLocked: () => new ActivationLockBusy(),
+        });
+      } catch (error) {
+        if (!(error instanceof ActivationLockBusy)) throw error;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new PublicContractError(
+            'activation_lock',
+            'is held by another local install or remove',
+          );
+        }
+        sleepSync(Math.min(remaining, delay));
+      }
+    }
   }
 }
 

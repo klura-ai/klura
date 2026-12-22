@@ -5758,7 +5758,7 @@ test('package store serializes installed-pointer changes through a fail-closed a
   try {
     const { value, bytes } = publicPackageBytes();
     const packageDigest = sha256Digest(bytes);
-    const store = new PackageStoreV1(home);
+    const store = new PackageStoreV1(home, { activation_lock_wait_ms: 60 });
     store.putVerifiedPackage({
       package_id: 'ikea',
       version: '1.0.0',
@@ -7025,6 +7025,57 @@ test('consumer call service binds a result to the installed immutable artifact',
     assert.equal(schedulers.length, 2);
     assert.equal(schedulers[0], schedulers[1]);
   } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('an install waits for another process holding the activation lock instead of failing', async () => {
+  const { spawn } = await import('node:child_process');
+  const home = mkdtempSync(path.join(os.tmpdir(), 'klura-consumer-store-'));
+  const lockModule = fileURLToPath(new URL('../dist/utils/owner-file-lock.js', import.meta.url));
+  const holder = spawn(
+    process.execPath,
+    [
+      '-e',
+      `const lock = require(${JSON.stringify(lockModule)});
+       const handle = lock.tryAcquireOwnerFileLock(process.argv[1]);
+       if (!handle) process.exit(2);
+       process.stdout.write('held\\n');
+       setTimeout(() => lock.releaseOwnerFileLock(handle), 400);`,
+      path.join(home, 'activation.lock'),
+    ],
+    { stdio: ['ignore', 'pipe', 'inherit'] },
+  );
+  try {
+    await new Promise((resolve, reject) => {
+      holder.stdout.once('data', resolve);
+      holder.once('exit', (code) => reject(new Error(`lock holder exited early with ${code}`)));
+    });
+    const { value, bytes } = publicPackageBytes();
+    const packageDigest = sha256Digest(bytes);
+    const store = new PackageStoreV1(home);
+    store.putVerifiedPackage({
+      package_id: 'ikea',
+      version: '1.0.0',
+      package_digest: packageDigest,
+      manifest_digest: value.manifest_digest,
+      package_bytes: bytes.byteLength,
+      bytes,
+    });
+    const started = Date.now();
+    store.activate({
+      package_id: 'ikea',
+      version: '1.0.0',
+      package_digest: packageDigest,
+      manifest_digest: value.manifest_digest,
+      provenance: { kind: 'registry', source_index_digest: 'c'.repeat(64) },
+      runtime_range: { minimum_inclusive: '0.6.0', maximum_exclusive: '1.0.0' },
+      installed_at: '2026-07-27T12:00:00Z',
+    });
+    assert.ok(Date.now() - started >= 150, 'the install waited for the lock to be released');
+    assert.equal(store.getInstalled('ikea').version, '1.0.0');
+  } finally {
+    holder.kill();
     rmSync(home, { recursive: true, force: true });
   }
 });
