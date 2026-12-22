@@ -20,7 +20,9 @@ export type InferredSchemaV1 =
       type: 'object';
       properties: Record<string, InferredSchemaV1>;
       required: string[];
-      additionalProperties: false;
+      /** `false` for a record; a value schema for a map keyed by data. */
+      additionalProperties: false | InferredSchemaV1;
+      maxProperties?: number;
       nullable?: true;
     };
 
@@ -212,9 +214,19 @@ export function inferOutcomeSchemaFromExamples(values: readonly unknown[]): Infe
  *
  * What identifies the answer stays strict: the top-level shape, every object
  * and row list that holds the result, a field named as an identifier or a
- * record address (`isIdentityKey`), a field whose value repeats a caller input
- * in every example, and every field an assertion reads (`pinned`, JSON
- * pointers into the result).
+ * record address (`isIdentityKey`) on the record itself or on its rows, a
+ * field whose value repeats a caller input in every example, and every field
+ * an assertion reads (`pinned`, JSON pointers into the result). Once an object
+ * carries an identifier of its own, identifiers further down (an author on a
+ * work, a licence on a project) name something the record mentions rather
+ * than the record, and are descriptive like their neighbours.
+ *
+ * Two things the sample cannot type are not signed at all. A field that was
+ * null in every example has no known type: declaring it `null` would promise
+ * the site never fills it in, so it is left out and the consumer drops it. An
+ * object keyed by data rather than by field names (a dependency list keyed by
+ * package name, table cells keyed by column) is signed as a map of its value
+ * type, because the keys of the next response are not the keys of this one.
  */
 export function inferPublishedOutcomeSchema(
   examples: ReadonlyArray<{ input: unknown; data: unknown }>,
@@ -226,7 +238,7 @@ export function inferPublishedOutcomeSchema(
     values: [example.data],
     echoes: echoedValues(example.input),
   }));
-  return relaxDescriptiveLeaves(schema, samples, '', pinnedPaths);
+  return relaxDescriptiveLeaves(schema, samples, '', pinnedPaths, true);
 }
 
 type ObservedSamples = Array<{ values: unknown[]; echoes: Set<string> }>;
@@ -272,11 +284,61 @@ function echoesInput(samples: ObservedSamples): boolean {
   return seen;
 }
 
+/** The most entries a map keyed by data may carry. */
+const MAX_MAP_ENTRIES_V1 = 1000;
+
+/** Fewest same-shaped entries that read as a map rather than a few fields. */
+const MIN_MAP_RECORDS_V1 = 3;
+
+/**
+ * The value schema of an object keyed by data, or null for a record.
+ *
+ * One example cannot prove an object is a map, so only two unmistakable cases
+ * are taken. Scalars: at least one key that no field would be named
+ * (`ext-json`, `@types/node`, `2024-01`), and every value one scalar type.
+ * Records: three or more entries, every one an object with the same fields.
+ */
+function mapValueSchema(
+  schema: Extract<InferredSchemaV1, { type: 'object' }>,
+  pinned: Set<string>,
+  path: string,
+): InferredSchemaV1 | null {
+  const entries = Object.values(schema.properties);
+  const [first] = entries;
+  if (
+    first?.type === 'object' &&
+    entries.length >= MIN_MAP_RECORDS_V1 &&
+    entries.every(
+      (entry) =>
+        entry.type === 'object' &&
+        Object.keys(entry.properties).join('\n') === Object.keys(first.properties).join('\n'),
+    )
+  ) {
+    try {
+      const merged = entries.reduce<InferredSchemaV1 | undefined>(mergeOutcomeSchemas, undefined);
+      return merged ? relaxDescriptiveLeaves(merged, [], path + '/*', pinned, false) : null;
+    } catch (error) {
+      if (error instanceof OutcomeShapeError) return null;
+      throw error;
+    }
+  }
+  if (!Object.keys(schema.properties).some((key) => !/^[A-Za-z_]\w*$/.test(key))) return null;
+  let value: InferredSchemaV1 | undefined;
+  for (const property of entries) {
+    if (property.type === 'null') continue;
+    if (!isScalarSchema(property)) return null;
+    if (value && value.type !== property.type) return null;
+    value = { type: property.type as 'boolean' | 'number' | 'string', nullable: true };
+  }
+  return value ?? null;
+}
+
 function relaxDescriptiveLeaves(
   schema: InferredSchemaV1,
   samples: ObservedSamples,
   path: string,
   pinned: Set<string>,
+  identifies: boolean,
 ): InferredSchemaV1 {
   if (schema.type === 'array') {
     if (!schema.items) return schema;
@@ -286,11 +348,21 @@ function relaxDescriptiveLeaves(
       ),
       echoes,
     }));
-    return { ...schema, items: relaxDescriptiveLeaves(schema.items, items, path + '/*', pinned) };
+    return {
+      ...schema,
+      items: relaxDescriptiveLeaves(schema.items, items, path + '/*', pinned, identifies),
+    };
   }
   if (schema.type !== 'object') return schema;
   const properties: Record<string, InferredSchemaV1> = {};
   const relaxed = new Set<string>();
+  // An object with an identifier of its own is the record; what it holds
+  // below describes it.
+  const below =
+    identifies &&
+    !Object.entries(schema.properties).some(
+      ([key, property]) => isIdentityKey(key) && isScalarSchema(property),
+    );
   for (const [key, property] of Object.entries(schema.properties)) {
     const childPath = path + '/' + (/^(?:0|[1-9]\d*)$/.test(key) ? '*' : key);
     const child = samples.map(({ values, echoes }) => ({
@@ -304,12 +376,26 @@ function relaxDescriptiveLeaves(
       ),
       echoes,
     }));
-    const strict = isIdentityKey(key) || pinned.has(childPath) || echoesInput(child);
+    if (property.type === 'null' && !pinned.has(childPath)) continue;
+    const strict =
+      (isIdentityKey(key) && identifies) || pinned.has(childPath) || echoesInput(child);
+    const mapValue =
+      !strict && property.type === 'object' ? mapValueSchema(property, pinned, childPath) : null;
     if (!strict && isDescriptiveLeaf(property)) {
       properties[key] = { ...property, nullable: true };
       relaxed.add(key);
+    } else if (mapValue) {
+      properties[key] = {
+        type: 'object',
+        properties: {},
+        required: [],
+        additionalProperties: mapValue,
+        maxProperties: MAX_MAP_ENTRIES_V1,
+        nullable: true,
+      };
+      relaxed.add(key);
     } else {
-      properties[key] = relaxDescriptiveLeaves(property, child, childPath, pinned);
+      properties[key] = relaxDescriptiveLeaves(property, child, childPath, pinned, below);
     }
   }
   return {

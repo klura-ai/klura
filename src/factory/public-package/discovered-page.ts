@@ -32,7 +32,7 @@ import { validateStrategyShape } from '../../strategies/validate/shape';
 import type { PublicReadOrder } from '../../working-dir/public-read-order';
 import { discoveredReadReview, namedPublicReadExamples } from './discovered-read';
 import { inputSchemaFromParams } from './package-readiness';
-import { isHollowRecord } from './outcome-shape';
+import { isHollowRecord, type InferredSchemaV1 } from './outcome-shape';
 
 function reject(reason: string): never {
   throw Error('invalid_strategy: observed_page_url ' + reason);
@@ -437,6 +437,22 @@ export function discoverObservedPage(
       replay: 'safe_read',
     },
   });
+  // The page program may only insist on what the signed result requires: a
+  // descriptive field the schema lets a later page leave out must not fail the
+  // read one step earlier.
+  const reviewed = draft.review.capabilities[order.capability] as
+    | { contract?: { outcomes?: Array<{ output_schema?: InferredSchemaV1 }> } }
+    | undefined;
+  const signed = reviewed?.contract?.outcomes?.[0]?.output_schema;
+  const [reader] = strategy.prerequisites as Array<{
+    return_shape: { kind: string; required_keys: string[] };
+  }>;
+  if (reader && signed?.type === 'object') {
+    reader.return_shape.required_keys = namesOfFields.filter((name) =>
+      signed.required.includes(name),
+    );
+    validateStrategyShape(strategy);
+  }
   return { strategy, draft };
 }
 
