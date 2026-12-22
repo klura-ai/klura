@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { BrowserDriver } from '../drivers/interface';
 import type { Session } from '../drivers/types/session';
 import type { PublicReadOrder } from '../working-dir/public-read-order';
-import { load } from 'cheerio';
+import { load } from '../html/document-query';
 import {
   containsCredential,
   isSecretLeafKey,

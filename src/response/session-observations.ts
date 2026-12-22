@@ -24,7 +24,7 @@ import type { LookupCandidate } from './lookup-classifier';
 import type { InterceptedRequest } from '../drivers/types/network';
 import type { PerformActionRecord } from '../drivers/types/session';
 import { correlateUiAction, type UiSource } from './action-correlator';
-import { load } from 'cheerio';
+import { load } from '../html/document-query';
 import type { AnyNode, Element } from 'domhandler';
 import { captureBodyWasClipped } from './captured-body';
 import type { PublicReadOrder } from '../working-dir/public-read-order';

@@ -18,7 +18,7 @@ import fs from 'fs';
 import net from 'net';
 import path from 'path';
 import { spawn, type ChildProcess } from 'child_process';
-import * as cheerio from 'cheerio';
+import { load } from '../html/document-query';
 import type { ConnectConfig } from '../config/handler';
 import { getKluraHome } from '../paths';
 import { BrowserDriver, Capability, PageOpts } from './interface';
@@ -3332,7 +3332,7 @@ export class PlaywrightDriver extends BrowserDriver {
     // from the fetched HTML and to avoid clobbering the session's current page
     // via setContent. Cheerio is inert: no script execution, no network, no DOM
     // mutation.
-    const $ = cheerio.load(html);
+    const $ = load(html);
 
     // Tag → role table. Matches trimA11yTree's landmark sets so Pass D
     // recognizes banner/navigation/main/form/dialog/contentinfo/etc. Everything

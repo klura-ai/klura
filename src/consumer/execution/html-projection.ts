@@ -1,6 +1,5 @@
-import * as cheerio from 'cheerio';
-import type { Cheerio, CheerioAPI } from 'cheerio';
-import type { Element } from 'domhandler';
+import { load } from '../../html/document-query';
+import type { DocumentQuery, Selection } from '../../html/document-query';
 import type {
   HtmlExtractLeafV1,
   HtmlExtractSpecV1,
@@ -9,7 +8,7 @@ import type {
 import type { JsonValueV1 } from '../../public/contracts/json';
 import { readHtmlLeafValue } from '../../response/html-leaf-value';
 
-type Scope = Cheerio<Element> | ReturnType<CheerioAPI['root']>;
+type Scope = Selection | ReturnType<DocumentQuery['root']>;
 
 /** Applies a declared HTML projection to a document. The shape of every value
  *  is fixed by the declaration alone: a single leaf is a string (`""` when
@@ -31,7 +30,7 @@ export function projectHtmlDocument(
   html: string,
   projection: HtmlProjectionV1,
 ): { body: Record<string, JsonValueV1>; selector_exists: (selector: string) => boolean } {
-  const $ = cheerio.load(html);
+  const $ = load(html);
   const body: Record<string, JsonValueV1> = {};
   for (const [name, spec] of Object.entries(projection.extract)) {
     body[name] = extractEntry($, $.root(), spec);
@@ -48,8 +47,8 @@ export function projectHtmlDocument(
   };
 }
 
-function extractEntry($: CheerioAPI, scope: Scope, spec: HtmlExtractSpecV1): JsonValueV1 {
-  const matches = (scope as Cheerio<Element>).find(spec.selector);
+function extractEntry($: DocumentQuery, scope: Scope, spec: HtmlExtractSpecV1): JsonValueV1 {
+  const matches = (scope as Selection).find(spec.selector);
   const fields = spec.fields;
   const value: JsonValueV1 =
     fields === null
@@ -59,8 +58,8 @@ function extractEntry($: CheerioAPI, scope: Scope, spec: HtmlExtractSpecV1): Jso
 }
 
 function extractLeaf(
-  $: CheerioAPI,
-  matches: Cheerio<Element>,
+  $: DocumentQuery,
+  matches: Selection,
   attr: string | null,
   multiple: boolean,
 ): string | string[] {
@@ -73,8 +72,8 @@ function extractLeaf(
 }
 
 function extractRowGroup(
-  $: CheerioAPI,
-  matches: Cheerio<Element>,
+  $: DocumentQuery,
+  matches: Selection,
   fields: Record<string, HtmlExtractLeafV1>,
   multiple: boolean,
 ): Record<string, string> | Record<string, string>[] {
@@ -89,8 +88,8 @@ function extractRowGroup(
 }
 
 function extractRow(
-  $: CheerioAPI,
-  row: Cheerio<Element>,
+  $: DocumentQuery,
+  row: Selection,
   fields: Record<string, HtmlExtractLeafV1>,
 ): Record<string, string> {
   const out: Record<string, string> = {};

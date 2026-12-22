@@ -9,9 +9,8 @@
 // because the probe relies on emptiness detection to reject all-empty
 // extracts as auth-wall interstitials.
 
-import * as cheerio from 'cheerio';
-import type { Cheerio, CheerioAPI } from 'cheerio';
-import type { Element } from 'domhandler';
+import { load } from '../html/document-query';
+import type { DocumentQuery, Selection } from '../html/document-query';
 import { extractRawByPath } from './json-path';
 import { readHtmlLeafValue } from './html-leaf-value';
 
@@ -77,7 +76,7 @@ type HtmlExtractResult = Record<string, JsonValue>;
  *    the fields to the first match, producing a `Record<string,JsonValue>`.
  */
 export function extractFromHtml(html: string, selectors: HtmlExtractSelectors): HtmlExtractResult {
-  const $ = cheerio.load(html);
+  const $ = load(html);
   const out: HtmlExtractResult = {};
 
   for (const [name, spec] of Object.entries(selectors)) {
@@ -88,11 +87,11 @@ export function extractFromHtml(html: string, selectors: HtmlExtractSelectors): 
 }
 
 function extractEntry(
-  $: CheerioAPI,
-  scope: Cheerio<Element> | ReturnType<CheerioAPI['root']>,
+  $: DocumentQuery,
+  scope: Selection | ReturnType<DocumentQuery['root']>,
   spec: HtmlExtractSpec,
 ): JsonValue {
-  const matches = (scope as Cheerio<Element>).find(spec.selector);
+  const matches = (scope as Selection).find(spec.selector);
   let out: JsonValue;
   if (spec.json !== undefined) {
     const jsonPath = spec.json;
@@ -153,15 +152,15 @@ function readJsonPath(text: string, path: string): JsonValue {
 }
 
 function extractRowFields(
-  $: CheerioAPI,
-  row: Cheerio<Element>,
+  $: DocumentQuery,
+  row: Selection,
   fields: HtmlExtractFlatSelectors,
 ): HtmlExtractRow {
   const out: HtmlExtractRow = {};
   for (const [fieldName, fieldSpec] of Object.entries(fields)) {
     // Empty selector means "this row's own element" — read attr/text directly
     // from `row` rather than running a `.find()` that would skip self.
-    let matches: Cheerio<Element>;
+    let matches: Selection;
     if (fieldSpec.selector.length === 0) {
       matches = row;
     } else {

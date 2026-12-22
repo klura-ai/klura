@@ -7,7 +7,7 @@ import {
 // Reconstruct a list independently of the strategy that will be installed.
 // Every selected row keeps its own document address and its position.
 import { isDeepStrictEqual } from 'node:util';
-import { load } from 'cheerio';
+import { load } from '../html/document-query';
 import {
   containsCredential,
   isSecretLeafKey,

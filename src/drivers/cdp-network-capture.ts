@@ -18,7 +18,7 @@
 // view, and seeing 200 CSS/font/image requests per page swamps the interesting
 // traffic.
 
-import { load } from 'cheerio';
+import { load } from '../html/document-query';
 import { documentRequestHeaders, type DocumentRedirect } from './document-request-headers';
 import { isAppendedQueryRedirect } from '../public/contracts/appended-query';
 import type { InterceptedRequest, LoadedScript } from './types/network';

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { JsonValueV1 } from '../public/contracts/json';
-import { load } from 'cheerio';
+import { load } from '../html/document-query';
 import type { InterceptedRequest } from '../drivers/types/network';
 import type { Session } from '../drivers/types/session';
 import {
