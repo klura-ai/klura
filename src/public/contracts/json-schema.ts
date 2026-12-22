@@ -12,7 +12,24 @@ export const JSON_SCHEMA_LIMITS_V1 = {
 
 /** A typed schema may also admit `null` when `nullable` is true: a field the
  *  site sometimes leaves empty stays typed for the values it does carry. */
-export type JsonSchemaV1 =
+/**
+ * What a field says about a person, set on the field's own schema.
+ *
+ * `withheld`: the site has the value and the capability never hands it out.
+ * The runtime removes it from every result, whatever the strategy returned.
+ *
+ * `personal`: the caller receives the value, and it names or identifies a
+ * private person. Anything that stores or prints results for someone other
+ * than the caller, such as a published fixture or a log, replaces it.
+ */
+export type JsonSchemaPrivacyV1 = 'personal' | 'withheld';
+
+/** A schema node. `privacy` is present only when the source declares it, so a
+ *  schema without the keyword parses to exactly what it did before the keyword
+ *  existed, and so does every digest computed from it. */
+export type JsonSchemaV1 = JsonSchemaShapeV1 & { privacy?: JsonSchemaPrivacyV1 };
+
+type JsonSchemaShapeV1 =
   | { type: 'null'; enum: null[] | null }
   | { type: 'boolean'; nullable: boolean; enum: boolean[] | null }
   | {
@@ -69,7 +86,8 @@ export function validateJsonSchema(
  * A schema is derived from the responses seen when a capability was reviewed.
  * A site that later adds a field has not broken the capability, and the new
  * field was never part of what the package signed for, so it is left out
- * rather than failing the call. Only a closed object (`additionalProperties:
+ * rather than failing the call. A field declared `privacy: "withheld"` is left
+ * out too, whatever the strategy returned. Only a closed object (`additionalProperties:
  * false`) drops keys; everything declared is validated exactly as
  * `validateJsonSchema` does, including required keys and types.
  */
@@ -94,6 +112,7 @@ function dropUndeclared(value: JsonValueV1, schema: JsonSchemaV1): JsonValueV1 {
   const kept: Record<string, JsonValueV1> = {};
   for (const [name, entry] of Object.entries(value)) {
     const declared = Object.hasOwn(schema.properties, name) ? schema.properties[name] : undefined;
+    if (declared?.privacy === 'withheld') continue;
     if (declared) kept[name] = dropUndeclared(entry, declared);
     else if (schema.additionalProperties !== false)
       kept[name] = dropUndeclared(entry, schema.additionalProperties);
@@ -134,6 +153,23 @@ function parseSchema(
     throw new PublicContractError(`${field}.type`, 'must be a supported JSON Schema type');
   }
 
+  if (!Object.hasOwn(typeRecord, 'privacy')) return parseShape(type, value, field, state, depth);
+  const privacy = typeRecord.privacy;
+  if (privacy !== 'personal' && privacy !== 'withheld') {
+    throw new PublicContractError(`${field}.privacy`, 'must be "personal" or "withheld"');
+  }
+  const shape: Record<string, unknown> = { ...typeRecord };
+  delete shape.privacy;
+  return { ...parseShape(type, shape, field, state, depth), privacy };
+}
+
+function parseShape(
+  type: JsonSchemaShapeV1['type'],
+  value: unknown,
+  field: string,
+  state: { nodes: number },
+  depth: number,
+): JsonSchemaShapeV1 {
   switch (type) {
     case 'null':
       return parseNullSchema(value, field);
@@ -450,6 +486,9 @@ function parseRequired(
     }
     if (required.includes(name))
       throw new PublicContractError(`${field}[${index}]`, 'must not contain duplicates');
+    if (properties[name]?.privacy === 'withheld') {
+      throw new PublicContractError(`${field}[${index}]`, 'must not name a withheld property');
+    }
     required.push(name);
   }
   return required;
@@ -600,4 +639,60 @@ function validateObject(
     }
     validateAgainstSchema(entry, schema.additionalProperties, `${field}.${name}`);
   }
+}
+
+/**
+ * Where a schema says a result names a private person: one path per field
+ * declared `privacy: "personal"`. A `*` segment stands for every item of an
+ * array or every key of a map: the author of each review is `/reviews`, `*`,
+ * `author` joined by slashes.
+ */
+export function personalFieldPaths(schema: JsonSchemaV1): string[] {
+  const paths: string[] = [];
+  collectPersonalPaths(schema, '', paths);
+  return paths;
+}
+
+function collectPersonalPaths(schema: JsonSchemaV1, path: string, paths: string[]): void {
+  if (schema.privacy === 'personal') {
+    paths.push(path === '' ? '/' : path);
+    return;
+  }
+  if (schema.type === 'array') collectPersonalPaths(schema.items, `${path}/*`, paths);
+  if (schema.type !== 'object') return;
+  for (const [name, property] of Object.entries(schema.properties)) {
+    collectPersonalPaths(property, `${path}/${name}`, paths);
+  }
+  if (schema.additionalProperties !== false) {
+    collectPersonalPaths(schema.additionalProperties, `${path}/*`, paths);
+  }
+}
+
+/**
+ * A copy of a result that is safe to store or print for someone other than
+ * the caller: every value under a field declared `privacy: "personal"` is
+ * replaced by `replacement`. Null stays null, so the copy still says whether
+ * the site had a value.
+ */
+// eslint-disable-next-line sonarjs/function-return-type -- It returns one JSON value union.
+export function redactPersonal(
+  value: JsonValueV1,
+  schema: JsonSchemaV1,
+  replacement: JsonValueV1 = '[personal]',
+): JsonValueV1 {
+  if (value === null) return null;
+  if (schema.privacy === 'personal') return replacement;
+  if (schema.type === 'array' && Array.isArray(value)) {
+    return value.map((entry) => redactPersonal(entry, schema.items, replacement));
+  }
+  if (schema.type !== 'object' || typeof value !== 'object' || Array.isArray(value)) return value;
+  const copy: Record<string, JsonValueV1> = {};
+  for (const [name, entry] of Object.entries(value)) {
+    const declared = Object.hasOwn(schema.properties, name) ? schema.properties[name] : undefined;
+    if (declared) copy[name] = redactPersonal(entry, declared, replacement);
+    else if (schema.additionalProperties !== false) {
+      copy[name] = redactPersonal(entry, schema.additionalProperties, replacement);
+    } else copy[name] = entry;
+  }
+  return copy;
 }
