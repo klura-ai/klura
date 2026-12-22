@@ -1,0 +1,881 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>klura — web data tools that run on your machine</title>
+    <meta
+      name="description"
+      content="Install a maintained tool for a site, call it, and get structured data checked against a declared shape. Everything runs locally: no account, no hosted runner, no per-run fee."
+    />
+    <link rel="canonical" href="https://klura.ai/" />
+    <link rel="icon" type="image/png" href="assets/favicon.png" />
+    <meta property="og:title" content="klura — web data tools that run on your machine" />
+    <meta
+      property="og:description"
+      content="Install a maintained tool for a site, call it, and get verified structured data. Everything runs locally."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://klura.ai/" />
+    <meta property="og:image" content="https://klura.ai/assets/og.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --paper: #faf7f1;
+        --card: #fffdf9;
+        --ink: #1b1a17;
+        --soft: #5f594f;
+        --line: #e4dccd;
+        --term: #1b1a17;
+        --term-ink: #efe8db;
+        --term-dim: #9c9282;
+        --accent: #c8185f;
+        --ok: #3f7a2e;
+        --spectrum: linear-gradient(90deg, #ffa03c, #ff2d74 34%, #c01cf5 68%, #18b4ff);
+        --sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
+        --mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --paper: #141311;
+          --card: #1c1b18;
+          --ink: #f1ebe1;
+          --soft: #aaa091;
+          --line: #2e2b26;
+          --term: #0d0c0b;
+          --accent: #ff5c9d;
+          --ok: #8fc27a;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        scroll-behavior: smooth;
+        -webkit-text-size-adjust: 100%;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        html {
+          scroll-behavior: auto;
+        }
+      }
+      body {
+        margin: 0;
+        background: var(--paper);
+        color: var(--ink);
+        font: 17px/1.6 var(--sans);
+        -webkit-font-smoothing: antialiased;
+      }
+      body::before {
+        content: '';
+        display: block;
+        height: 4px;
+        background: var(--spectrum);
+      }
+      a {
+        color: inherit;
+        text-underline-offset: 3px;
+      }
+      a:hover {
+        color: var(--accent);
+      }
+      :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 3px;
+        border-radius: 4px;
+      }
+      .wrap {
+        max-width: 1120px;
+        margin: 0 auto;
+        padding: 0 24px;
+      }
+      header.site {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        padding: 22px 0;
+      }
+      header.site img {
+        display: block;
+        height: 38px;
+        width: auto;
+      }
+      .only-dark {
+        display: none !important;
+      }
+      @media (prefers-color-scheme: dark) {
+        .only-light {
+          display: none !important;
+        }
+        .only-dark {
+          display: block !important;
+        }
+      }
+      nav.site {
+        display: flex;
+        gap: 22px;
+        font-size: 15px;
+      }
+      nav.site a {
+        text-decoration: none;
+        color: var(--soft);
+      }
+      nav.site a:hover {
+        color: var(--ink);
+      }
+      @media (max-width: 620px) {
+        nav.site .wide {
+          display: none;
+        }
+      }
+
+      .hero {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+        gap: 56px;
+        align-items: center;
+        padding: 56px 0 72px;
+      }
+      @media (max-width: 940px) {
+        .hero {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 36px;
+          padding: 32px 0 56px;
+        }
+      }
+      .eyebrow {
+        font: 600 13px/1 var(--mono);
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--soft);
+        margin: 0 0 18px;
+      }
+      h1 {
+        font-size: clamp(34px, 4.6vw, 54px);
+        line-height: 1.06;
+        letter-spacing: -0.028em;
+        font-weight: 700;
+        margin: 0 0 22px;
+        text-wrap: balance;
+      }
+      .lead {
+        font-size: 19px;
+        color: var(--soft);
+        margin: 0 0 30px;
+        max-width: 34em;
+      }
+      .cmd {
+        display: flex;
+        align-items: stretch;
+        border: 1px solid var(--line);
+        background: var(--card);
+        border-radius: 10px;
+        overflow: hidden;
+        max-width: 460px;
+      }
+      .cmd code {
+        flex: 1;
+        padding: 13px 16px;
+        font: 15px/1.4 var(--mono);
+        white-space: nowrap;
+        overflow-x: auto;
+      }
+      .cmd code::before {
+        content: '$ ';
+        color: var(--soft);
+      }
+      button.copy {
+        border: 0;
+        border-left: 1px solid var(--line);
+        background: transparent;
+        color: var(--soft);
+        font: 600 13px var(--sans);
+        padding: 0 16px;
+        cursor: pointer;
+        min-width: 74px;
+      }
+      button.copy:hover {
+        color: var(--ink);
+      }
+      .cmd code {
+        scrollbar-width: none;
+      }
+      .cmd code::-webkit-scrollbar {
+        display: none;
+      }
+      @media (max-width: 420px) {
+        .hero .cmd code {
+          font-size: 13.5px;
+          padding: 12px;
+          white-space: normal;
+        }
+        .hero .cmd button.copy {
+          min-width: 60px;
+          padding: 0 10px;
+        }
+      }
+      .under {
+        margin: 16px 0 0;
+        font-size: 15px;
+        color: var(--soft);
+      }
+
+      .term {
+        background: var(--term);
+        color: var(--term-ink);
+        border-radius: 14px;
+        border: 1px solid #2e2b26;
+        box-shadow: 0 24px 60px -30px rgba(27, 26, 23, 0.55);
+        overflow: hidden;
+      }
+      .term .bar {
+        display: flex;
+        gap: 7px;
+        padding: 13px 16px;
+        border-bottom: 1px solid #2a2723;
+      }
+      .term .bar i {
+        width: 11px;
+        height: 11px;
+        border-radius: 50%;
+        background: #3a362f;
+      }
+      .term pre {
+        margin: 0;
+        padding: 18px 20px 22px;
+        font: 13.5px/1.65 var(--mono);
+        overflow-x: auto;
+      }
+      .term .p {
+        color: #ff8fbd;
+      }
+      .term .d {
+        color: var(--term-dim);
+      }
+      .term .k {
+        color: #ffc27a;
+      }
+      .term .s {
+        color: #a9d99a;
+      }
+
+      section {
+        padding: 72px 0;
+        border-top: 1px solid var(--line);
+      }
+      h2 {
+        font-size: clamp(26px, 3vw, 34px);
+        line-height: 1.15;
+        letter-spacing: -0.02em;
+        margin: 0 0 12px;
+        text-wrap: balance;
+      }
+      .intro {
+        color: var(--soft);
+        max-width: 42em;
+        margin: 0 0 36px;
+      }
+      .facts {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 28px 36px;
+      }
+      @media (max-width: 940px) {
+        .facts {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+      }
+      @media (max-width: 560px) {
+        .facts {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+      .facts h3 {
+        font-size: 17px;
+        margin: 0 0 6px;
+        letter-spacing: -0.005em;
+      }
+      .facts p {
+        margin: 0;
+        color: var(--soft);
+        font-size: 15.5px;
+      }
+      .facts .n {
+        display: block;
+        font: 600 13px var(--mono);
+        color: var(--accent);
+        margin-bottom: 10px;
+      }
+
+      .tools-head {
+        display: flex;
+        align-items: end;
+        justify-content: space-between;
+        gap: 20px;
+        flex-wrap: wrap;
+        margin-bottom: 26px;
+      }
+      .tools-head .intro {
+        margin: 0;
+      }
+      input.filter {
+        font: 16px var(--sans);
+        color: var(--ink);
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 11px 14px;
+        width: 280px;
+        max-width: 100%;
+      }
+      input.filter::placeholder {
+        color: var(--soft);
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 16px;
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+      @media (max-width: 940px) {
+        .grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+      }
+      @media (max-width: 620px) {
+        .grid {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+      .tool {
+        display: flex;
+        flex-direction: column;
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        padding: 18px 18px 14px;
+      }
+      .tool h3 {
+        margin: 0;
+        font-size: 18px;
+        letter-spacing: -0.01em;
+      }
+      .tool .domain {
+        font: 13px var(--mono);
+        color: var(--soft);
+        margin: 2px 0 10px;
+        overflow-wrap: anywhere;
+      }
+      .tool p {
+        margin: 0 0 12px;
+        font-size: 15px;
+        color: var(--soft);
+      }
+      .tool details {
+        margin-bottom: 12px;
+        font-size: 14px;
+      }
+      .tool summary {
+        cursor: pointer;
+        color: var(--ink);
+        font-weight: 600;
+        list-style-position: outside;
+      }
+      .tool dl {
+        margin: 8px 0 0;
+      }
+      .tool dt {
+        font: 13px var(--mono);
+        margin-top: 8px;
+        overflow-wrap: anywhere;
+      }
+      .tool dt span {
+        font: 600 11px var(--sans);
+        color: var(--ok);
+        border: 1px solid currentColor;
+        border-radius: 99px;
+        padding: 1px 7px;
+        margin-left: 6px;
+        white-space: nowrap;
+      }
+      .tool dd {
+        margin: 1px 0 0;
+        color: var(--soft);
+      }
+      .tool .cmd {
+        margin-top: auto;
+        max-width: none;
+        border-radius: 8px;
+      }
+      .tool .cmd code {
+        font-size: 13.5px;
+        padding: 9px 12px;
+      }
+      .tool .cmd button.copy {
+        min-width: 64px;
+        padding: 0 12px;
+      }
+      .empty {
+        color: var(--soft);
+      }
+      .asof {
+        margin: 22px 0 0;
+        color: var(--soft);
+        font-size: 14px;
+      }
+
+      .split {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        gap: 48px;
+        align-items: start;
+      }
+      @media (max-width: 940px) {
+        .split {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 28px;
+        }
+      }
+      .split p {
+        color: var(--soft);
+        margin: 0 0 14px;
+        max-width: 36em;
+      }
+      .split .term pre {
+        font-size: 13px;
+      }
+      ol.steps {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+        counter-reset: step;
+        display: grid;
+        gap: 22px;
+      }
+      ol.steps li {
+        counter-increment: step;
+        display: grid;
+        grid-template-columns: 34px minmax(0, 1fr);
+        gap: 14px;
+      }
+      ol.steps li::before {
+        content: counter(step);
+        font: 600 14px var(--mono);
+        color: var(--accent);
+        border: 1px solid var(--line);
+        border-radius: 50%;
+        width: 34px;
+        height: 34px;
+        display: grid;
+        place-items: center;
+      }
+      ol.steps h3 {
+        margin: 3px 0 4px;
+        font-size: 17px;
+      }
+      ol.steps p {
+        margin: 0 0 8px;
+      }
+      code.inline {
+        font: 0.88em var(--mono);
+        background: var(--card);
+        border: 1px solid var(--line);
+        border-radius: 5px;
+        padding: 1px 5px;
+        white-space: nowrap;
+      }
+      footer {
+        border-top: 1px solid var(--line);
+        padding: 36px 0 56px;
+        color: var(--soft);
+        font-size: 15px;
+      }
+      footer .row {
+        display: flex;
+        justify-content: space-between;
+        gap: 20px 36px;
+        flex-wrap: wrap;
+      }
+      footer nav {
+        display: flex;
+        gap: 22px;
+        flex-wrap: wrap;
+      }
+      footer p {
+        margin: 0;
+        max-width: 44em;
+      }
+      .sr {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header class="site">
+        <a href="/" aria-label="klura home">
+          <img class="only-light" src="assets/wordmark-light.png" width="115" height="38" alt="klura" />
+          <img class="only-dark" src="assets/wordmark-dark.png" width="115" height="38" alt="klura" />
+        </a>
+        <nav class="site" aria-label="Main">
+          <a href="#tools">Tools</a>
+          <a class="wide" href="#how">How it works</a>
+          <a class="wide" href="#agents">For AI assistants</a>
+          <a href="https://github.com/klura-ai/klura">GitHub</a>
+        </nav>
+      </header>
+
+      <main>
+        <div class="hero">
+          <div>
+            <p class="eyebrow">Local-first web data tools</p>
+            <h1>Structured data from the web, from tools that run on your machine.</h1>
+            <p class="lead">
+              Install a maintained tool for a site and call it. You get typed data back, checked against the shape the
+              tool promised. No account, no hosted runner, no per-run fee.
+            </p>
+            <div class="cmd">
+              <code>npm install -g @klura/runtime</code>
+              <button class="copy" type="button" data-copy="npm install -g @klura/runtime">Copy</button>
+            </div>
+            <p class="under">
+              Needs Node.js 20 or newer. <a href="#tools"><span data-count="tools">27</span> tools in the catalog</a>.
+            </p>
+          </div>
+
+          <div class="term" role="img" aria-label="Terminal: finding and installing the Open-Meteo tool, then looking up Kiruna and getting a verified result">
+            <div class="bar" aria-hidden="true"><i></i><i></i><i></i></div>
+<pre><span class="p">$</span> klura search weather | jq -r '.items[].package_id'
+open-meteo
+
+<span class="p">$</span> klura install open-meteo | jq -c '{action}'
+{"action":"installed"}
+
+<span class="p">$</span> klura call open-meteo.search_locations \
+    --input '{"name":"Kiruna"}' | jq .result
+{
+  <span class="k">"attempts"</span>: 1,
+  <span class="k">"case_id"</span>: <span class="s">"search_locations_ok"</span>,
+  <span class="k">"data"</span>: { <span class="k">"results"</span>: [ {
+    <span class="k">"admin1"</span>: <span class="s">"Norrbotten County"</span>,
+    <span class="k">"country"</span>: <span class="s">"Sweden"</span>,
+    <span class="k">"elevation"</span>: 579,
+    <span class="k">"latitude"</span>: 67.85572,
+    <span class="k">"longitude"</span>: 20.22513,
+    <span class="k">"name"</span>: <span class="s">"Kiruna"</span>,
+    <span class="k">"timezone"</span>: <span class="s">"Europe/Stockholm"</span>, <span class="d">…</span>
+  }, <span class="d">…</span> ] },
+  <span class="k">"kind"</span>: <span class="s">"outcome"</span>,
+  <span class="k">"outcome_class"</span>: <span class="s">"success"</span>, <span class="d">…</span>
+}</pre>
+          </div>
+        </div>
+
+        <section aria-labelledby="why-title">
+          <h2 id="why-title">A scraper you can read before you run it</h2>
+          <p class="intro">
+            Each tool is a small signed package. It says which sites it will contact, how many requests it may make and
+            what it will return, and the runtime holds it to that.
+          </p>
+          <div class="facts">
+            <div>
+              <span class="n">01</span>
+              <h3>It runs on your machine</h3>
+              <p>
+                The tool, the browser, the traffic to the site and the output stay local. Nothing you look up passes
+                through a scraping vendor.
+              </p>
+            </div>
+            <div>
+              <span class="n">02</span>
+              <h3>Tools declare what they do</h3>
+              <p>
+                Allowed domains, request budget and output shape are part of the package. Read them with
+                <code class="inline">klura show</code> before you install.
+              </p>
+            </div>
+            <div>
+              <span class="n">03</span>
+              <h3>A 200 is not a success</h3>
+              <p>
+                Sites serve error pages and empty shells with a 200. A call only succeeds when the data matches what the
+                tool said it would return.
+              </p>
+            </div>
+            <div>
+              <span class="n">04</span>
+              <h3>You pick the version</h3>
+              <p>
+                The catalog is a signed index. You choose what to install, and an installed tool never changes
+                underneath you.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        <section id="tools" aria-labelledby="tools-title">
+          <div class="tools-head">
+            <div>
+              <h2 id="tools-title">The catalog</h2>
+              <p class="intro">
+                <span data-count="tools">27</span> tools and <span data-count="capabilities">82</span> capabilities,
+                none of which need a login.
+              </p>
+            </div>
+            <div>
+              <label class="sr" for="filter">Filter tools</label>
+              <input class="filter" id="filter" type="search" placeholder="Filter: jobs, sweden, packages…" autocomplete="off" />
+            </div>
+          </div>
+          <ul class="grid" id="grid"></ul>
+          <p class="empty" id="empty" hidden>No tool matches that. <a href="#build">You can build one.</a></p>
+          <noscript>
+            <p class="empty">
+              The catalog is listed in the
+              <a href="https://github.com/klura-ai/tools#catalog">klura-ai/tools repository</a>.
+            </p>
+          </noscript>
+          <p class="asof" id="asof"></p>
+        </section>
+
+        <section id="how" aria-labelledby="how-title">
+          <div class="split">
+            <div>
+              <h2 id="how-title">Search, inspect, install, call</h2>
+              <p class="intro">Four commands, and the same four are available to an AI assistant.</p>
+              <ol class="steps">
+                <li>
+                  <div>
+                    <h3>Find a tool</h3>
+                    <p><code class="inline">klura search</code> looks through the signed catalog.</p>
+                  </div>
+                </li>
+                <li>
+                  <div>
+                    <h3>Read its contract</h3>
+                    <p>
+                      <code class="inline">klura show</code> lists the inputs, the output shape and the sites the tool
+                      is allowed to reach.
+                    </p>
+                  </div>
+                </li>
+                <li>
+                  <div>
+                    <h3>Install the version you want</h3>
+                    <p>The package is verified against the catalog signature and stored locally.</p>
+                  </div>
+                </li>
+                <li>
+                  <div>
+                    <h3>Call it</h3>
+                    <p>
+                      <code class="inline">klura call</code> does one read and returns one verified result. Tools that
+                      support it can also <code class="inline">run</code> a collection with hard limits on items, pages,
+                      requests and time.
+                    </p>
+                  </div>
+                </li>
+              </ol>
+            </div>
+            <div class="term">
+              <div class="bar" aria-hidden="true"><i></i><i></i><i></i></div>
+<pre><span class="p">$</span> klura search repositories
+<span class="p">$</span> klura show github.search_repositories
+<span class="p">$</span> klura install github
+
+<span class="d"># one verified result</span>
+<span class="p">$</span> klura call github.search_repositories \
+    --input '{"query":"web scraping"}'
+
+<span class="d"># a bounded collection, written to a file</span>
+<span class="p">$</span> klura run github.search_repositories \
+    --input '{"query":"web scraping"}' \
+    --output repositories.ndjson</pre>
+            </div>
+          </div>
+        </section>
+
+        <section id="agents" aria-labelledby="agents-title">
+          <div class="split">
+            <div>
+              <h2 id="agents-title">Give your AI assistant the catalog</h2>
+              <p>
+                klura speaks the Model Context Protocol. Add the server to Claude, Cursor or any other MCP client, and
+                the assistant can search the catalog, install a tool and call it on your machine.
+              </p>
+              <p>
+                The assistant gets the same verified results you do, so it works from data that was checked rather than
+                from a page it had to guess its way through.
+              </p>
+            </div>
+            <div class="term">
+              <div class="bar" aria-hidden="true"><i></i><i></i><i></i></div>
+<pre>{
+  <span class="k">"mcpServers"</span>: {
+    <span class="k">"klura"</span>: {
+      <span class="k">"command"</span>: <span class="s">"npx"</span>,
+      <span class="k">"args"</span>: [<span class="s">"-y"</span>, <span class="s">"@klura/mcp"</span>]
+    }
+  }
+}</pre>
+            </div>
+          </div>
+        </section>
+
+        <section id="build" aria-labelledby="build-title">
+          <div class="split">
+            <div>
+              <h2 id="build-title">Not in the catalog? Build the tool.</h2>
+              <p>
+                Point klura at a site. It drives a real browser session, records what the page actually does, and turns
+                that into a tool with the same declared origins, request budget and output shape as every catalog tool.
+              </p>
+              <p>
+                Use it locally straight away, or open a pull request. After review it is signed into the catalog for
+                everyone.
+              </p>
+              <p>
+                <a href="https://github.com/klura-ai/klura#readme">Read how tools are built</a> ·
+                <a href="https://github.com/klura-ai/tools#contributing-a-tool">Contribute a tool</a>
+              </p>
+            </div>
+            <div>
+              <h2>Free to use locally</h2>
+              <p>
+                klura and the catalog are source-available under BUSL-1.1. You may use them in production on your own
+                machine or inside your company, including for ordinary commercial work. You may not offer klura to
+                others as a hosted service or resell access to it.
+              </p>
+              <p>
+                The sites a tool reads have their own terms, access controls and rate limits. Those still apply to you.
+              </p>
+              <p><a href="https://github.com/klura-ai/klura/blob/main/LICENSE">Read the license</a></p>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer>
+        <div class="row">
+          <p>klura — web data tools that run on your machine.</p>
+          <nav aria-label="Footer">
+            <a href="https://github.com/klura-ai/klura">GitHub</a>
+            <a href="https://github.com/klura-ai/tools">Tool sources</a>
+            <a href="https://www.npmjs.com/package/@klura/runtime">npm</a>
+            <a href="https://github.com/klura-ai/tools/issues">Report a broken tool</a>
+          </nav>
+        </div>
+      </footer>
+    </div>
+
+    <script type="application/json" id="snapshot">__CATALOG__</script>
+    <script>
+      (() => {
+        const grid = document.getElementById('grid');
+        const filter = document.getElementById('filter');
+        const empty = document.getElementById('empty');
+        const asof = document.getElementById('asof');
+        const el = (tag, className, text) => {
+          const node = document.createElement(tag);
+          if (className) node.className = className;
+          if (text !== undefined) node.textContent = text;
+          return node;
+        };
+        const copyRow = (command) => {
+          const row = el('div', 'cmd');
+          row.append(el('code', '', command));
+          const button = el('button', 'copy', 'Copy');
+          button.type = 'button';
+          button.dataset.copy = command;
+          row.append(button);
+          return row;
+        };
+        let catalog = [];
+
+        function card(tool) {
+          const item = el('li', 'tool');
+          item.append(el('h3', '', tool.name), el('div', 'domain', tool.domains[0]), el('p', '', tool.description));
+          const details = el('details');
+          const count = tool.capabilities.length;
+          details.append(el('summary', '', `${count} ${count === 1 ? 'capability' : 'capabilities'}`));
+          const list = el('dl');
+          for (const capability of tool.capabilities) {
+            const term = el('dt', '', `${tool.id}.${capability.id}`);
+            if (capability.run) term.append(el('span', '', 'bounded run'));
+            list.append(term, el('dd', '', capability.description));
+          }
+          details.append(list);
+          item.append(details, copyRow(`klura install ${tool.id}`));
+          return item;
+        }
+
+        function render() {
+          const words = filter.value.toLowerCase().split(/\s+/).filter(Boolean);
+          const shown = catalog.filter((tool) => {
+            const text = [tool.id, tool.name, tool.description, ...tool.domains, ...tool.tags,
+              ...tool.capabilities.map((capability) => capability.id)].join(' ').toLowerCase();
+            return words.every((word) => text.includes(word));
+          });
+          grid.replaceChildren(...shown.map(card));
+          empty.hidden = shown.length > 0;
+        }
+
+        function show(tools, note) {
+          catalog = tools;
+          const capabilities = tools.reduce((total, tool) => total + tool.capabilities.length, 0);
+          for (const node of document.querySelectorAll('[data-count=tools]')) node.textContent = tools.length;
+          for (const node of document.querySelectorAll('[data-count=capabilities]')) node.textContent = capabilities;
+          asof.textContent = note;
+          render();
+        }
+
+        function fromIndex(index) {
+          return Object.values(index.payload.packages)
+            .map((entry) => ({
+              id: entry.package_id,
+              name: entry.display_name,
+              description: entry.description,
+              domains: entry.domains,
+              tags: entry.tags,
+              capabilities: Object.entries(entry.versions[entry.stable_version].capabilities).map(
+                ([id, capability]) => ({ id, description: capability.description, run: capability.run_supported }),
+              ),
+            }))
+            .sort((a, b) => a.name.localeCompare(b.name));
+        }
+
+        show(JSON.parse(document.getElementById('snapshot').textContent), '');
+        filter.addEventListener('input', render);
+        fetch('https://registry.klura.ai/v1/index.signed.json')
+          .then((response) => (response.ok ? response.json() : Promise.reject(new Error(response.status))))
+          .then((index) => {
+            const day = new Date(index.payload.generated_at).toLocaleDateString('en-GB', {
+              day: 'numeric', month: 'long', year: 'numeric',
+            });
+            show(fromIndex(index), `Read live from registry.klura.ai, signed ${day}.`);
+          })
+          .catch(() => {});
+
+        document.addEventListener('click', async (event) => {
+          const button = event.target.closest('button.copy');
+          if (!button) return;
+          try {
+            await navigator.clipboard.writeText(button.dataset.copy);
+            button.textContent = 'Copied';
+          } catch {
+            button.textContent = 'Select it';
+          }
+          setTimeout(() => (button.textContent = 'Copy'), 1600);
+        });
+      })();
+    </script>
+  </body>
+</html>
