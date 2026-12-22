@@ -90,7 +90,7 @@ klura install open-meteo
 klura call open-meteo.search_locations --input '{"name":"Kiruna"}'
 ```
 
-Needs Node.js 20 or newer. The whole catalog is listed at [klura.ai](https://klura.ai/#tools).
+Needs Node.js 22.12 or newer. The whole catalog is listed at [klura.ai](https://klura.ai/#tools).
 
 The general shape:
 
@@ -175,6 +175,8 @@ npm link
 ```
 
 After every code change, re-run `npm run build` and stop the background process with `klura daemon stop`. The next call starts it again from the new build.
+
+To publish, build the tarball with `npm run pack:release` and publish that file. The tarball carries cheerio together with patched copies of the HTML libraries it depends on; a plain `npm publish` from the folder is refused because it would ship without them.
 
 ### Advanced: author or maintain a tool
 

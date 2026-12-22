@@ -50,8 +50,9 @@
     "check": "npm run typecheck && npm run lint && npm run format:check",
     "check:reference": "npm run build && node --test test/reference-size-budget.test.js",
     "prepack": "npm run build",
-    "prepublishOnly": "npm run check && npm test",
-    "prepare": "husky"
+    "prepublishOnly": "node scripts/pack-release.js --refuse-folder-publish",
+    "prepare": "husky",
+    "pack:release": "node scripts/pack-release.js"
   },
   "lint-staged": {
     "src/**/*.ts": [
@@ -70,12 +71,12 @@
   ],
   "license": "BUSL-1.1",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.12.0"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
     "cheerio": "^1.2.0",
-    "css-what": "^6.2.2",
+    "css-what": "^8.1.0",
     "playwright": "^1.50.0",
     "ws": "^8.20.0",
     "zod": "^4.3.6"
@@ -92,5 +93,9 @@
     "prettier": "^3.8.1",
     "typescript": "^6.0.2",
     "typescript-eslint": "^8.58.0"
+  },
+  "overrides": {
+    "parse5": "8.1.1",
+    "css-what": "$css-what"
   }
 }
