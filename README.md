@@ -180,7 +180,7 @@ docker run --rm \
   --security-opt seccomp=seccomp-chromium.json \
   -v klura-data:/data \
   ghcr.io/klura-ai/klura call arxiv.search_papers \
-  --input '{"query":"dark matter","page":1,"page_size":5}'
+  --input '{"query":"dark matter","page":1,"page_size":3}'
 ```
 
 - The `klura-data` volume keeps installed tools and run results between containers.
