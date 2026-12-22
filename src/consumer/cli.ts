@@ -51,6 +51,7 @@ import {
   invokeConsumerDaemon,
   ConsumerDaemonClientError,
 } from './daemon-client';
+import { consumerFailureText, renderConsumerText } from './cli-text';
 import { isConsumerRunOutputFailure, type ConsumerRunOutputFailureV1 } from './run-output-failure';
 import {
   isConsumerDaemonFailure,
@@ -116,6 +117,13 @@ Use an installed tool:
   session clear <package> [--auth <contract>] [--session <name>] [--json]
   remove <package> [--json]
   doctor [--json]
+
+In a terminal results are laid out for reading. Add --json, or pipe the
+output, to get one JSON value per result.
+
+Background process:
+  daemon status                 show whether klura's background process is running
+  daemon stop                   stop it; the next call starts it again
 
 Create or maintain a tool:
   klura factory --help`);
@@ -778,10 +786,14 @@ async function loginCommand(args: readonly string[], json: boolean): Promise<num
   return render(result, json);
 }
 
-function render(value: unknown, _json: boolean): number {
+/**
+ * One JSON value per result, for `--json` and for every pipe or redirect; the
+ * same result laid out for reading when a person is at a terminal.
+ */
+function render(value: unknown, json: boolean): number {
   assertJsonValue(value, 'consumer_cli_result', PUBLIC_CONTRACT_LIMITS.maxDepth);
-  const serialized = canonicalJson(value);
-  process.stdout.write(`${serialized}\n`);
+  const forPerson = !json && process.stdout.isTTY;
+  process.stdout.write(`${forPerson ? renderConsumerText(value) : canonicalJson(value)}\n`);
   return 0;
 }
 
@@ -800,6 +812,8 @@ function renderFailure(error: unknown, json: boolean): number {
   }
   const value = { kind: 'failure', code };
   if (json) process.stdout.write(`${JSON.stringify(value)}\n`);
-  else process.stderr.write(`${errorMessage(error)}\n`);
+  else if (error instanceof InstalledPackageError) {
+    process.stderr.write(`${consumerFailureText(code)}\n`);
+  } else process.stderr.write(`${errorMessage(error)}\n`);
   return 3;
 }
