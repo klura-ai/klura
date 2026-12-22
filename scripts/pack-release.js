@@ -24,6 +24,7 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const semver = require('semver');
 
 const root = path.resolve(__dirname, '..');
 const manifestPath = path.join(root, 'package.json');
@@ -65,6 +66,75 @@ for (const [name, minimum] of Object.entries(MINIMUM)) {
   }
 }
 
+/** The package directories under one node_modules folder. */
+function packagesIn(modules) {
+  if (!fs.existsSync(modules)) return [];
+  return fs
+    .readdirSync(modules)
+    .filter((name) => !name.startsWith('.'))
+    .flatMap((name) =>
+      name.startsWith('@')
+        ? fs.readdirSync(path.join(modules, name)).map((scoped) => path.join(modules, name, scoped))
+        : [path.join(modules, name)],
+    );
+}
+
+/** The manifest Node would load for `dependency` from `directory`, inside `top`. */
+function resolveManifest(directory, dependency, top) {
+  for (let at = directory; at.startsWith(top); at = path.dirname(at)) {
+    const candidate = path.join(at, 'node_modules', dependency, 'package.json');
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Every dependency, in the tree under `top`, that is present in a version its
+ * dependent's manifest does not ask for. The overrides put them there.
+ */
+function misdeclared(top, directories) {
+  const found = [];
+  const seen = new Set();
+  const visit = (directory) => {
+    if (seen.has(directory)) return;
+    seen.add(directory);
+    const manifestFile = path.join(directory, 'package.json');
+    if (!fs.existsSync(manifestFile)) return;
+    const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+    for (const [dependency, range] of Object.entries(manifest.dependencies ?? {})) {
+      const resolved = resolveManifest(directory, dependency, top);
+      if (resolved === null) continue;
+      const { version } = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+      if (!semver.satisfies(version, range)) {
+        found.push({ manifestFile, dependency, range, version });
+      }
+      visit(path.dirname(resolved));
+    }
+  };
+  directories.forEach(visit);
+  return found;
+}
+
+/**
+ * Makes each bundled library declare the version of a dependency it is shipped
+ * with. Without this the tarball holds a tree that contradicts its own
+ * manifests, and `npm ci` refuses every project that depends on it:
+ * "Missing: parse5@7.3.0 from lock file". Returns how to put the files back.
+ */
+function declareShippedVersions() {
+  const originals = new Map();
+  const bundled = BUNDLED.map((name) => path.join(root, 'node_modules', name));
+  for (const { manifestFile, dependency, version } of misdeclared(root, bundled)) {
+    if (!originals.has(manifestFile)) originals.set(manifestFile, fs.readFileSync(manifestFile));
+    const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+    manifest.dependencies[dependency] = `^${version}`;
+    fs.writeFileSync(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`);
+  }
+  return () => {
+    for (const [manifestFile, content] of originals) fs.writeFileSync(manifestFile, content);
+  };
+}
+
 const destination = path.resolve(process.argv[2] ?? root);
 run('npm', ['run', 'check']);
 run('npm', ['test']);
@@ -72,6 +142,7 @@ run('npm', ['run', 'build']);
 
 const original = fs.readFileSync(manifestPath, 'utf8');
 let tarball;
+let restoreBundled = () => {};
 try {
   const manifest = JSON.parse(original);
   manifest.bundleDependencies = BUNDLED;
@@ -81,10 +152,12 @@ try {
   // when the installed files do not match it. So it is written again for the
   // manifest that is packed, not the one the build above saw.
   run('node', ['scripts/write-build-info.js']);
+  restoreBundled = declareShippedVersions();
   // The build above is the one being packed; `prepack` would only repeat it.
   run('npm', ['pack', '--ignore-scripts', '--pack-destination', destination]);
   tarball = path.join(destination, `klura-runtime-${manifest.version}.tgz`);
 } finally {
+  restoreBundled();
   fs.writeFileSync(manifestPath, original);
   run('node', ['scripts/write-build-info.js']);
 }
@@ -98,6 +171,16 @@ try {
     throw new Error('the packed manifest still has overrides, which npm 10 cannot install');
   }
   require(path.join(packed, 'scripts', 'write-build-info.js')).assertRuntimeBuildFresh(packed);
+  const contradictions = misdeclared(packed, packagesIn(path.join(packed, 'node_modules')));
+  if (contradictions.length > 0) {
+    const list = contradictions
+      .map(({ manifestFile, dependency, range, version }) => {
+        const owner = path.relative(packed, path.dirname(manifestFile));
+        return `${owner} asks for ${dependency} ${range} and ships ${version}`;
+      })
+      .join('; ');
+    throw new Error(`the tarball contradicts its own manifests, which npm ci refuses: ${list}`);
+  }
 } finally {
   fs.rmSync(unpacked, { recursive: true, force: true });
 }
