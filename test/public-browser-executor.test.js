@@ -1900,7 +1900,8 @@ test('a rejected page program result names what the page was refused before it w
   // The page rendered nothing because its own code was refused, so the
   // program's result lacks the key its signed shape requires.
   const page = {
-    goto: async () => ({}),
+    on: () => undefined,
+    goto: async () => ({ status: () => 200 }),
     url: () => 'https://example.test/item',
     evaluate: async () => ({ kind: 'failure', code: 'result_contract_mismatch' }),
   };
@@ -1913,13 +1914,74 @@ test('a rejected page program result names what the page was refused before it w
     denied_resources: () => denied,
   };
   for (const status of [403,429]) {
-    const refusedPage = {goto:async()=>({status:()=>status})};
+    const refusedPage = {on:()=>undefined,goto:async()=>({status:()=>status})};
     await assert.rejects(executeBrowserPageScriptStrategyInBoundedPage(refusedPage,boundary,'runner',capability,strategy,
       {input:{},bindings:{},timeout_ms:1000,max_target_requests:4},undefined,true),error=>{
       assert.equal(error.code,'request_blocked');
       assert.deepEqual(error.diagnostic,{kind:'navigation_refused',status,target_requests:1});
       return true;
     });
+  }
+  // Without the flag, only a program that reads nothing but the document stops:
+  // one that makes its own requests judges those answers itself.
+  const refused = { ...page, goto: async () => ({ status: () => 403 }) };
+  const codeFor = (candidate) =>
+    executeBrowserPageScriptStrategyInBoundedPage(refused, boundary, 'runner', capability, candidate, {
+      input: {},
+      bindings: {},
+      timeout_ms: 1000,
+      max_target_requests: 4,
+    }).then(
+      () => 'success',
+      (error) => error.code,
+    );
+  assert.equal(await codeFor(strategy), 'request_blocked');
+  const requesting = structuredClone(strategy);
+  requesting.program.expect.maximum_matching_requests = 1;
+  capability.strategies.push(requesting);
+  assert.equal(await codeFor(requesting), 'response_contract_mismatch');
+  // The latest document counts: a page can be replaced by a refusal, and a bot
+  // check, which need not carry a refusing status, by the page.
+  const mainFrame = {};
+  const served = (status, headers = {}, frame = mainFrame) => ({
+    status: () => status,
+    headers: () => headers,
+    request: () => ({ isNavigationRequest: () => true, frame: () => frame }),
+  });
+  const wafCheck = { 'x-amzn-waf-action': 'challenge' };
+  for (const [documents, during, status] of [
+    [[served(200)], [served(403, { 'cf-mitigated': 'challenge' })], 403],
+    [[served(202, wafCheck)], [], 202],
+    [[served(202, wafCheck), served(200)], [], null],
+    [[served(200), served(403, {}, {})], [], null],
+  ]) {
+    let note;
+    const changing = {
+      ...page,
+      mainFrame: () => mainFrame,
+      on: (_event, listener) => (note = listener),
+      goto: async () => {
+        documents.forEach((document) => note(document));
+        return { status: () => 200 };
+      },
+      evaluate: async () => {
+        during.forEach((document) => note(document));
+        return { kind: 'failure', code: 'result_contract_mismatch' };
+      },
+    };
+    await assert.rejects(
+      executeBrowserPageScriptStrategyInBoundedPage(changing, boundary, 'runner', capability, strategy, {
+        input: {},
+        bindings: {},
+        timeout_ms: 1000,
+        max_target_requests: 4,
+      }),
+      (error) => {
+        assert.equal(error.code, status === null ? 'response_contract_mismatch' : 'request_blocked');
+        if (status !== null) assert.equal(error.diagnostic.status, status);
+        return true;
+      },
+    );
   }
   await assert.rejects(
     executeBrowserPageScriptStrategyInBoundedPage(page, boundary, 'runner', capability, strategy, {

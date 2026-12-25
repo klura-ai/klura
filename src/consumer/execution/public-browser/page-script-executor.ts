@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { boundaryVerdictOr } from './boundary-verdict';
-import type { Browser, BrowserContext, Page } from 'playwright';
+import type { Browser, BrowserContext, Page, Response } from 'playwright';
 import { canonicalJson, parseStrictJson, type JsonValueV1 } from '../../../public/contracts/json';
 import { validateJsonSchema } from '../../../public/contracts/json-schema';
 import type {
@@ -119,6 +119,35 @@ function preparePageScriptRequest(
     { allowSpaRoute: true },
   );
   return { argumentsValue, url };
+}
+
+/**
+ * Whether the program's answer can only come from the document itself. A
+ * document the site refused then holds a block page, and a program that finds
+ * no rows on it would report an empty result as a success. A program that
+ * makes its own requests is left alone: the page it starts from may be refused
+ * while the requests are answered, and it judges those answers itself.
+ */
+function readsOnlyTheDocument(strategy: PublicBrowserPageScriptStrategyV1): boolean {
+  return strategy.program.expect.maximum_matching_requests === 0;
+}
+
+/** Whether a document is the site's bot check rather than its page. */
+function isBotCheck(document: Response): boolean {
+  const headers = document.headers();
+  return headers['cf-mitigated'] === 'challenge' || headers['x-amzn-waf-action'] === 'challenge';
+}
+
+function documentRefused(status: number, requests: number): PublicHttpExecutionError {
+  return new PublicHttpExecutionError(
+    'request_blocked',
+    status === 403 || status === 429
+      ? `The site returned HTTP ${status} for the main document.`
+      : `The site returned a bot check (HTTP ${status}) for the main document.`,
+    requests,
+    null,
+    { kind: 'navigation_refused', status, target_requests: requests },
+  );
 }
 
 export async function executeBrowserPageScriptStrategy(
@@ -241,7 +270,7 @@ export async function executeBrowserPageScriptStrategyInBoundedPage(
   strategy: PublicBrowserPageScriptStrategyV1,
   options: PublicBrowserExecutionOptionsV1,
   sharedDeadlineState?: { timed_out: boolean },
-  stopOnRefusedDocument = false,
+  stopOnRefusedDocument = readsOnlyTheDocument(strategy),
 ): Promise<PublicHttpResponseV1> {
   const { argumentsValue, url } = preparePageScriptRequest(capability, strategy, options);
   const deadline = new AbortController();
@@ -267,6 +296,24 @@ export async function executeBrowserPageScriptStrategyInBoundedPage(
       },
       { ...options, signal },
     );
+    // A page may be served and then replaced by a refusal, and a bot check may
+    // be replaced by the page, so the latest document is the one that counts.
+    let latestDocument: Response | undefined;
+    if (stopOnRefusedDocument) {
+      page.on('response', (candidate) => {
+        const request = candidate.request();
+        if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+          latestDocument = candidate;
+        }
+      });
+    }
+    const latestRefusal = (): PublicHttpExecutionError | null => {
+      if (!latestDocument) return null;
+      const status = latestDocument.status();
+      return status === 403 || status === 429 || isBotCheck(latestDocument)
+        ? documentRefused(status, boundary.target_requests())
+        : null;
+    };
     const response = await page.goto(url, {
       waitUntil: 'domcontentloaded',
       timeout: options.timeout_ms,
@@ -281,14 +328,7 @@ export async function executeBrowserPageScriptStrategyInBoundedPage(
     if (stopOnRefusedDocument) {
       const status = response.status();
       if (status === 403 || status === 429) {
-        const requests = boundary.target_requests();
-        throw new PublicHttpExecutionError(
-          'request_blocked',
-          `The site returned HTTP ${status} for the main document.`,
-          requests,
-          null,
-          { kind: 'navigation_refused', status, target_requests: requests },
-        );
+        throw documentRefused(status, boundary.target_requests());
       }
     }
     stage = 'wait';
@@ -311,6 +351,8 @@ export async function executeBrowserPageScriptStrategyInBoundedPage(
     // error document, whose origin is not the reviewed one. The boundary's
     // verdict names the request that was refused, so it is read first.
     boundary.assertHealthy();
+    const refusalBeforeProgram = latestRefusal();
+    if (refusalBeforeProgram) throw refusalBeforeProgram;
     assertPageScriptOrigin(page.url(), capability.navigation_origins[0] as string);
     stage = 'program';
     const scriptScope = boundary.beginPageScript(
@@ -344,8 +386,10 @@ export async function executeBrowserPageScriptStrategyInBoundedPage(
       await boundary.finishPageScript(scriptScope, strategy.program.expect, signal);
     } catch (error) {
       boundary.abortPageScript(scriptScope);
-      throw error;
+      throw latestRefusal() ?? error;
     }
+    const refusalAfterProgram = latestRefusal();
+    if (refusalAfterProgram) throw refusalAfterProgram;
     stage = 'projection';
     const selectorMatches = await evaluateOutcomeSelectors(page, capability, strategy);
     boundary.assertHealthy();

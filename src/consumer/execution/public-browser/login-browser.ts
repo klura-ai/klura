@@ -245,6 +245,9 @@ export async function openPublicLoginBrowser(
               capability,
               strategy,
               options,
+              undefined,
+              // The check may recognise a signed-out visitor by a refused page.
+              false,
             ),
         );
         try {

@@ -112,7 +112,7 @@ export type PublicExecutionStageV1 =
   | 'request';
 
 export type PublicExecutionDiagnosticV1 =
-  | { kind: 'navigation_refused'; status: 403 | 429; target_requests: number }
+  | { kind: 'navigation_refused'; status: number; target_requests: number }
   | {
       kind: 'egress_rejected';
       phase: 'navigation' | 'resource' | 'interaction' | 'runtime_request' | 'page_script';
